@@ -1,0 +1,33 @@
+# 私有音乐平台插件与本地绑定
+plugins/
+bindings.json
+test/local/
+
+# 运行产物与构建缓存
+node_modules/
+dist/
+.cache/
+.state/
+native/routepeer/bin/
+native/virtualdj/build/
+native/launcher/windows/payload.zip
+native/launcher/windows/payload.sha256
+native/launcher/windows/app.ico
+native/launcher/windows/*.syso
+native/launcher/windows/*.res
+
+# 本地证书与密钥
+certs/
+*.key
+*.pem
+*.crt
+*.srl
+*.csr
+*.ext
+
+# 系统与编辑器垃圾
+.DS_Store
+*.log
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

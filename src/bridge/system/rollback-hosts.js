@@ -1,0 +1,65 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const {execFileSync} = require('node:child_process');
+
+// Only consider literal lines emitted by the installer. Preserve aliases,
+// edited comments and all bytes unrelated to the current receipt.
+function rollbackContents(current, receipt) {
+  const rows = current.toString('latin1').match(/[^\n]*\n|[^\n]+$/g) || [];
+  const [session, ...entries] = receipt.toString('latin1').split(/\r?\n/);
+  const lines = new Set(entries.filter(Boolean));
+  if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(session) ||
+      ![...lines].every(line => /^(127\.0\.0\.1|::1) [a-z0-9.-]+ # dj-music-bridge [0-9a-f-]+$/.test(line) &&
+        line.endsWith(' ' + session))) {
+    throw new Error('hosts 写入记录格式有误，已保留原文件');
+  }
+  let removed = 0;
+  const keep = rows.filter(row => {
+    if (!lines.delete(row.replace(/\r?\n$/, ''))) return true;
+    removed++;
+    return false;
+  });
+  return {removed, contents: Buffer.from(keep.join(''), 'latin1')};
+}
+
+function rollback(hosts, receipt) {
+  const target = fs.realpathSync(hosts);
+  const original = fs.readFileSync(target);
+  const result = rollbackContents(original, fs.readFileSync(receipt));
+  if (!result.removed) return 0;
+  const dir = fs.mkdtempSync(path.join(path.dirname(target), '.dj-hosts-'));
+  const staged = path.join(dir, 'hosts');
+  try {
+    if (process.platform === 'darwin') execFileSync('/bin/cp', ['-p', target, staged]);
+    fs.writeFileSync(staged, result.contents, {mode: 0o600});
+    if (!original.equals(fs.readFileSync(target))) throw new Error('hosts 已被其他程序修改，请重新执行关闭操作');
+    if (process.platform === 'darwin') {
+      fs.renameSync(staged, target);
+    } else if (process.platform === 'win32') {
+      const ps = path.join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe');
+      execFileSync(ps, ['-NoProfile', '-NonInteractive', '-Command',
+        "$ErrorActionPreference='Stop'; [IO.File]::Replace($env:DJ_STAGE,$env:DJ_TARGET,[System.Management.Automation.Language.NullString]::Value)"],
+      {env: {...process.env, DJ_STAGE: staged, DJ_TARGET: target}, windowsHide: true});
+    } else {
+      throw new Error('hosts 回滚支持 macOS 和 Windows');
+    }
+    return result.removed;
+  } finally {
+    fs.rmSync(dir, {recursive: true, force: true});
+  }
+}
+
+if (require.main === module) {
+  try {
+    const [hosts, receipt] = process.argv.slice(2);
+    if (!hosts || !receipt || process.argv.length !== 4) throw new Error('需要 hosts 文件及本轮写入记录');
+    console.log('已移除本轮写入的 hosts 行：' + rollback(hosts, receipt));
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+  }
+}
+
+module.exports = {rollback, rollbackContents};

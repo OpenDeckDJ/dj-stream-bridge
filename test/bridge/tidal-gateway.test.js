@@ -1,0 +1,380 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+const {test} = require('node:test');
+const {createServices} = require('../../src/bridge/service');
+const {createTidalGateway, pruneAudioCache} = require('../../src/bridge/gateways/tidal');
+const {createKuvoProxy, issueTidalJwt} = require('../../src/bridge/gateways/kuvo');
+
+function makeTrack(id, extra = {}) {
+  return {
+    provider: 'amber', id: String(id), title: extra.title || 'Song ' + id,
+    artists: [{id: 'a1', name: 'Ada'}],
+    album: {id: 'al1', title: 'Alb', cover: 'https://img.example/c.jpg'},
+    durationMs: 210000, ...extra,
+  };
+}
+
+async function startGw(t, {client = 'serato', provider: customProvider, account = {uid: '42', cookie: 'session=ok'}, strictCatalog, log} = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-tidal-'));
+  const audioDir = path.join(dir, 'audio');
+  const audioSrv = http.createServer((req, res) => {
+    const buf = Buffer.alloc(8192, 0x41);
+    res.writeHead(200, {'Content-Type': 'audio/mpeg', 'Content-Length': String(buf.length), 'Accept-Ranges': 'bytes'});
+    res.end(buf);
+  });
+  await new Promise((r) => audioSrv.listen(0, '127.0.0.1', r));
+  const audioUrl = 'http://127.0.0.1:' + audioSrv.address().port + '/song.mp3';
+
+  const provider = {
+    chartPlaylistId: 'chart-1',
+    authKind: 'session',
+    searchTracks: (_q, p = {limit: 25, offset: 0}) => ({items: [makeTrack('101')], total: 1, ...p}),
+    searchPlaylists: (_q, p = {limit: 25, offset: 0}) => ({items: [{provider: 'amber', id: 'pl-9', title: 'Found PL', trackCount: 3, creator: {id: '1', name: 'DJ'}}], total: 1, ...p}),
+    getPlaylist: (id) => ({provider: 'amber', id, title: 'PL ' + id, trackCount: 1, owned: true, editable: true, deletable: true, creator: {id: '1', name: 'DJ'}}),
+    getPlaylistTracks: (_id, p = {limit: 50, offset: 0}) => ({items: [makeTrack('101')], total: 1, ...p}),
+    getTrack: (id) => makeTrack(id),
+    getUserPlaylists: (_u, p = {limit: 50, offset: 0}) => ({items: [{provider: 'amber', id: 'pl-1', title: 'My Set', trackCount: 2, owned: true, creator: {id: '1', name: 'DJ'}}], total: 1, ...p}),
+    getLikedTracks: (_u, p = {limit: 50, offset: 0}) => ({items: [makeTrack('101')], total: 1, ...p}),
+    resolvePlayback: () => ({url: audioUrl, mimeType: 'audio/mpeg', format: 'mp3', bitrate: 320000}),
+    ...customProvider,
+  };
+  const services = createServices(client, {stateDir: path.join(dir, 'state'), providers: {amber: provider}});
+  if (account) services.accounts.save(account);
+  const handler = createTidalGateway({services, providerName: 'amber', audioDir, strictCatalog, log});
+  const server = http.createServer(handler);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(async () => {
+    await new Promise((r) => { server.close(r); server.closeAllConnections?.(); });
+    await new Promise((r) => { audioSrv.close(r); audioSrv.closeAllConnections?.(); });
+    services.close();
+    fs.rmSync(dir, {recursive: true, force: true});
+  });
+  const base = 'http://127.0.0.1:' + server.address().port;
+  return {base, dir, audioDir, services, provider, audioUrl};
+}
+
+async function req(url, init) {
+  const res = await fetch(url, {redirect: 'manual', ...init});
+  const text = await res.text();
+  let body = null;
+  try { body = text ? JSON.parse(text) : null; } catch {}
+  return {status: res.status, headers: res.headers, text, body};
+}
+
+test('TIDAL search (flat & nested), subscription, player, and Serato/djay/rekordbox shapes', async (t) => {
+  const {base} = await startGw(t);
+  const flat = await req(base + '/v1/search/tracks?query=house');
+  assert.equal(flat.status, 200);
+  assert.equal(flat.headers.get('x-dj-music-bridge'), 'amber');
+  assert.equal(flat.body.items[0].title, 'Song 101');
+  assert.equal(flat.body.items[0].allowStreaming, true);
+
+  // Nested search when types= requested (djay / rekordbox / VirtualDJ)
+  const nested = await req(base + '/v1/search?query=house&types=TRACKS,PLAYLISTS');
+  assert.equal(nested.status, 200);
+  assert.equal(nested.body.tracks.items.length, 1);
+  assert.equal(nested.body.playlists.items.length, 1);
+
+  // rekordbox required endpoints: /me, subscription PREMIUM_PLUS + HI_RES, /config, /player/*, /me/library/*
+  assert.equal((await req(base + '/v1/me')).status, 200);
+  const sub = await req(base + '/v1/users/1/subscription');
+  assert.equal(sub.body.subscriptionType, 'PREMIUM_PLUS');
+  assert.equal(sub.body.highestSoundQuality, 'HI_RES');
+  assert.equal((await req(base + '/v1/config')).body.features.djExtension, true);
+  assert.equal((await req(base + '/v1/player/auth/account_key')).body.status, 'VALID');
+  assert.equal((await req(base + '/v1/player/database/prepare/status')).body.status, 'READY');
+  assert.equal((await req(base + '/v1/me/library/playlists')).body.items.length, 1);
+  assert.equal((await req(base + '/v1/users/1/favorites/playlists')).body.items.length, 1);
+  assert.equal((await req(base + '/v1/favorites/tracks')).body.items.length, 1);
+
+  // Serato playlist items envelope {item, type, cut} + built-in UUID fallback
+  const plItems = await req(base + '/v1/playlists/pl_amber:pl-1/items');
+  assert.equal(plItems.body.items[0].type, 'track');
+  assert.equal((await req(base + '/v1/playlists/12345678-1234-1234-1234-1234567890ab/items')).status, 200);
+});
+
+test('authorize handoff (Serato HTML, djay 302, VirtualDJ loopback 302, rekordbox no-state) and Kuvo SSO JWT', async (t) => {
+  const {base} = await startGw(t);
+  const serato = await req(base + '/authorize?redirect_uri=seratodjpro://tidal&state=s1', {headers: {Accept: 'text/html', 'User-Agent': 'Mozilla/5.0'}});
+  assert.equal(serato.status, 200);
+  assert.match(serato.text, /seratodjpro:\/\/tidal\?code=local-auth-code&state=s1/);
+
+  const djay = await req(base + '/authorize?redirect_uri=djay-app://tidal&state=s2', {headers: {'User-Agent': 'djay Pro/6.0'}});
+  assert.equal(djay.status, 302);
+  assert.match(djay.headers.get('location'), /djay-app:\/\/tidal\?code=local-auth-code&state=s2/);
+
+  const vdj = await req(base + '/authorize?redirect_uri=http://127.0.0.1:43210/cb&state=s3', {headers: {Accept: 'text/html', 'User-Agent': 'Mozilla/5.0'}});
+  assert.equal(vdj.status, 302);
+
+  // rekordbox authorize omits state, sends client_unique_key; Kuvo proxy returns SSO JWT with cuk
+  const rb = await req(base + '/authorize?redirect_uri=rekordboxdj://tidal&client_unique_key=rb-cuk-9');
+  assert.equal(rb.status, 302);
+  assert.equal(rb.headers.get('location').includes('state='), false);
+
+  const jwt = issueTidalJwt({cuk: 'rb-cuk-9'});
+  const payload = JSON.parse(Buffer.from(jwt.split('.')[1], 'base64url').toString('utf8'));
+  assert.equal(payload.cuk, 'rb-cuk-9');
+
+  const kuvo = http.createServer(createKuvoProxy({cukStore: {get: () => 'rb-cuk-9', set() {}}}));
+  await new Promise((r) => kuvo.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => { kuvo.close(r); kuvo.closeAllConnections?.(); }));
+  const sso = await req('http://127.0.0.1:' + kuvo.address().port + '/api/client/v1/ex_access_token/tidal');
+  assert.equal(sso.status, 200);
+  assert.ok(sso.body.ex_access_token);
+});
+
+test('audio quality planning: djay passthrough MP3, Serato LC-AAC m4a, cached fallback, and pruneAudioCache', async (t) => {
+  let failPlayback = false;
+  const {base, audioDir} = await startGw(t, {
+    provider: {
+      resolvePlayback() {
+        if (failPlayback) throw Object.assign(new Error('rate limited'), {code: 'UPSTREAM_RISK_CONTROL'});
+        return {url: 'http://127.0.0.1:1/unused.mp3', mimeType: 'audio/mpeg', format: 'mp3', bitrate: 320000};
+      },
+    },
+  });
+  const seratoSearch = await req(base + '/v1/search/tracks?query=x');
+  const tid = seratoSearch.body.items[0].id;
+  // djay gets mp3 passthrough; Serato gets m4a (mp4a.40.2) for mp3 upstream
+  const djayInfo = await req(base + '/v1/tracks/' + tid + '/playbackinfopostpaywall?audioquality=HIGH', {headers: {'User-Agent': 'djay Pro/6.0'}});
+  const djayManifest = JSON.parse(Buffer.from(djayInfo.body.manifest, 'base64').toString('utf8'));
+  assert.equal(djayManifest.codecs, 'mp3');
+
+  const seratoInfo = await req(base + '/v1/tracks/' + tid + '/playbackinfopostpaywall?audioquality=HIGH', {headers: {'User-Agent': 'Serato DJ Pro/5.2'}});
+  const seratoManifest = JSON.parse(Buffer.from(seratoInfo.body.manifest, 'base64').toString('utf8'));
+  assert.equal(seratoManifest.codecs, 'mp4a.40.2');
+
+  // Pre-seed cached m4a file with matching sidecar -> serves cached audio on upstream failure; mismatched sidecar is rejected
+  fs.writeFileSync(path.join(audioDir, tid + '.m4a'), Buffer.alloc(8192, 0x55));
+  fs.writeFileSync(path.join(audioDir, tid + '.m4a.json'), JSON.stringify({provider: 'amber', rawId: '101'}));
+  failPlayback = true;
+  const fallback = await req(base + '/stream/' + tid + '.m4a');
+  assert.equal(fallback.status, 200);
+  assert.equal(fallback.headers.get('content-type'), 'audio/mp4');
+
+  fs.writeFileSync(path.join(audioDir, tid + '.m4a.json'), JSON.stringify({provider: 'amber', rawId: '999'}));
+  const wrongSong = await req(base + '/stream/' + tid + '.m4a');
+  assert.ok(wrongSong.status >= 400);
+
+  // pruneAudioCache drops expired & oversized files safely
+  const now = Date.now();
+  const oldFile = path.join(audioDir, 'old.mp3');
+  const keepFile = path.join(audioDir, 'new.mp3');
+  fs.writeFileSync(oldFile, Buffer.alloc(5000));
+  fs.writeFileSync(keepFile, Buffer.alloc(5000));
+  fs.utimesSync(oldFile, (now - 9 * 86400_000) / 1000, (now - 9 * 86400_000) / 1000);
+  const pruned = pruneAudioCache(audioDir, {maxBytes: 10000, maxAgeMs: 7 * 86400_000, now});
+  assert.ok(pruned.removed >= 1);
+  assert.equal(fs.existsSync(oldFile), false);
+});
+
+test('strictCatalog maps 401/403/429/502 without silence, preserves null total, and logs logout', async (t) => {
+  let errCode = null;
+  const logFile = path.join(os.tmpdir(), 'dj-tidal-log-' + process.pid + '-' + Date.now() + '.log');
+  t.after(() => fs.rmSync(logFile, {force: true}));
+  const {base, services} = await startGw(t, {
+    strictCatalog: true,
+    account: null,
+    log: logFile,
+    provider: {
+      getUserPlaylists: (_u, p = {limit: 50, offset: 0}) => {
+        if (errCode) throw Object.assign(new Error('boom'), {code: errCode});
+        return {items: [{provider: 'amber', id: 'p1', title: 'Unknown Total', creator: {id: '1', name: 'DJ'}}], total: null, ...p};
+      },
+      resolvePlayback: () => { throw Object.assign(new Error('denied'), {code: errCode || 'ACCESS_DENIED'}); },
+    },
+  });
+
+  // Unauthenticated personal routes return 401; chart placeholder stays 200 locally
+  assert.equal((await req(base + '/v1/playlists')).status, 401);
+  assert.equal((await req(base + '/v1/playlists/chart')).status, 200);
+
+  // Authenticated with null total -> totalNumberOfItems preserved as null
+  services.accounts.save({uid: '42', cookie: 'session=ok'});
+  const pl = await req(base + '/v1/playlists');
+  assert.equal(pl.status, 200);
+  assert.equal(pl.body.totalNumberOfItems, null);
+
+  const tid = (await req(base + '/v1/search/tracks?query=x')).body.items[0].id;
+  // Upstream errors map to 429 and 403 (invalidating account on ACCESS_DENIED)
+  errCode = 'UPSTREAM_RISK_CONTROL';
+  assert.equal((await req(base + '/v1/stream/' + tid + '.mp3')).status, 429);
+  errCode = 'ACCESS_DENIED';
+  assert.equal((await req(base + '/v1/stream/' + tid + '.mp3')).status, 403);
+
+  // Logout is observed and logged without clearing account by default
+  const lo = await req(base + '/v1/oauth2/token/revoke', {method: 'POST', headers: {'User-Agent': 'djay Pro/6.0'}});
+  assert.equal(lo.status, 200);
+  await new Promise((r) => setTimeout(r, 25));
+  assert.match(fs.readFileSync(logFile, 'utf8'), /\[logout\] POST \/oauth2\/token\/revoke ua="djay Pro/);
+});
+
+test('bridge audioSettings overrides DJ client quality (low request -> lossless FLAC, standard -> 128k allowed)', async (t) => {
+  const seenLevels = [];
+  const {base, services} = await startGw(t, {
+    provider: {
+      resolvePlayback(_id, opts) {
+        seenLevels.push({level: opts.level, allowLow: opts.allowLow});
+        if (opts.level === 'lossless') return {url: 'http://127.0.0.1:1/u.flac', mimeType: 'audio/flac', format: 'flac', bitrate: 999000};
+        if (opts.level === 'standard') return {url: 'http://127.0.0.1:1/u.mp3', mimeType: 'audio/mpeg', format: 'mp3', bitrate: 128000};
+        return {url: 'http://127.0.0.1:1/u.mp3', mimeType: 'audio/mpeg', format: 'mp3', bitrate: 320000};
+      },
+    },
+  });
+  const tid = (await req(base + '/v1/search/tracks?query=x')).body.items[0].id;
+
+  // Default: quality=lossless, ignoreClientQuality=true -> even when djay asks LOW, upstream gets lossless & honest FLAC manifest
+  const djayLow = await req(base + '/v1/tracks/' + tid + '/playbackinfopostpaywall?audioquality=LOW', {headers: {'User-Agent': 'djay Pro/6.0'}});
+  assert.equal(djayLow.status, 200);
+  assert.equal(djayLow.body.audioQuality, 'LOSSLESS');
+  assert.equal(JSON.parse(Buffer.from(djayLow.body.manifest, 'base64').toString('utf8')).codecs, 'flac');
+  assert.equal(seenLevels.at(-1).level, 'lossless');
+
+  // Switch live to standard -> 128k passes bitrate gate; djay gets LOW+mp3, Serato gets HIGH+m4a
+  services.audioSettings.save({quality: 'standard'});
+  const djayStd = await req(base + '/v1/tracks/' + tid + '/playbackinfopostpaywall?audioquality=HI_RES', {headers: {'User-Agent': 'djay Pro/6.0'}});
+  assert.equal(djayStd.status, 200);
+  assert.equal(djayStd.body.audioQuality, 'LOW');
+  assert.equal(JSON.parse(Buffer.from(djayStd.body.manifest, 'base64').toString('utf8')).codecs, 'mp3');
+  assert.deepEqual(seenLevels.at(-1), {level: 'standard', allowLow: true});
+
+  const seratoStd = await req(base + '/v1/tracks/' + tid + '/playbackinfopostpaywall?audioquality=HIGH', {headers: {'User-Agent': 'Serato DJ Pro/5.2'}});
+  assert.equal(seratoStd.status, 200);
+  assert.equal(seratoStd.body.audioQuality, 'HIGH');
+  assert.equal(JSON.parse(Buffer.from(seratoStd.body.manifest, 'base64').toString('utf8')).codecs, 'mp4a.40.2');
+
+  // Turning off ignoreClientQuality restores following djay's requested quality
+  services.audioSettings.save({quality: 'lossless', ignoreClientQuality: false});
+  await req(base + '/v1/tracks/' + tid + '/playbackinfopostpaywall?audioquality=HIGH', {headers: {'User-Agent': 'djay Pro/6.0'}});
+  assert.equal(seenLevels.at(-1).level, 'exhigh');
+});
+
+test('uncached FLAC relay enforces audio/flac Content-Type, reuses resolved source, and windows liked tracks', async (t) => {
+  const flacPayload = Buffer.concat([Buffer.from('fLaC'), Buffer.alloc(8192, 7)]);
+  const cdn = http.createServer((_req, res) => {
+    // 模拟上游 CDN 把 FLAC 标成 audio/mpeg 的情况
+    res.writeHead(200, {'Content-Type': 'audio/mpeg', 'Content-Length': flacPayload.length, 'Accept-Ranges': 'bytes'});
+    res.end(flacPayload);
+  });
+  await new Promise((r) => cdn.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => { cdn.close(r); cdn.closeAllConnections?.(); }));
+  const cdnUrl = 'http://127.0.0.1:' + cdn.address().port + '/track.flac';
+
+  let resolveCalls = 0, likedCalls = 0;
+  const likedRows = Array.from({length: 120}, (_, i) => makeTrack('lk' + i, {title: 'Liked ' + i}));
+  const {base, services} = await startGw(t, {
+    provider: {
+      resolvePlayback() {
+        resolveCalls += 1;
+        return {url: cdnUrl, mimeType: 'audio/flac', format: 'flac', bitrate: 999000, size: flacPayload.length};
+      },
+      getLikedTracks(_uid, {limit = 50, offset = 0} = {}) {
+        likedCalls += 1;
+        return {items: likedRows.slice(offset, offset + limit), total: likedRows.length};
+      },
+    },
+  });
+  services.accounts.save({uid: '42', cookie: 'session=ok'});
+
+  const tid = (await req(base + '/v1/search/tracks?query=x')).body.items[0].id;
+  const info = await req(base + '/v1/tracks/' + tid + '/playbackinfopostpaywall?audioquality=HIGH', {headers: {'User-Agent': 'Serato DJ Pro/5.2'}});
+  assert.equal(info.status, 200);
+  const manifest = JSON.parse(Buffer.from(info.body.manifest, 'base64').toString('utf8'));
+  assert.equal(manifest.mimeType, 'audio/flac');
+
+  const streamPath = new URL(manifest.urls[0]).pathname;
+  const stream = await req(base + streamPath, {headers: {'User-Agent': 'Serato DJ Pro/5.2'}});
+  assert.equal(stream.status, 200);
+  assert.equal(stream.headers.get('content-type'), 'audio/flac');
+  assert.equal(Number(stream.headers.get('content-length')), flacPayload.length);
+  assert.equal(resolveCalls, 1);
+
+  const l1 = await req(base + '/v1/users/1/favorites/tracks?limit=50&offset=0');
+  const l2 = await req(base + '/v1/users/1/favorites/tracks?limit=50&offset=50');
+  const l3 = await req(base + '/v1/users/1/favorites/tracks?limit=50&offset=100');
+  assert.equal(l1.body.items.length, 50);
+  assert.equal(l2.body.items.length, 50);
+  assert.equal(l3.body.items.length, 20);
+  assert.equal(likedCalls, 1);
+});
+
+test('editorial UUID playlists map uniquely to curatedPlaylistIds and return 404 beyond available charts', async (t) => {
+  // Single chartPlaylistId only -> first editorial UUID returns 200, second returns 404 (no duplicate charts)
+  const single = await startGw(t);
+  const s1 = await req(single.base + '/v1/playlists/b425db02-07e5-4628-bbb8-b4b1cfeef57f');
+  const s2 = await req(single.base + '/v1/playlists/3dd419f2-ab69-4c94-b418-9e8f7595c684');
+  assert.equal(s1.status, 200);
+  assert.equal(s1.body.uuid, 'pl_amber:chart-1');
+  assert.equal(s2.status, 404);
+
+  // Multiple curatedPlaylistIds -> distinct playlists per editorial UUID, extras 404
+  const multi = await startGw(t, {provider: {curatedPlaylistIds: ['hot-1', 'edm-2']}});
+  const m1 = await req(multi.base + '/v1/playlists/b425db02-07e5-4628-bbb8-b4b1cfeef57f');
+  const m2 = await req(multi.base + '/v1/playlists/3dd419f2-ab69-4c94-b418-9e8f7595c684');
+  const m3 = await req(multi.base + '/v1/playlists/2a943025-3673-4599-b62b-12c9614c0c05');
+  assert.equal(m1.status, 200);
+  assert.equal(m1.body.uuid, 'pl_amber:hot-1');
+  assert.equal(m2.status, 200);
+  assert.equal(m2.body.uuid, 'pl_amber:edm-2');
+  assert.equal(m3.status, 404);
+});
+
+test('TIDAL startup shapes (wrapped playlistsAndFavoritePlaylists, favorites/ids, v2 folders, 31-bit IDs) & generic SQLite persistence', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-tidal-gen-'));
+  const stateDir = path.join(dir, 'state'), sharedDir = path.join(dir, 'shared');
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const makeProv = (ids) => ({
+    searchTracks: () => ({items: ids.map((id) => makeTrack(id, {album: {id: '3000000000', title: 'Big', cover: 'https://img.example/a.jpg'}})), total: ids.length}),
+    searchPlaylists: () => ({items: [{provider: 'amber', id: 'pl-s', title: 'Search PL', trackCount: 1, creator: {id: '3999999999', name: 'BigC'}}], total: 1}),
+    getUserPlaylists: () => ({items: [{provider: 'amber', id: 'pl-1', title: 'My Set', trackCount: 2, creator: {id: '3999999999', name: 'BigC'}}], total: 1}),
+    getTrack: (id) => makeTrack(id),
+    resolvePlayback: () => { throw Object.assign(new Error('rate limited'), {code: 'UPSTREAM_RISK_CONTROL'}); },
+  });
+
+  // 1) generic host persists SQLite track IDs across restarts even when load order flips
+  const s1 = createServices('generic', {stateDir, sharedDir, providers: {amber: makeProv(['186016', '9001'])}});
+  s1.accounts.saveProvider('amber', {uid: '42', cookie: 'session=ok'});
+  const srv1 = http.createServer(createTidalGateway({services: s1, providerName: 'amber', audioDir: path.join(dir, 'a1')}));
+  await new Promise((r) => srv1.listen(0, '127.0.0.1', r));
+  const base1 = 'http://127.0.0.1:' + srv1.address().port;
+  const firstSearch = await req(base1 + '/v1/search/tracks?query=x');
+  const id186 = firstSearch.body.items[0].id;
+  assert.ok(firstSearch.body.items[0].album.id > 0 && firstSearch.body.items[0].album.id <= 2147483647);
+
+  // Wrapped playlistsAndFavoritePlaylists + favorites/ids + v2 folders + /search/playlists
+  const wrapped = await req(base1 + '/v1/users/1/playlistsAndFavoritePlaylists');
+  assert.equal(wrapped.status, 200);
+  assert.equal(wrapped.body.items[0].type, 'USER_CREATED');
+  assert.equal(wrapped.body.items[0].item.uuid, 'pl_amber:pl-1');
+  assert.equal(wrapped.body.items[0].item.sharingLevel, 'PUBLIC');
+  assert.equal(wrapped.body.items[0].item.creator.type, 'USER');
+  assert.ok(wrapped.body.items[0].item.creator.id > 0 && wrapped.body.items[0].item.creator.id <= 2147483647);
+
+  const favIds = await req(base1 + '/v1/users/1/favorites/ids');
+  assert.deepEqual(favIds.body, {TRACK: [], ALBUM: [], ARTIST: [], PLAYLIST: [], VIDEO: [], MIX: []});
+
+  const folders = await req(base1 + '/v2/my-collection/playlists/folders');
+  assert.equal(folders.status, 200);
+  assert.equal(folders.body.items[0].itemType, 'PLAYLIST');
+  assert.equal(folders.body.items[0].data.uuid, 'pl_amber:pl-1');
+
+  const plSearch = await req(base1 + '/v1/search/playlists?query=s');
+  assert.equal(plSearch.body.items[0].uuid, 'pl_amber:pl-s');
+  assert.equal(plSearch.body.items[0].creator.type, 'USER');
+
+  await new Promise((r) => { srv1.close(r); srv1.closeAllConnections?.(); });
+  s1.close();
+
+  // 2) Restart with reversed order -> id186 still maps to 186016, never 9001
+  const s2 = createServices('generic', {stateDir, sharedDir, providers: {amber: makeProv(['9001', '186016'])}});
+  const srv2 = http.createServer(createTidalGateway({services: s2, providerName: 'amber', audioDir: path.join(dir, 'a2')}));
+  await new Promise((r) => srv2.listen(0, '127.0.0.1', r));
+  t.after(async () => { await new Promise((r) => { srv2.close(r); srv2.closeAllConnections?.(); }); s2.close(); });
+  const secondSearch = await req('http://127.0.0.1:' + srv2.address().port + '/v1/search/tracks?query=x');
+  assert.equal(secondSearch.body.items.find((x) => x.title === 'Song 186016').id, id186);
+});

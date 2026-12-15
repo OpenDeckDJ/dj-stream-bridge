@@ -1,0 +1,364 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const {EventEmitter} = require('node:events');
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+const {test} = require('node:test');
+const {createServices} = require('../../src/bridge/service');
+const {createSoundCloudGateway, inspectMp3SampleRate, mp3ByteRanges} = require('../../src/bridge/gateways/soundcloud');
+
+function scriptedSpawn(onSpawn) {
+  return (_bin, args) => {
+    const child = new EventEmitter();
+    child.stderr = new EventEmitter();
+    queueMicrotask(() => {
+      try { onSpawn(child, args); }
+      catch (err) { child.emit('error', err); }
+    });
+    return child;
+  };
+}
+
+async function startSc(t, {providerName = 'amber', audioDir: customAudioDir, spawnImpl, account = {uid: '99', cookie: 'uin=99'}, customProvider} = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-sc-'));
+  const audioDir = customAudioDir || path.join(dir, 'audio');
+  const audioSrv = http.createServer((req, res) => {
+    const buf = Buffer.from('0123456789abcdef');
+    if (req.headers.range === 'bytes=0-3') {
+      res.writeHead(206, {'Content-Type': 'audio/mpeg', 'Content-Length': '4', 'Content-Range': 'bytes 0-3/16', 'Accept-Ranges': 'bytes'});
+      return res.end(buf.subarray(0, 4));
+    }
+    res.writeHead(200, {'Content-Type': 'audio/mpeg', 'Content-Length': '16', 'Accept-Ranges': 'bytes'});
+    res.end(buf);
+  });
+  await new Promise((r) => audioSrv.listen(0, '127.0.0.1', r));
+  const audioUrl = 'http://127.0.0.1:' + audioSrv.address().port + '/track.mp3';
+
+  let playbacks = 0;
+  const provider = {
+    chartPlaylistId: 'chart-sc',
+    searchTracks: (_q, {limit, offset}) => ({
+      items: [{id: 't1', title: 'Track One', artists: [{id: 'ar1', name: 'DJ A'}], album: {title: 'Alb'}, durationMs: 180000}].slice(offset, offset + limit),
+      totalNumberOfItems: 30,
+      total: 30,
+    }),
+    getTrack: (id) => ({id, title: 'Track ' + id, artists: [{id: 'ar1', name: 'DJ A'}], album: {title: 'Alb'}, durationMs: 180000}),
+    getPlaylist: (id) => ({id, title: 'Set ' + id, trackCount: 1, owned: true}),
+    getPlaylistTracks: () => ({items: [{id: 't1', title: 'Track One', artists: [{id: 'ar1', name: 'DJ A'}], durationMs: 180000}], total: 1}),
+    getUserPlaylists: () => ({items: [{id: 'pl-1', title: 'My SC Set', trackCount: 1, owned: true}], total: 1}),
+    getLikedTracks: () => ({items: [{id: 't1', title: 'Liked One', artists: [{id: 'ar1', name: 'DJ A'}], durationMs: 180000}], total: 1}),
+    resolvePlayback: () => { playbacks += 1; return {url: audioUrl, mimeType: 'audio/mpeg', format: 'mp3', bitrate: 320000}; },
+    ...customProvider,
+  };
+  const services = createServices('serato', {stateDir: path.join(dir, 'state'), providers: {[providerName]: provider}});
+  if (account) services.accounts.saveProvider(providerName, account);
+  const handler = createSoundCloudGateway({services, providerName, audioDir, spawnImpl});
+  const server = http.createServer(handler);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(async () => {
+    await new Promise((r) => { server.close(r); server.closeAllConnections?.(); });
+    await new Promise((r) => { audioSrv.close(r); audioSrv.closeAllConnections?.(); });
+    services.close();
+    fs.rmSync(dir, {recursive: true, force: true});
+  });
+  return {base: 'http://127.0.0.1:' + server.address().port, audioDir, playbacks: () => playbacks, services};
+}
+
+async function req(url, init) {
+  const res = await fetch(url, {redirect: 'manual', ...init});
+  const text = await res.text();
+  let body = null;
+  try { body = text ? JSON.parse(text) : null; } catch {}
+  return {status: res.status, headers: res.headers, text, body};
+}
+
+test('OAuth, Go+ features, search pagination, personal library, and rekordbox direct MP3 + beacons', async (t) => {
+  const {base} = await startSc(t);
+  const auth = await req(base + '/authorize?redirect_uri=rekordboxdj://sc&state=xyz');
+  assert.equal(auth.status, 302);
+  assert.match(auth.headers.get('location'), /code=dj-music-bridge-soundcloud&state=xyz/);
+  assert.equal((await req(base + '/oauth/token', {method: 'POST'})).body.access_token, 'dj-music-bridge-soundcloud');
+
+  const feat = await req(base + '/me/features');
+  assert.equal(feat.body.features.content_high_tier, true);
+  assert.equal(feat.body.features.dj_offline, true);
+
+  const search = await req(base + '/v2/search/tracks?q=tech&limit=1&offset=0');
+  assert.equal(search.status, 200);
+  assert.equal(search.body.collection.length, 1);
+  assert.match(search.body.next_href, /offset=1/);
+  const numericId = search.body.collection[0].id;
+
+  // Personal playlists & likes
+  assert.equal((await req(base + '/me/playlists')).body.collection.length, 1);
+  assert.equal((await req(base + '/me/likes/tracks')).body.collection.length, 1);
+
+  // rekordbox /play returns direct MP3 with empty HLS fields + 204 beacons
+  const rbPlay = await req(base + '/tracks/soundcloud:tracks:' + numericId + '/play', {headers: {'User-Agent': 'rekordbox/7.3'}});
+  assert.equal(rbPlay.status, 200);
+  assert.match(rbPlay.body.media.http, /\/stream\.mp3$/);
+  assert.equal(rbPlay.body.media.hls, '');
+  assert.equal((await req(base + '/tracks/' + numericId + '/play/beacons', {method: 'POST'})).status, 204);
+
+  // Direct stream relays Range 206
+  const stream = await req(base + '/v2/tracks/' + numericId + '/p/amber/stream', {headers: {Range: 'bytes=0-3'}});
+  assert.equal(stream.status, 206);
+  assert.equal(stream.text, '0123');
+});
+
+test('Serato fMP4 HLS rewriting, Range/HEAD/416, and ffmpeg failure cleanup', async (t) => {
+  let failOnce = true;
+  const spawnImpl = scriptedSpawn((child, args) => {
+    const out = args[args.length - 1];
+    const segIdx = args.indexOf('-hls_segment_filename');
+    const seg = segIdx >= 0 ? args[segIdx + 1] : null;
+    if (failOnce) {
+      failOnce = false;
+      fs.writeFileSync(out, 'partial');
+      if (seg) fs.writeFileSync(seg, 'partial');
+      child.emit('close', 1);
+      return;
+    }
+    fs.writeFileSync(seg, Buffer.from('0123456789'));
+    fs.writeFileSync(out, '#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MAP:URI="stream.part.m4s",BYTERANGE="4@0"\n#EXTINF:10.0,\nstream.part.m4s\n#EXT-X-ENDLIST\n');
+    child.emit('close', 0);
+  });
+  const {base} = await startSc(t, {spawnImpl});
+  const id = (await req(base + '/v2/search/tracks?q=a')).body.collection[0].id;
+
+  // First ffmpeg failure cleans up .part files so retry succeeds
+  assert.equal((await req(base + '/v2/tracks/' + id + '/p/amber/hls.m3u8')).status, 502);
+  const m3u8 = await req(base + '/v2/tracks/' + id + '/p/amber/hls.m3u8');
+  assert.equal(m3u8.status, 200);
+  assert.equal(m3u8.text.includes('EXT-X-PLAYLIST-TYPE'), false);
+  assert.match(m3u8.text, /https:\/\/api-partners\.soundcloud\.com\/v2\/tracks\/\d+\/p\/amber\/stream\.m4s/);
+
+  const head = await req(base + '/v2/tracks/' + id + '/p/amber/stream.m4s', {method: 'HEAD'});
+  assert.equal(head.status, 200);
+  assert.equal(head.text, '');
+  const part = await req(base + '/v2/tracks/' + id + '/p/amber/stream.m4s', {headers: {Range: 'bytes=2-5'}});
+  assert.equal(part.status, 206);
+  assert.equal(part.text, '2345');
+  assert.equal((await req(base + '/v2/tracks/' + id + '/p/amber/stream.m4s', {headers: {Range: 'bytes=99-120'}})).status, 416);
+});
+
+test('djay.m3u8 emits relative stream.mp3 byte ranges and serves cached 206 without re-resolving', async (t) => {
+  const spawnImpl = scriptedSpawn((child, args) => {
+    fs.writeFileSync(args[args.length - 1], Buffer.alloc(8192, 0x62));
+    child.emit('close', 0);
+  });
+  const {base, playbacks} = await startSc(t, {spawnImpl});
+  const id = (await req(base + '/v2/search/tracks?q=a')).body.collection[0].id;
+
+  const m3u8 = await req(base + '/v2/tracks/' + id + '/p/amber/djay.m3u8', {headers: {'User-Agent': 'djay Pro/6.0'}});
+  assert.equal(m3u8.status, 200);
+  assert.equal(m3u8.text.includes('#EXT-X-MAP'), false);
+  assert.equal(m3u8.text.includes('http'), false);
+  assert.match(m3u8.text, /#EXT-X-BYTERANGE:8192@0\nstream\.mp3/);
+  assert.equal(playbacks(), 1);
+
+  const range = await req(base + '/v2/tracks/' + id + '/p/amber/stream.mp3', {headers: {Range: 'bytes=0-15'}});
+  assert.equal(range.status, 206);
+  assert.equal(range.text.length, 16);
+  assert.equal(playbacks(), 1);
+});
+
+test('two platforms sharing one audioDir keep isolated caches and O(1) ID maps', async (t) => {
+  const sharedAudio = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-sc-shared-'));
+  t.after(() => fs.rmSync(sharedAudio, {recursive: true, force: true}));
+  const mkSpawn = (byte) => scriptedSpawn((child, args) => {
+    fs.writeFileSync(args[args.length - 1], Buffer.alloc(6000, byte));
+    child.emit('close', 0);
+  });
+  const a = await startSc(t, {providerName: 'alpha', audioDir: sharedAudio, spawnImpl: mkSpawn(0x41)});
+  const b = await startSc(t, {providerName: 'beta', audioDir: sharedAudio, spawnImpl: mkSpawn(0x42)});
+  const idA = (await req(a.base + '/v2/search/tracks?q=x')).body.collection[0].id;
+  const idB = (await req(b.base + '/v2/search/tracks?q=x')).body.collection[0].id;
+  await req(a.base + '/v2/tracks/' + idA + '/p/alpha/djay.m3u8');
+  await req(b.base + '/v2/tracks/' + idB + '/p/beta/djay.m3u8');
+  const sA = await req(a.base + '/v2/tracks/' + idA + '/p/alpha/stream.mp3', {headers: {Range: 'bytes=0-3'}});
+  const sB = await req(b.base + '/v2/tracks/' + idB + '/p/beta/stream.mp3', {headers: {Range: 'bytes=0-3'}});
+  assert.equal(sA.text, 'AAAA');
+  assert.equal(sB.text, 'BBBB');
+});
+
+test('SoundCloud artwork proxy handles -large/-t500x500 rewriting and 500-track playlist window cache', async (t) => {
+  const imgSrv = http.createServer((_req, res) => {
+    res.writeHead(200, {'Content-Type': 'image/jpg'});
+    res.end(Buffer.from('IMGOK'));
+  });
+  await new Promise((r) => imgSrv.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => { imgSrv.close(r); imgSrv.closeAllConnections?.(); }));
+  const imgUrl = 'http://127.0.0.1:' + imgSrv.address().port + '/c==/1.jpg';
+
+  let playlistFetches = 0;
+  const rows = Array.from({length: 120}, (_, i) => ({
+    id: 't' + i, title: 'Track ' + i, artists: [{id: 'ar1', name: 'DJ A'}],
+    album: {title: 'Alb', cover: imgUrl}, durationMs: 180000,
+  }));
+  const {base} = await startSc(t, {
+    customProvider: {
+      getPlaylistTracks: (_id, {limit = 50, offset = 0} = {}) => {
+        playlistFetches += 1;
+        return {items: rows.slice(offset, offset + limit), total: rows.length};
+      },
+    },
+  });
+  const p1 = await req(base + '/playlists/pl-1/tracks?limit=50&offset=0');
+  const p2 = await req(base + '/playlists/pl-1/tracks?limit=50&offset=50');
+  const p3 = await req(base + '/playlists/pl-1/tracks?limit=50&offset=100');
+  assert.equal(p1.body.collection.length, 50);
+  assert.equal(p2.body.collection.length, 50);
+  assert.equal(p3.body.collection.length, 20);
+  assert.equal(playlistFetches, 1);
+
+  const art = p1.body.collection[0].artwork_url;
+  assert.match(art, /^https:\/\/api-partners\.soundcloud\.com\/images\/n2_[0-9a-f]+-large\.jpg$/);
+  const artPath = new URL(art).pathname;
+  const fetched = await req(base + artPath.replace('-large.jpg', '-t500x500.jpg'));
+  assert.equal(fetched.status, 200);
+  assert.equal(fetched.headers.get('content-type'), 'image/jpeg');
+  assert.equal(fetched.text, 'IMGOK');
+});
+
+test('SoundCloud numeric IDs persist in sharedDir across gateway restarts without audioDir', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-sc-persist-'));
+  const stateDir = path.join(dir, 'state');
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+
+  const makeProvider = () => ({
+    searchTracks: () => ({items: [{id: 'track-raw-99', title: 'Persist Me', artists: [{id: 'ar1', name: 'DJ'}], durationMs: 180000}], total: 1}),
+    getTrack: (id) => {
+      if (id !== 'track-raw-99') throw Object.assign(new Error('not found'), {status: 404, code: 'NOT_FOUND'});
+      return {id, title: 'Persist Me', artists: [{id: 'ar1', name: 'DJ'}], durationMs: 180000};
+    },
+    resolvePlayback: () => ({url: 'http://127.0.0.1:1/unused.mp3', mimeType: 'audio/mpeg', format: 'mp3', bitrate: 320000}),
+  });
+
+  const s1 = createServices('serato', {stateDir, providers: {amber: makeProvider()}});
+  const srv1 = http.createServer(createSoundCloudGateway({services: s1, providerName: 'amber'}));
+  await new Promise((r) => srv1.listen(0, '127.0.0.1', r));
+  const search = await req('http://127.0.0.1:' + srv1.address().port + '/v2/search/tracks?q=p');
+  const numericId = search.body.collection[0].id;
+  await new Promise((r) => setTimeout(r, 220));
+  await new Promise((r) => { srv1.close(r); srv1.closeAllConnections?.(); });
+  s1.close();
+  assert.equal(fs.existsSync(path.join(s1.sharedDir, 'sc-ids-amber.json')), true);
+
+  const s2 = createServices('serato', {stateDir, providers: {amber: makeProvider()}});
+  const srv2 = http.createServer(createSoundCloudGateway({services: s2, providerName: 'amber'}));
+  await new Promise((r) => srv2.listen(0, '127.0.0.1', r));
+  t.after(async () => {
+    await new Promise((r) => { srv2.close(r); srv2.closeAllConnections?.(); });
+    s2.close();
+  });
+  const play = await req('http://127.0.0.1:' + srv2.address().port + '/tracks/soundcloud:tracks:' + numericId + '/play', {headers: {'User-Agent': 'djay Pro/6.0'}});
+  assert.equal(play.status, 200);
+  assert.equal(play.body.track.id, numericId);
+});
+
+test('inspectMp3SampleRate detects 44.1kHz vs 48kHz and mp3ByteRanges aligns to MP3 frame boundaries', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-sc-mp3-'));
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+
+  const makeMp3 = (headerByte2, frameSize, frames) => {
+    const id3 = Buffer.from([0x49, 0x44, 0x33, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, ...Buffer.alloc(16)]);
+    const body = Buffer.alloc(frameSize * frames, 0x11);
+    for (let i = 0; i < frames; i += 1) {
+      const off = i * frameSize;
+      body[off] = 0xff; body[off + 1] = 0xfb; body[off + 2] = headerByte2; body[off + 3] = 0x00;
+    }
+    return Buffer.concat([id3, body]);
+  };
+
+  const f44 = path.join(dir, '44k.mp3');
+  const f48 = path.join(dir, '48k.mp3');
+  const buf44 = makeMp3(0xe0, 1044, 8);
+  fs.writeFileSync(f44, buf44);
+  fs.writeFileSync(f48, makeMp3(0xe4, 960, 8));
+
+  assert.equal(inspectMp3SampleRate(f44), 44100);
+  assert.equal(inspectMp3SampleRate(f48), 48000);
+
+  const ranges = mp3ByteRanges(f44, 2500);
+  assert.ok(ranges.length >= 3);
+  assert.equal(ranges[0].offset, 0);
+  let cursor = 0;
+  for (let i = 0; i < ranges.length; i += 1) {
+    assert.equal(ranges[i].offset, cursor);
+    if (i > 0) {
+      assert.equal(buf44[ranges[i].offset], 0xff);
+      assert.equal(buf44[ranges[i].offset + 1], 0xfb);
+    }
+    cursor += ranges[i].length;
+  }
+  assert.equal(cursor, buf44.length);
+});
+
+test('SoundCloud enforces positive 31-bit IDs, handles /connect, pagination via total, stale playlists, and signed int32 recovery', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-sc-hard-'));
+  const audioDir = path.join(dir, 'audio');
+  fs.mkdirSync(audioDir, {recursive: true});
+  // Legacy v1 store with an unsigned >2^31-1 mapping (2457752037 -> signed -1837215259)
+  fs.writeFileSync(path.join(audioDir, 'sc-ids-amber.json'), JSON.stringify({'186016': 2457752037}));
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+
+  const {base} = await startSc(t, {
+    audioDir,
+    customProvider: {
+      searchTracks: (_q, {limit, offset}) => ({
+        items: [{id: '186016', title: 'High Hash', artists: [{id: 'ar1', name: 'DJ'}], durationMs: 180000}].slice(0, limit),
+        total: 40,
+      }),
+      getUserPlaylists: (_u, {limit = 50, offset = 0} = {}) => {
+        const all = [
+          {id: '186016', title: 'Same Raw PL', trackCount: 5, creator: {name: 'BigC'}},
+          {id: '186017', title: 'Second PL', trackCount: 2, creator: {name: 'BigC'}},
+        ];
+        return {items: all.slice(offset, offset + limit), total: all.length};
+      },
+      getPlaylist: (id) => {
+        if (id === '3467690904') throw Object.assign(new Error('missing'), {code: 'NOT_FOUND'});
+        return {id, title: 'Set ' + id, trackCount: 1};
+      },
+      getPlaylistTracks: (id) => {
+        if (id === '3467690904') throw Object.assign(new Error('missing'), {code: 'NOT_FOUND'});
+        return {items: [{id: '186016', title: 'High Hash', artists: [{id: 'ar1', name: 'DJ'}], durationMs: 180000}], total: 40};
+      },
+    },
+  });
+
+  // /connect redirects like /authorize
+  const conn = await req(base + '/connect?redirect_uri=seratodjpro://sc&state=s9');
+  assert.equal(conn.status, 302);
+  assert.match(conn.headers.get('location'), /code=dj-music-bridge-soundcloud&state=s9/);
+
+  // 31-bit IDs + next_href when provider returns only total (no totalNumberOfItems)
+  const s = await req(base + '/v2/search/tracks?q=a&limit=1&offset=0');
+  const tr = s.body.collection[0];
+  assert.ok(tr.id >= 1 && tr.id <= 2147483647);
+  assert.ok(tr.user.id >= 1 && tr.user.id <= 2147483647);
+  assert.match(s.body.next_href, /offset=1/);
+
+  const pl = await req(base + '/me/playlists?limit=1&offset=0');
+  assert.ok(pl.body.collection[0].id >= 1 && pl.body.collection[0].id <= 2147483647);
+  assert.ok(pl.body.collection[0].user.id >= 1 && pl.body.collection[0].user.id <= 2147483647);
+  assert.match(pl.body.next_href, /offset=1/);
+  assert.notEqual(pl.body.collection[0].id, tr.id); // separate track vs playlist namespaces
+
+  // Signed negative int32 URN recovers legacy unsigned mapping
+  const negPlay = await req(base + '/tracks/soundcloud:tracks:-1837215259/play');
+  assert.equal(negPlay.status, 200);
+  assert.equal(negPlay.body.track.title, 'Track 186016');
+
+  // Stale playlist URN returns benign 200 instead of 404 banner
+  const staleMeta = await req(base + '/playlists/soundcloud:playlists:3467690904');
+  assert.equal(staleMeta.status, 200);
+  assert.equal(staleMeta.body.track_count, 0);
+  const staleTracks = await req(base + '/playlists/soundcloud:playlists:3467690904/tracks');
+  assert.equal(staleTracks.status, 200);
+  assert.deepEqual(staleTracks.body, {collection: [], next_href: null});
+});

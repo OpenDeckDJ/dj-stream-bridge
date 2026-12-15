@@ -1,0 +1,54 @@
+name: Catalog router & Release Builds
+
+on:
+  push:
+    paths:
+      - 'cli.js'
+      - 'src/**'
+      - 'native/routepeer/**'
+      - 'native/virtualdj/**'
+      - 'native/launcher/**'
+      - 'scripts/**'
+      - 'test/**'
+      - 'docs/plugin-host.md'
+      - 'package.json'
+      - 'README.md'
+      - '.github/workflows/catalog-router.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.x'
+          cache: false
+      - name: Run host tests
+        run: npm run test:host
+      - name: Run bridge tests
+        run: npm run test:bridge
+      - if: runner.os == 'macOS'
+        name: Verify public export
+        run: ./scripts/export-public.sh "$RUNNER_TEMP/bridge-public" --verify
+      - name: Package runnable release bundle (.app / single-file .exe)
+        run: node scripts/package-release.js --out dist
+      - name: Upload macOS / Windows release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: DJ-Music-Bridge-${{ runner.os }}-${{ runner.arch }}
+          path: |
+            dist/DJ-Music-Bridge-*.zip
+          if-no-files-found: error

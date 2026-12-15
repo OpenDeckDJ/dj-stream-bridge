@@ -1,0 +1,348 @@
+#import <Cocoa/Cocoa.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/file.h>
+#include <unistd.h>
+
+static NSString *gAppBundleDir(void) {
+  return [[NSBundle mainBundle] bundlePath];
+}
+
+static NSString *gNodeBinaryPath(void) {
+  return [gAppBundleDir() stringByAppendingPathComponent:@"Contents/Runtime/node"];
+}
+
+static NSString *gCliScriptPath(void) {
+  return [gAppBundleDir() stringByAppendingPathComponent:@"Contents/Resources/app/cli.js"];
+}
+
+static NSString *gResolveStateDir(void) {
+  NSString *envDir = [[[NSProcessInfo processInfo] environment] objectForKey:@"BRIDGE_STATE_DIR"];
+  if (envDir.length > 0) return envDir;
+
+  NSFileManager *fm = [NSFileManager defaultManager];
+  NSString *bundlePath = gAppBundleDir();
+  NSString *parentDir = [bundlePath stringByDeletingLastPathComponent];
+  BOOL translocated = [bundlePath containsString:@"/AppTranslocation/"];
+  BOOL inApplications = [parentDir isEqualToString:@"/Applications"] || [parentDir hasSuffix:@"/Applications"];
+  NSString *portablePlugins = [parentDir stringByAppendingPathComponent:@"plugins"];
+  BOOL isDir = NO;
+  if (!translocated && !inApplications &&
+      [fm fileExistsAtPath:portablePlugins isDirectory:&isDir] && isDir &&
+      [fm isWritableFileAtPath:parentDir]) {
+    return parentDir;
+  }
+
+  NSArray<NSString *> *paths = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES);
+  NSString *base = paths.count > 0 ? paths[0] : [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support"];
+  return [base stringByAppendingPathComponent:@"DJ Music Bridge"];
+}
+
+static void gEnsureDir(NSString *dir) {
+  [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                            withIntermediateDirectories:YES
+                                             attributes:nil
+                                                  error:nil];
+}
+
+@interface BridgeAppDelegate : NSObject <NSApplicationDelegate>
+@property (nonatomic, strong) NSStatusItem *statusItem;
+@property (nonatomic, strong) NSTask *nodeTask;
+@property (nonatomic, strong) NSPipe *stdinPipe;
+@property (nonatomic, strong) NSPipe *stdoutPipe;
+@property (nonatomic, strong) NSPipe *stderrPipe;
+@property (nonatomic, strong) NSFileHandle *logHandle;
+@property (nonatomic, strong) NSMutableString *recentErrors;
+@property (nonatomic, copy) NSString *stateDir;
+@property (nonatomic, copy) NSString *pluginsDir;
+@property (nonatomic, assign) int lockFd;
+@property (nonatomic, assign) BOOL shuttingDown;
+@property (nonatomic, assign) BOOL panelReady;
+@property (nonatomic, strong) dispatch_source_t sigUsr1Source;
+@end
+
+@implementation BridgeAppDelegate
+
+- (void)writeLog:(NSString *)line {
+  if (!self.logHandle || !line.length) return;
+  NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+  @try { [self.logHandle writeData:data]; } @catch (NSException *ignored) {}
+}
+
+- (void)sendCommand:(NSString *)cmd {
+  if (!self.nodeTask || !self.nodeTask.isRunning || !self.stdinPipe) return;
+  NSData *data = [[cmd stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
+  @try { [[self.stdinPipe fileHandleForWriting] writeData:data]; } @catch (NSException *ignored) {}
+}
+
+- (BOOL)acquireSingleInstanceLock {
+  NSString *lockDir = [self.stateDir stringByAppendingPathComponent:@".state"];
+  gEnsureDir(lockDir);
+  NSString *lockPath = [lockDir stringByAppendingPathComponent:@"app.lock"];
+  int fd = open(lockPath.fileSystemRepresentation, O_CREAT | O_RDWR, 0600);
+  if (fd < 0) return YES;
+
+  if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    char buf[64] = {0};
+    ssize_t n = pread(fd, buf, sizeof(buf) - 1, 0);
+    if (n > 0) {
+      pid_t existing = (pid_t)strtol(buf, NULL, 10);
+      if (existing > 1) kill(existing, SIGUSR1);
+    }
+    close(fd);
+    return NO;
+  }
+
+  ftruncate(fd, 0);
+  NSString *pidStr = [NSString stringWithFormat:@"%d\n", getpid()];
+  NSData *pidData = [pidStr dataUsingEncoding:NSUTF8StringEncoding];
+  (void)pwrite(fd, pidData.bytes, pidData.length, 0);
+  self.lockFd = fd;
+  return YES;
+}
+
+- (void)setupStatusBar {
+  self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
+  NSStatusBarButton *btn = self.statusItem.button;
+  if (btn) {
+    btn.title = @"DJ Bridge";
+    btn.toolTip = @"DJ Music Bridge 运行中";
+  }
+
+  NSMenu *menu = [[NSMenu alloc] initWithTitle:@"DJ Music Bridge"];
+  NSMenuItem *openItem = [[NSMenuItem alloc] initWithTitle:@"打开控制面板" action:@selector(openControlPanel:) keyEquivalent:@""];
+  openItem.target = self;
+  [menu addItem:openItem];
+
+  NSMenuItem *pluginsItem = [[NSMenuItem alloc] initWithTitle:@"打开插件目录..." action:@selector(openPluginsFolder:) keyEquivalent:@""];
+  pluginsItem.target = self;
+  [menu addItem:pluginsItem];
+
+  [menu addItem:[NSMenuItem separatorItem]];
+
+  NSMenuItem *restoreItem = [[NSMenuItem alloc] initWithTitle:@"停止网关并还原网络" action:@selector(restoreNetwork:) keyEquivalent:@""];
+  restoreItem.target = self;
+  [menu addItem:restoreItem];
+
+  NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"退出 DJ Music Bridge" action:@selector(quitApp:) keyEquivalent:@"q"];
+  quitItem.target = self;
+  [menu addItem:quitItem];
+
+  self.statusItem.menu = menu;
+}
+
+- (void)setupMainMenu {
+  NSMenu *mainMenu = [[NSMenu alloc] init];
+  NSMenuItem *appItem = [[NSMenuItem alloc] init];
+  [mainMenu addItem:appItem];
+  NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"DJ Music Bridge"];
+  NSMenuItem *openItem = [[NSMenuItem alloc] initWithTitle:@"打开控制面板" action:@selector(openControlPanel:) keyEquivalent:@"o"];
+  openItem.target = self;
+  [appMenu addItem:openItem];
+  NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"退出 DJ Music Bridge" action:@selector(quitApp:) keyEquivalent:@"q"];
+  quitItem.target = self;
+  [appMenu addItem:quitItem];
+  appItem.submenu = appMenu;
+  [NSApp setMainMenu:mainMenu];
+}
+
+- (void)showFatalAlert:(NSString *)title detail:(NSString *)detail {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.alertStyle = NSAlertStyleCritical;
+    alert.messageText = title;
+    alert.informativeText = detail ?: @"请查看日志或运行「紧急还原系统网络.command」。";
+    [alert addButtonWithTitle:@"好"];
+    [alert runModal];
+    [NSApp terminate:nil];
+  });
+}
+
+- (void)startBackend {
+  NSString *nodePath = gNodeBinaryPath();
+  NSString *cliPath = gCliScriptPath();
+  NSFileManager *fm = [NSFileManager defaultManager];
+  if (![fm isExecutableFileAtPath:nodePath]) {
+    [self showFatalAlert:@"找不到内置运行环境" detail:[@"缺少内置 Node 运行时：" stringByAppendingString:nodePath]];
+    return;
+  }
+  if (![fm fileExistsAtPath:cliPath]) {
+    [self showFatalAlert:@"找不到主程序文件" detail:[@"缺少主入口：" stringByAppendingString:cliPath]];
+    return;
+  }
+
+  NSString *logDir = [self.stateDir stringByAppendingPathComponent:@".state"];
+  gEnsureDir(logDir);
+  NSString *logPath = [logDir stringByAppendingPathComponent:@"app.log"];
+  if (![fm fileExistsAtPath:logPath]) [fm createFileAtPath:logPath contents:nil attributes:nil];
+  self.logHandle = [NSFileHandle fileHandleForWritingAtPath:logPath];
+  [self.logHandle truncateFileAtOffset:0];
+  self.recentErrors = [NSMutableString string];
+
+  NSTask *task = [[NSTask alloc] init];
+  task.executableURL = [NSURL fileURLWithPath:nodePath];
+  task.arguments = @[cliPath, @"panel", @"--port", @"0"];
+  task.currentDirectoryURL = [NSURL fileURLWithPath:[cliPath stringByDeletingLastPathComponent]];
+
+  NSMutableDictionary *env = [NSMutableDictionary dictionaryWithDictionary:[[NSProcessInfo processInfo] environment]];
+  env[@"BRIDGE_STATE_DIR"] = self.stateDir;
+  env[@"BRIDGE_APP_MODE"] = @"1";
+  NSString *nodeDir = [nodePath stringByDeletingLastPathComponent];
+  NSString *curPath = env[@"PATH"] ?: @"/usr/bin:/bin:/usr/sbin:/sbin";
+  env[@"PATH"] = [NSString stringWithFormat:@"%@:/opt/homebrew/bin:/usr/local/bin:%@", nodeDir, curPath];
+  task.environment = env;
+
+  self.stdinPipe = [NSPipe pipe];
+  self.stdoutPipe = [NSPipe pipe];
+  self.stderrPipe = [NSPipe pipe];
+  task.standardInput = self.stdinPipe;
+  task.standardOutput = self.stdoutPipe;
+  task.standardError = self.stderrPipe;
+
+  __weak typeof(self) weakSelf = self;
+  self.stdoutPipe.fileHandleForReading.readabilityHandler = ^(NSFileHandle *h) {
+    NSData *d = [h availableData];
+    if (d.length == 0) { h.readabilityHandler = nil; return; }
+    NSString *s = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+    if (!s) return;
+    [weakSelf writeLog:s];
+    if ([s containsString:@"控制面板 http://127.0.0.1:"]) {
+      weakSelf.panelReady = YES;
+    }
+  };
+  self.stderrPipe.fileHandleForReading.readabilityHandler = ^(NSFileHandle *h) {
+    NSData *d = [h availableData];
+    if (d.length == 0) { h.readabilityHandler = nil; return; }
+    NSString *s = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+    if (!s) return;
+    [weakSelf writeLog:s];
+    @synchronized (weakSelf.recentErrors) {
+      [weakSelf.recentErrors appendString:s];
+      if (weakSelf.recentErrors.length > 1200) {
+        [weakSelf.recentErrors deleteCharactersInRange:NSMakeRange(0, weakSelf.recentErrors.length - 1200)];
+      }
+    }
+  };
+
+  task.terminationHandler = ^(NSTask *ended) {
+    weakSelf.stdoutPipe.fileHandleForReading.readabilityHandler = nil;
+    weakSelf.stderrPipe.fileHandleForReading.readabilityHandler = nil;
+    if (weakSelf.shuttingDown) return;
+    int code = ended.terminationStatus;
+    if (!weakSelf.panelReady || code != 0) {
+      NSString *errText = nil;
+      @synchronized (weakSelf.recentErrors) {
+        errText = [weakSelf.recentErrors stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+      }
+      if (!errText.length) errText = [NSString stringWithFormat:@"后台服务意外退出（退出码 %d）。", code];
+      [weakSelf showFatalAlert:@"DJ Music Bridge 启动失败" detail:errText];
+    } else {
+      dispatch_async(dispatch_get_main_queue(), ^{ [NSApp terminate:nil]; });
+    }
+  };
+
+  NSError *launchErr = nil;
+  if (![task launchAndReturnError:&launchErr]) {
+    [self showFatalAlert:@"无法启动 DJ Music Bridge" detail:launchErr.localizedDescription];
+    return;
+  }
+  self.nodeTask = task;
+}
+
+- (void)applicationDidFinishLaunching:(NSNotification *)notification {
+  self.stateDir = gResolveStateDir();
+  self.pluginsDir = [self.stateDir stringByAppendingPathComponent:@"plugins"];
+  gEnsureDir(self.pluginsDir);
+
+  if (![self acquireSingleInstanceLock]) {
+    [NSApp terminate:nil];
+    return;
+  }
+
+  signal(SIGUSR1, SIG_IGN);
+  self.sigUsr1Source = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGUSR1, 0, dispatch_get_main_queue());
+  __weak typeof(self) weakSelf = self;
+  dispatch_source_set_event_handler(self.sigUsr1Source, ^{
+    [weakSelf sendCommand:@"open"];
+  });
+  dispatch_resume(self.sigUsr1Source);
+
+  [self setupMainMenu];
+  [self setupStatusBar];
+  [self startBackend];
+}
+
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
+  [self sendCommand:@"open"];
+  return NO;
+}
+
+- (IBAction)openControlPanel:(id)sender {
+  [self sendCommand:@"open"];
+}
+
+- (IBAction)openPluginsFolder:(id)sender {
+  gEnsureDir(self.pluginsDir);
+  [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:self.pluginsDir]];
+}
+
+- (IBAction)restoreNetwork:(id)sender {
+  [self sendCommand:@"restore"];
+}
+
+- (IBAction)quitApp:(id)sender {
+  [NSApp terminate:sender];
+}
+
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+  self.shuttingDown = YES;
+  if (self.nodeTask && self.nodeTask.isRunning) {
+    [self sendCommand:@"shutdown"];
+    @try { [[self.stdinPipe fileHandleForWriting] closeFile]; } @catch (NSException *ignored) {}
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:8.0];
+    while (self.nodeTask.isRunning && [deadline timeIntervalSinceNow] > 0) {
+      usleep(50000);
+    }
+    if (self.nodeTask.isRunning) {
+      [self.nodeTask terminate];
+      NSDate *killDeadline = [NSDate dateWithTimeIntervalSinceNow:2.0];
+      while (self.nodeTask.isRunning && [killDeadline timeIntervalSinceNow] > 0) {
+        usleep(50000);
+      }
+    }
+  }
+  if (self.lockFd >= 0) {
+    flock(self.lockFd, LOCK_UN);
+    close(self.lockFd);
+    self.lockFd = -1;
+  }
+  return NSTerminateNow;
+}
+
+@end
+
+int main(int argc, const char *argv[]) {
+  @autoreleasepool {
+    if (argc > 1 && ((argv[1][0] == '-' && strncmp(argv[1], "-psn_", 5) != 0) || strcmp(argv[1], "route") == 0 || strcmp(argv[1], "host") == 0)) {
+      NSString *nodePath = gNodeBinaryPath();
+      NSString *cliPath = gCliScriptPath();
+      NSString *stateDir = gResolveStateDir();
+      setenv("BRIDGE_STATE_DIR", stateDir.fileSystemRepresentation, 0);
+      char **childArgv = calloc((size_t)argc + 2, sizeof(char *));
+      childArgv[0] = (char *)nodePath.fileSystemRepresentation;
+      childArgv[1] = (char *)cliPath.fileSystemRepresentation;
+      for (int i = 1; i < argc; i += 1) childArgv[i + 1] = (char *)argv[i];
+      childArgv[argc + 1] = NULL;
+      execv(childArgv[0], childArgv);
+      return 1;
+    }
+
+    NSApplication *app = [NSApplication sharedApplication];
+    [app setActivationPolicy:NSApplicationActivationPolicyRegular];
+    BridgeAppDelegate *delegate = [[BridgeAppDelegate alloc] init];
+    delegate.lockFd = -1;
+    [app setDelegate:delegate];
+    [app run];
+  }
+  return 0;
+}

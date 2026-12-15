@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 520" width="1200" height="520" role="img" aria-label="DJ Music Bridge Three-Layer Architecture">
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#10131b"/>
+      <stop offset="100%" stop-color="#141824"/>
+    </linearGradient>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#e2a34a"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#8fbf8a"/>
+    </marker>
+    <marker id="arrowSlate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#7c87a3"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="520" rx="18" fill="url(#bg2)" stroke="#2b3245" stroke-width="1.5"/>
+
+  <g font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', sans-serif">
+    <text x="36" y="42" fill="#e2a34a" font-size="12" font-weight="700" letter-spacing="1.4">SYSTEM ARCHITECTURE · 三层解耦架构</text>
+    <text x="36" y="64" fill="#a39e93" font-size="13">Single bindings.json + slot-accounts.json + audio-settings.json drives 17650 Host, 443 Entry Gateway, and Control Panel</text>
+
+    <!-- LAYER 1 -->
+    <rect x="32" y="84" width="1136" height="106" rx="14" fill="#181d28" stroke="#323a4e"/>
+    <rect x="48" y="98" width="190" height="24" rx="12" fill="#8fbf8a" fill-opacity="0.14"/>
+    <text x="143" y="114" text-anchor="middle" fill="#8fbf8a" font-size="11.5" font-weight="700">LAYER 1 · DJ CLIENTS</text>
+
+    <rect x="48" y="130" width="210" height="46" rx="10" fill="#11141d" stroke="#2c3345"/>
+    <text x="64" y="150" fill="#e8e6e1" font-size="13" font-weight="600">djay Pro / Serato / rekordbox</text>
+    <text x="64" y="166" fill="#8d96aa" font-size="10.5">Built-in Streaming Slots (HTTPS :443)</text>
+
+    <rect x="276" y="130" width="236" height="46" rx="10" fill="#11141d" stroke="#e2a34a" stroke-opacity="0.5"/>
+    <text x="292" y="150" fill="#e8e6e1" font-size="13" font-weight="600">VirtualDJ Pro (Native Plugin)</text>
+    <text x="292" y="166" fill="#e2a34a" font-size="10.5">DJMusicBridge.bundle / .dll → HTTP :17650</text>
+
+    <rect x="530" y="130" width="290" height="46" rx="10" fill="#11141d" stroke="#2c3345"/>
+    <text x="546" y="150" fill="#e8e6e1" font-size="13" font-weight="600">Process Identity Resolver (routepeer)</text>
+    <text x="546" y="166" fill="#8d96aa" font-size="10.5">macOS libproc / Windows TCP Table → Client ID</text>
+
+    <rect x="838" y="130" width="312" height="46" rx="10" fill="#11141d" stroke="#2c3345"/>
+    <text x="854" y="150" fill="#e8e6e1" font-size="13" font-weight="600">Client Adapters (clients/*.js)</text>
+    <text x="854" y="166" fill="#8d96aa" font-size="10.5">String vs Int Track IDs · Shapes · M3U8 Export</text>
+
+    <!-- Arrows L1 -> L2 -->
+    <line x1="152" y1="190" x2="152" y2="226" stroke="#e2a34a" stroke-width="2" marker-end="url(#arrowAmber)"/>
+    <line x1="394" y1="190" x2="394" y2="226" stroke="#8fbf8a" stroke-width="2" marker-end="url(#arrowGreen)"/>
+    <line x1="675" y1="190" x2="675" y2="226" stroke="#7c87a3" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arrowSlate)"/>
+
+    <!-- LAYER 2 -->
+    <rect x="32" y="232" width="1136" height="122" rx="14" fill="#181d28" stroke="#e2a34a" stroke-opacity="0.55"/>
+    <rect x="48" y="246" width="276" height="24" rx="12" fill="#e2a34a" fill-opacity="0.16"/>
+    <text x="186" y="262" text-anchor="middle" fill="#e2a34a" font-size="11.5" font-weight="700">LAYER 2 · UNIFIED LOCAL RUNTIME</text>
+
+    <rect x="48" y="278" width="266" height="62" rx="10" fill="#11141d" stroke="#e2a34a" stroke-opacity="0.45"/>
+    <text x="64" y="299" fill="#e2a34a" font-size="13" font-weight="600">443 Entry Gateway (entry-server.js)</text>
+    <text x="64" y="316" fill="#c7cad4" font-size="10.5">TIDAL + SoundCloud + Kuvo + Cover Proxy</text>
+    <text x="64" y="331" fill="#8d96aa" font-size="10">Declarative entry-modules.js · Unbound → Passthrough</text>
+
+    <rect x="330" y="278" width="268" height="62" rx="10" fill="#11141d" stroke="#8fbf8a" stroke-opacity="0.45"/>
+    <text x="346" y="299" fill="#8fbf8a" font-size="13" font-weight="600">17650 Plugin Host (plugin-host.js)</text>
+    <text x="346" y="316" fill="#c7cad4" font-size="10.5">OnlineSource HTTP v1 · Playback Table · Range</text>
+    <text x="346" y="331" fill="#8d96aa" font-size="10">Live Hot-Reload on bindings.json · Zero Downtime</text>
+
+    <rect x="614" y="278" width="260" height="62" rx="10" fill="#11141d" stroke="#2c3345"/>
+    <text x="630" y="299" fill="#e8e6e1" font-size="13" font-weight="600">Shared Core (service.js)</text>
+    <text x="630" y="316" fill="#c7cad4" font-size="10.5">AsyncLocalStorage Slot &amp; Cookie Isolation</text>
+    <text x="630" y="331" fill="#8d96aa" font-size="10">Catalog Cache · Playlist CRUD · Audio Planner</text>
+
+    <rect x="890" y="278" width="260" height="62" rx="10" fill="#11141d" stroke="#2c3345"/>
+    <text x="906" y="299" fill="#e8e6e1" font-size="13" font-weight="600">Control Panel &amp; Recovery</text>
+    <text x="906" y="316" fill="#c7cad4" font-size="10.5">1-Click 443 · Pure-Node CA · Hosts Rollback</text>
+    <text x="906" y="331" fill="#8d96aa" font-size="10">panel-server.js · platform-integration · recovery</text>
+
+    <!-- Arrows L2 -> L3 -->
+    <line x1="180" y1="354" x2="180" y2="390" stroke="#e2a34a" stroke-width="2" marker-end="url(#arrowAmber)"/>
+    <line x1="464" y1="354" x2="464" y2="390" stroke="#8fbf8a" stroke-width="2" marker-end="url(#arrowGreen)"/>
+    <line x1="744" y1="354" x2="744" y2="390" stroke="#e2a34a" stroke-width="2" marker-end="url(#arrowAmber)"/>
+    <line x1="1020" y1="354" x2="1020" y2="390" stroke="#7c87a3" stroke-width="1.8" marker-end="url(#arrowSlate)"/>
+
+    <!-- LAYER 3 -->
+    <rect x="32" y="396" width="1136" height="98" rx="14" fill="#181d28" stroke="#323a4e"/>
+    <rect x="48" y="408" width="286" height="22" rx="11" fill="#6d8cff" fill-opacity="0.16"/>
+    <text x="191" y="423" text-anchor="middle" fill="#9fb4ff" font-size="11" font-weight="700">LAYER 3 · PLUGINS &amp; SHARED STATE</text>
+
+    <rect x="48" y="438" width="330" height="44" rx="10" fill="#11141d" stroke="#2c3345"/>
+    <text x="64" y="456" fill="#e8e6e1" font-size="12.5" font-weight="600">Pluggable Music Providers (plugins/*.js)</text>
+    <text x="64" y="472" fill="#8d96aa" font-size="10.5">Plaintext Single-File JS · Kept Out of Public Repo</text>
+
+    <rect x="394" y="438" width="350" height="44" rx="10" fill="#11141d" stroke="#2c3345"/>
+    <text x="410" y="456" fill="#e8e6e1" font-size="12.5" font-weight="600">Shared Vault (shared/*-account.json)</text>
+    <text x="410" y="472" fill="#8d96aa" font-size="10.5">Multi-Account Profiles · SQLite Lock · Startup Verify</text>
+
+    <rect x="760" y="438" width="390" height="44" rx="10" fill="#11141d" stroke="#2c3345"/>
+    <text x="776" y="456" fill="#e8e6e1" font-size="12.5" font-weight="600">Shared Config (bindings · slot-accounts · audio-settings)</text>
+    <text x="776" y="472" fill="#8d96aa" font-size="10.5">Atomic Cross-Process JSON · Instant Live Hot-Swap</text>
+  </g>
+</svg>

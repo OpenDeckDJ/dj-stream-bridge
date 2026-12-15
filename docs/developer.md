@@ -1,0 +1,153 @@
+# 开发者文档
+
+[返回主页 README](../README.md) · [English Developer Docs](developer.en.md) · [公开宿主规范](plugin-host.md)
+
+---
+
+## 1. 仓库分层与目录结构
+
+<p align="center">
+  <img src="assets/architecture.svg" alt="DJ Music Bridge 三层解耦架构图" width="100%" />
+</p>
+
+仓库按「**可独立公开的通用插件宿主**」与「**完整版桥接扩展**」清晰分层，目录边界即发布边界：
+
+```text
+dj-stream-bridge/
+├── cli.js                    # 唯一命令行入口（默认宿主 / panel / host / --restore / --uninstall / route）
+├── src/
+│   ├── host/                 # 公开版通用插件宿主（scripts/export-public.sh 整目录导出）
+│   │   ├── index.js          # 17650 宿主启停、热重载与生命周期
+│   │   ├── plugins.js        # 单文件插件发现、校验与注册
+│   │   ├── transport.js      # 通用 HTTP 传输与跨平台状态目录
+│   │   ├── bindings.js       # 软件与槽位绑定快照
+│   │   ├── router.js         # 本机 TCP 进程路由（调用 routepeer）
+│   │   ├── slots.js          # /v1/slots 槽位路由
+│   │   ├── entries.js        # 声明式入口注册表与按需网络计划
+│   │   ├── catalog/          # formats、serato-ids、read/write/cache、online-source、source-ids、playback、media、audio-settings
+│   │   ├── accounts/         # login-flows、slot-accounts（B2B 多账号与 VIP 借权策略）
+│   │   ├── panel/            # server.js、controller.js、public/{index.html,app.js,style.css}
+│   │   └── system/           # integration、certificates（纯 Node CA）、recovery、installed-clients
+│   └── bridge/               # 完整版桥接扩展（443 流媒体入口 + 共享账号库 + 系统 hosts）
+│       ├── index.js          # 统一 17650 + 443 启动与 IPv6/进程绑定
+│       ├── service.js        # 共享服务与 AsyncLocalStorage 账号/槽位上下文
+│       ├── accounts/         # store（SQLite 锁多账号）、auth、connect（槽位登录代理）、verify
+│       ├── gateways/         # server、adapters、controller、shared、tidal、soundcloud、kuvo、upstream
+│       └── system/           # hosts.sh、rollback-hosts.js（运行时托管脚本）
+├── native/
+│   ├── routepeer/            # Go 本机 Socket 进程识别（含 build.js）
+│   ├── virtualdj/            # C++ VirtualDJ OnlineSource 插件（含 build.js）
+│   ├── macos-netext/         # 预留：macOS Network Extension 透明代理骨架
+│   └── windows-network/      # 预留：Windows WFP 透明重定向头文件与边界说明
+├── plugins/                  # Git 忽略：每个平台严格 1 个自包含单文件 *.js
+├── scripts/                  # export-public.sh、package-release.js、validate-plugin.js
+└── test/                     # test/host/（随公开导出运行）与 test/bridge/（完整网关/恢复/账号）
+```
+
+### 请求分流时序
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant DJ as DJ 软件 (djay / Serato / rekordbox / VDJ)
+    participant Net as 本机回环 (443 HTTPS / 17650 HTTP)
+    participant Peer as routepeer 进程识别 + Token/UA
+    participant Bridge as 统一桥接宿主 (bindings + slot-accounts)
+    participant Plugin as 单文件曲库插件 (plugins/*.js)
+
+    DJ->>Net: 发起歌单 / 搜索 / 播放请求
+    Net->>Peer: 识别来源 DJ 软件与槽位 (client, slot)
+    Peer->>Bridge: 注入 AsyncLocalStorage 槽位上下文
+    alt 未绑定该软件或槽位为 null
+        Bridge-->>DJ: 透明透传至原始上游服务
+    else 已绑定曲库插件
+        Bridge->>Plugin: 读歌单 → 使用曲库账号（单号或 B2B 并发合并）
+        Plugin-->>Bridge: 返回标准化曲目与封面（自动反代）
+        DJ->>Bridge: 拖入卡座请求音频流（含 Range）
+        Bridge->>Plugin: resolvePlayback → 使用指定 VIP 账号 + 全局音质档位
+        Plugin-->>DJ: 输出适配容器的音频流（支持 206 跳转与磁盘缓存）
+    end
+```
+
+---
+
+## 2. 客户端适配与流量安全边界
+
+1. **VirtualDJ Pro 原生插件（零系统侵入）**：`DJMusicBridge.bundle` / `DJMusicBridge.dll` 直连 `http://127.0.0.1:17650`，无需安装证书或修改 `hosts`。
+2. **托管 443 通道（djay / Serato / rekordbox）**：
+   - **按需零拦截**：`src/host/entries.js` 仅对当前已绑定的客户端与槽位签发对应域名的服务器证书 SAN 与受管 `hosts` 行；未绑定客户端或 `null` 槽位透明透传真实上游。
+   - **纯 Node 证书与精确回滚**：`src/host/system/certificates.js` 无需外部 `openssl` CLI；`hosts` 行附带唯一 `session UUID`，退出控制面板或执行 `npm run restore` 自动精确还原，不碰既有代理软件配置。
+3. **各客户端协议与音频格式要点**：
+   - **djay Pro**：TIDAL 通道支持 MP3 直通与完整可定位 FLAC（必须带 `Content-Length` 与 `206 Range`）；SoundCloud 通道使用相对路径 ByteRange HLS。
+   - **Serato DJ Pro**：TIDAL 通道按 FLAC / LC-AAC `.m4a` 交付；SoundCloud 通道输出 fMP4 HLS；`myserato` / `sera.to` 始终透明透传。
+   - **rekordbox 7**：TIDAL 登录经由 `cloud.kuvo.com` 的 3 条 `ex_access_token/tidal*` 端点完成（JWT 必须含非空 `cuk` 字段），`src/bridge/gateways/kuvo.js` 仅本地应答这 3 条路径，其余全部 `cloud.kuvo.com` 请求（含 `rekordboxAgent`）透明反代真实上游；SoundCloud 通道走 Direct MP3。
+4. **共享配置持久化**：
+   - `shared/audio-settings.json`：全局音质（`lossless` / `exhigh` / `standard`）与是否无视客户端低档位降级，跨面板、`17650`、`443` 实时共享。
+   - `shared/slot-accounts.json`：按 `<client>:<slot>` 保存 `{libraryProfileIds, playbackProfileId, mergeLabel}`，支持 B2B 多账号歌单合并（带 `[账号名]` 前缀、私有歌单按属主 Cookie 读取）与 VIP 播放借权（独立音频缓存桶）。
+
+---
+
+## 3. 单文件明文插件契约
+
+放入 `plugins/<name>.js` 即可自动发现（UTF-8 明文 CommonJS，≤ 512 KiB，无 NUL 字节，**零外部伴生文件**）：
+
+```js
+module.exports = {
+  name: 'my-provider',          // 须与文件名一致（2–32 位小写字母/数字/短横线）
+  displayName: '我的曲库插件',
+  authKind: 'cookie',           // 'cookie' | 'session'
+  chartPlaylistId: null,        // 可选：榜单歌单 ID
+  localApi: false,              // 仅当依赖外部 3000 端口服务时设为 true
+
+  // 可选：启动自检与面板一键刷新 Cookie 直接调用插件自身导出
+  async verifyCookie(cookie) { return {ok: true, uid: '1', nick: 'DJ'}; },
+  async refreshCookie(cookie) { return {ok: false, invalid: true, reason: '请重新登录'}; },
+
+  // 可选：提供扫码/表单登录能力；通用工具由宿主通过 helpers.auth 注入
+  createAuth({api, accounts, helpers}) { /* ... */ },
+
+  createProvider(api, {cookieProvider} = {}) {
+    return {
+      searchTracks: async (query, {limit, offset, signal}) => ({items: [], total: 0, limit, offset}),
+      getTrack: async (id) => ({provider: 'my-provider', id, title: '', artists: [], album: {}, durationMs: 0}),
+      getUserPlaylists: async (uid, {limit, offset, signal}) => ({items: [], total: 0, limit, offset}),
+      getPlaylistTracks: async (id, {limit, offset, signal}) => ({items: [], total: 0, limit, offset}),
+      resolvePlayback: async (id, {authenticated, level, allowLow}) => ({url: '', format: 'flac', mimeType: 'audio/flac', bitrate: 999000}),
+      // 可选：searchPlaylists / getPlaylist / getLikedTracks / createPlaylist / updatePlaylist / deletePlaylist / addPlaylistTracks / removePlaylistTracks
+    };
+  },
+};
+```
+
+```bash
+npm run validate:plugin -- ./plugins/my-provider.js
+./scripts/export-public.sh /path/to/empty-dir --verify
+```
+
+---
+
+## 4. CLI、构建与自动化测试
+
+```bash
+# 运行与维护
+node cli.js panel [--port 0] [--no-open]   # 启动可视化控制面板 + 17650 宿主
+node cli.js                                # 仅按 bindings.json 启动 17650 曲库宿主
+node cli.js host --cert PEM --key KEY      # 无头模式同时启动 17650 + 443 统一宿主
+node cli.js --restore                      # 精确还原托管的 hosts 与会话状态
+node cli.js --uninstall [--purge-data]     # 卸载托管证书与 VDJ 插件并恢复系统
+node cli.js route --list-apps              # 列出本机检测到的 DJ 软件
+
+# 原生编译、打包与回归
+npm run build:router                       # 编译 Go 进程识别助手 routepeer
+npm run build:virtualdj                    # 编译 C++ VirtualDJ 插件（.bundle / .dll）
+npm run package:release                    # 生成当前平台开箱即用成品包（dist/）
+npm test                                   # 运行全部 test/host + test/bridge（含 routepeer 与 VirtualDJ C++ D01–D13）
+```
+
+---
+
+## 5. 相关文档
+
+- [公开宿主与 OnlineSource HTTP v1 规范](plugin-host.md)
+- [VirtualDJ C++ 原生插件构建说明](../native/virtualdj/README.md)
+- [macOS Network Extension 预留骨架说明](../native/macos-netext/README.md) · [Windows WFP 预留边界说明](../native/windows-network/README.md)

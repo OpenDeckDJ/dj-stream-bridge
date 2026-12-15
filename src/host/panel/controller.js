@@ -1,0 +1,449 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const {randomUUID} = require('node:crypto');
+const {execFile} = require('node:child_process');
+const {discoverEntryModules} = require('../entries');
+const {startPluginHost} = require('../index');
+const {installedPlugins, loadPlugin} = require('../plugins');
+const {createTransport, stateRoot} = require('../transport');
+const {createAudioSettingsStore} = require('../catalog/audio-settings');
+const {createSlotAccountsStore} = require('../accounts/slot-accounts');
+const {createRecoveryEngine} = require('../system/recovery');
+const {createPlatformIntegration} = require('../system/integration');
+const {createPanelServer} = require('./server');
+
+const CLIENTS = ['djay', 'rekordbox', 'serato', 'traktor', 'virtualdj'];
+const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
+const tryRequire = (id) => { try { return require(id); } catch { return null; } };
+
+const start = (options = {}) => startPluginHost({
+  ...options,
+  root: options.root || path.resolve(process.env.BRIDGE_STATE_DIR || REPO_ROOT),
+});
+
+function flags(argv) {
+  const parsed = {port: 0, open: true, purge: false};
+  for (let i = 1; i < argv.length; i += 1) {
+    const t = argv[i];
+    if (t === '--port') parsed.port = Number(argv[++i]);
+    else if (t === '--no-open') parsed.open = false;
+    else if (t === '--purge-data') parsed.purge = true;
+    else throw new Error('无法识别的参数：' + t);
+  }
+  if (!Number.isInteger(parsed.port) || parsed.port < 0 || parsed.port > 65535) throw new Error('面板端口无效');
+  return parsed;
+}
+
+function openPanel(url) {
+  const cmd = process.platform === 'darwin' ? '/usr/bin/open' : process.platform === 'win32' ? 'rundll32' : 'xdg-open';
+  const args = process.platform === 'win32' ? ['url.dll,FileProtocolHandler', url] : [url];
+  execFile(cmd, args, {windowsHide: true}, () => {}).on('error', () => {});
+}
+
+function openFolder(dir) {
+  fs.mkdirSync(dir, {recursive: true});
+  const cmd = process.platform === 'darwin' ? '/usr/bin/open' : process.platform === 'win32' ? 'explorer.exe' : 'xdg-open';
+  execFile(cmd, [dir], {windowsHide: true}, () => {}).on('error', () => {});
+}
+
+function resolveSharedDir(root) {
+  const localShared = path.join(root, 'shared');
+  if (fs.existsSync(localShared)) return localShared;
+  const appShared = path.join(stateRoot(), 'shared');
+  return fs.existsSync(appShared) ? appShared : localShared;
+}
+
+function bindingApi(store, root) {
+  if (typeof store?.current !== 'function') return null;
+  const checkRev = (expected) => {
+    const current = store.current();
+    if (current.revision !== expected) throw Object.assign(new Error('设置已更新，请刷新后重试'), {status: 409, code: 'REVISION_MISMATCH'});
+    return current;
+  };
+  return {
+    providers: () => (root ? installedPlugins(root).map(({id, displayName}) => ({id, displayName})) : []),
+    snapshot() {
+      const current = store.current();
+      return {
+        revision: current.revision,
+        clients: CLIENTS.filter((c) => current.hasClient(c)).map((client) => ({
+          client,
+          slots: current.list(client).map((i) => ({slot: i.slot, providerId: i.provider, bindingRevision: i.bindingRevision})),
+        })),
+      };
+    },
+    async write(client, slot, providerId, expectedRevision) {
+      const current = checkRev(expectedRevision);
+      if (typeof store.upsertSlot === 'function') {
+        const saved = await store.upsertSlot({client, slot, provider: providerId, expectedRevision});
+        return {revision: store.current().revision, slot: saved.slot, providerId, bound: saved.bound};
+      }
+      const item = current.get(client, slot);
+      if (!item) throw Object.assign(new Error('未绑定的槽位'), {status: 404, code: 'SLOT_NOT_FOUND'});
+      const saved = await store.writeSlot({client, slot, provider: providerId, expectedBindingId: item.bindingId, expectedBindingRevision: item.bindingRevision});
+      return {revision: store.current().revision, slot: saved.slot, providerId, bound: saved.bound};
+    },
+    async writeClient(client, slots, expectedRevision) {
+      checkRev(expectedRevision);
+      if (typeof store.upsertClientSlots === 'function') {
+        const saved = await store.upsertClientSlots({client, slots, expectedRevision});
+        return {revision: store.current().revision, client, slots: saved.slots};
+      }
+      let rev = expectedRevision;
+      for (const [slot, providerId] of Object.entries(slots)) rev = (await this.write(client, slot, providerId, rev)).revision;
+      return {revision: rev, client, slots};
+    },
+  };
+}
+
+function accountApi(root, store, services) {
+  const loaded = tryRequire('../../bridge/accounts/store');
+  const verifier = tryRequire('../../bridge/accounts/verify');
+  const sharedDir = resolveSharedDir(root);
+  const pluginsDir = path.join(root, 'plugins');
+  const qrSessions = new Map();
+  let lastVerifyState = null;
+
+  const storeFor = (id) => (loaded ? loaded.accountStore(path.join(root, '.state', 'accounts'), {sharedDir, provider: id}) : null);
+  const clientsFor = (id) => (bindingApi(store, root)?.snapshot().clients.filter((c) => c.slots.some((s) => s.providerId === id)).map((c) => c.client) || []);
+  const invalidateCache = (id) => services?.catalogCache?.invalidateProvider?.(id, {reason: 'account'});
+  const sleepAbort = (ms, signal) => new Promise((resolve) => {
+    let settled = false;
+    const done = () => { if (!settled) { settled = true; signal?.removeEventListener('abort', onAbort); resolve(); } };
+    const timer = setTimeout(done, ms);
+    const onAbort = () => { clearTimeout(timer); done(); };
+    signal?.addEventListener('abort', onAbort);
+  });
+  function knownProviders() {
+    const map = new Map(installedPlugins(root).map((i) => [i.id, {id: i.id, displayName: i.displayName, loginMethods: i.loginMethods || []}]));
+    try {
+      for (const name of fs.readdirSync(sharedDir)) {
+        if (!name.endsWith('-account.json')) continue;
+        const id = name.slice(0, -'-account.json'.length);
+        if (/^[a-z0-9-]{2,32}$/.test(id) && !map.has(id)) map.set(id, {id, displayName: id, loginMethods: []});
+      }
+    } catch {}
+    return [...map.values()];
+  }
+
+  function loadAuthAdapter(providerId) {
+    const file = path.join(pluginsDir, providerId + '.js');
+    if (!fs.existsSync(file)) throw Object.assign(new Error('未找到对应的曲库插件'), {status: 404, code: 'PLUGIN_MISSING'});
+    const plugin = loadPlugin(file);
+    if (typeof plugin.createAuth !== 'function') {
+      throw Object.assign(new Error('该插件不支持扫码登录，请使用 Cookie 导入'), {status: 501, code: 'QR_UNSUPPORTED'});
+    }
+    const authMod = tryRequire('../../bridge/accounts/auth');
+    const auth = plugin.createAuth({
+      api: services?.api,
+      accounts: storeFor(providerId),
+      helpers: {auth: authMod || undefined},
+    });
+    if (!auth || typeof auth.beginLogin !== 'function' || typeof auth.checkLogin !== 'function') {
+      throw Object.assign(new Error('该插件未实现扫码登录接口，请使用 Cookie 导入'), {status: 501, code: 'QR_UNSUPPORTED'});
+    }
+    return auth;
+  }
+
+  function dropQrSession(sessionId) {
+    const sess = qrSessions.get(sessionId);
+    if (!sess) return;
+    clearTimeout(sess.reapTimer);
+    sess.cancelled = true;
+    try { sess.abort.abort(); } catch {}
+    qrSessions.delete(sessionId);
+  }
+
+  function finishQrSession(sess, status, message, extra = {}) {
+    if (!sess || sess.done) return;
+    sess.done = true;
+    sess.status = status;
+    if (message) sess.message = message;
+    if (extra.profile) sess.profile = extra.profile;
+    if (status === 'authorized' || status === 'cancelled' || status === 'expired' || status === 'error') {
+      sess.qrimg = null;
+    }
+    sess.reapTimer = setTimeout(() => dropQrSession(sess.id), 30_000);
+    sess.reapTimer.unref?.();
+  }
+
+  async function saveProfileInternal(providerId, {profileId, label, cookie, uid: hintUid = '', nick: hintNick = '', activate = true} = {}) {
+    if (!loaded) throw Object.assign(new Error('当前模式不支持账号存储'), {status: 501, code: 'UNSUPPORTED'});
+    const trimmed = String(cookie || '').trim();
+    if (!trimmed || /[\r\n]/.test(trimmed)) throw Object.assign(new Error('Cookie 不能为空，且不能包含换行符'), {status: 400, code: 'BAD_COOKIE'});
+    let uid = hintUid ? String(hintUid) : '', nick = hintNick ? String(hintNick) : '';
+    let finalCookie = trimmed, status = 'valid', verifiedAt = null, refreshedAt = null;
+    if (typeof verifier?.verifyAndRefreshCookie === 'function') {
+      const check = await verifier.verifyAndRefreshCookie(providerId, trimmed, {
+        api: services?.api, allowDirect: true, pluginsDir,
+      });
+      if (check.status === 'expired') throw Object.assign(new Error('Cookie 校验未通过：' + (check.reason || '登录态已失效，请重新提取')), {status: 400, code: 'INVALID_COOKIE'});
+      if (check.status === 'valid' || check.status === 'refreshed') {
+        uid = check.uid || uid; nick = check.nick || nick; finalCookie = check.cookie || trimmed; status = check.status;
+        verifiedAt = new Date().toISOString();
+        if (status === 'refreshed') refreshedAt = verifiedAt;
+      } else if (check.status === 'unknown') status = 'unknown';
+    }
+    const api = storeFor(providerId);
+    const common = {cookie: finalCookie, status, expired: false, verifiedAt, refreshedAt};
+    const saved = profileId
+      ? api.updateProfile(providerId, profileId, {...common, ...(label?.trim() ? {label: label.trim()} : {}), ...(uid ? {uid} : {}), ...(nick ? {nick} : {}), lastCheckReason: null})
+      : api.addProfile(providerId, {...common, label: label?.trim() || nick || (uid ? '账号 ' + uid : '新账号'), uid, nick}, {activate, forceNew: true});
+    if (profileId && activate) api.switchProfile(providerId, profileId);
+    invalidateCache(providerId);
+    return saved;
+  }
+
+  return {
+    list() {
+      if (!loaded) return [];
+      return knownProviders().map(({id: providerId, displayName, loginMethods}) => {
+        const api = storeFor(providerId);
+        const listed = api?.listProfiles?.(providerId) || {activeId: null, profiles: []};
+        return {providerId, displayName, loginMethods, signedIn: Boolean(api?.currentProvider(providerId)), activeProfileId: listed.activeId, profiles: listed.profiles, clients: clientsFor(providerId)};
+      });
+    },
+    lastVerify: () => lastVerifyState,
+    async startLogin(providerId, {method = '', label = '', activate = true} = {}) {
+      if (!loaded) throw Object.assign(new Error('当前模式不支持账号存储'), {status: 501, code: 'UNSUPPORTED'});
+      for (const existing of [...qrSessions.values()]) {
+        if (existing.providerId === providerId && !existing.done) dropQrSession(existing.id);
+      }
+      const auth = loadAuthAdapter(providerId);
+      const abort = new AbortController();
+      const deadline = Date.now() + 180_000;
+      const started = await auth.beginLogin({method: method || undefined, deadline, signal: abort.signal});
+      const qrimg = started?.qrimg || started?.image || null;
+      if (!qrimg) throw Object.assign(new Error('插件未返回有效二维码图片'), {status: 502, code: 'QR_UNAVAILABLE'});
+      const id = randomUUID();
+      const flow = {
+        ...started,
+        key: started.key,
+        method: started.method || method || 'qr',
+        image: qrimg,
+        qrimg,
+        deadline: started.deadline || deadline,
+        signal: abort.signal,
+        provider: providerId,
+      };
+      const sess = {
+        id, providerId, method: flow.method, label: String(label || '').trim(), activate: activate !== false,
+        status: 'waiting', message: started.message || '请使用手机扫描二维码', qrimg,
+        expiresAt: flow.deadline, abort, done: false, cancelled: false, profile: null, reapTimer: null,
+      };
+      qrSessions.set(id, sess);
+      (async () => {
+        while (!sess.done && !sess.cancelled && !abort.signal.aborted) {
+          if (Date.now() >= flow.deadline) { finishQrSession(sess, 'expired', '二维码已过期，请刷新重试'); return; }
+          let state;
+          try { state = await auth.checkLogin(flow); }
+          catch (err) {
+            if (sess.cancelled || abort.signal.aborted) return finishQrSession(sess, 'cancelled', '已取消登录');
+            sess.message = '连接暂时波动，正在重试…';
+            await sleepAbort(1500, abort.signal);
+            continue;
+          }
+          if (sess.cancelled || abort.signal.aborted) return finishQrSession(sess, 'cancelled', '已取消登录');
+          const st = state?.status;
+          if (st === 'rotated' && (state.qrimg || state.image)) {
+            sess.qrimg = flow.qrimg = flow.image = state.qrimg || state.image;
+            if (state.key) flow.key = state.key;
+            sess.status = 'waiting';
+            sess.message = state.message || '二维码已自动更新，请扫描新码';
+          } else if (st === 'scanned') {
+            sess.status = 'scanned';
+            sess.message = state.message || '已扫码，请在手机上点击确认';
+          } else if (st === 'waiting') {
+            sess.status = 'waiting';
+            if (state.message) sess.message = state.message;
+          } else if (st === 'authorized') {
+            if (!state.account?.cookie) return finishQrSession(sess, 'error', '扫码已完成，但未收到有效登录凭据');
+            try {
+              const saved = await saveProfileInternal(providerId, {
+                label: sess.label,
+                cookie: state.account.cookie,
+                uid: state.account.uid || '',
+                nick: state.account.nick || '',
+                activate: sess.activate,
+              });
+              return finishQrSession(sess, 'authorized', '登录成功！', {profile: saved});
+            } catch (err) {
+              return finishQrSession(sess, 'error', err.message || '保存扫码登录结果失败');
+            }
+          } else if (st === 'refused' || st === 'cancelled') {
+            return finishQrSession(sess, 'cancelled', state.message || '已在手机端取消登录');
+          } else if (st === 'expired') {
+            return finishQrSession(sess, 'expired', state.message || '二维码已过期，请刷新重试');
+          }
+          await sleepAbort(flow.longPoll ? 150 : 1200, abort.signal);
+        }
+      })().catch((err) => finishQrSession(sess, 'error', err?.message || '扫码登录异常'));
+      return {sessionId: id, providerId, method: sess.method, status: sess.status, message: sess.message, qrimg: sess.qrimg, expiresAt: sess.expiresAt};
+    },
+    pollLogin(providerId, sessionId) {
+      const sess = qrSessions.get(sessionId);
+      if (!sess || sess.providerId !== providerId) {
+        throw Object.assign(new Error('扫码会话已结束，请重新发起'), {status: 404, code: 'LOGIN_SESSION_GONE'});
+      }
+      return {
+        sessionId: sess.id, providerId: sess.providerId, method: sess.method,
+        status: sess.status, message: sess.message, qrimg: sess.qrimg,
+        expiresAt: sess.expiresAt, profile: sess.profile,
+      };
+    },
+    cancelLogin(providerId, sessionId) {
+      const sess = qrSessions.get(sessionId);
+      if (sess && sess.providerId === providerId) dropQrSession(sessionId);
+      return {cancelled: true};
+    },
+    close() {
+      for (const id of [...qrSessions.keys()]) dropQrSession(id);
+    },
+    async verify(providerId) {
+      if (!loaded || typeof verifier?.verifyStoredAccounts !== 'function') return [];
+      const providers = providerId ? [providerId] : knownProviders().map((p) => p.id);
+      const results = await verifier.verifyStoredAccounts(
+        {accounts: storeFor(providers[0] || 'default'), api: services?.api, providerNames: providers, pluginsDir},
+        {allowDirect: true, providers, log: (line) => console.log(line)},
+      );
+      lastVerifyState = {at: new Date().toISOString(), results};
+      for (const item of results) if (item.refreshed || item.status === 'expired') invalidateCache(item.provider);
+      return results;
+    },
+    async addProfile(providerId, payload = {}) {
+      return saveProfileInternal(providerId, payload);
+    },
+    async switchProfile(providerId, profileId) {
+      if (!loaded) throw Object.assign(new Error('当前模式不支持切换账号'), {status: 501, code: 'UNSUPPORTED'});
+      const active = storeFor(providerId).switchProfile(providerId, profileId);
+      invalidateCache(providerId);
+      return active;
+    },
+    async removeProfile(providerId, profileId) {
+      if (!loaded) throw Object.assign(new Error('当前模式不支持删除账号'), {status: 501, code: 'UNSUPPORTED'});
+      const result = storeFor(providerId).removeProfile(providerId, profileId);
+      services?.slotAccounts?.pruneProfile?.(profileId);
+      invalidateCache(providerId);
+      return result;
+    },
+    async logout(providerId) {
+      const affected = clientsFor(providerId);
+      if (loaded && /^[a-z0-9-]{2,32}$/.test(providerId)) { storeFor(providerId).expireProviderIfRevision(providerId); invalidateCache(providerId); }
+      return {affected, providerId};
+    },
+  };
+}
+
+async function runMaintenance(argv) {
+  const command = argv[0];
+  const options = command === 'panel' ? flags(argv) : {purge: argv.includes('--purge-data')};
+  const root = path.resolve(process.env.BRIDGE_STATE_DIR || REPO_ROOT);
+  const stateDir = path.join(root, '.state', 'recovery');
+  const recovery = createRecoveryEngine({stateDir, mode: 'managed'});
+  let host = null;
+  const registry = discoverEntryModules();
+  const allowedDomains = registry.permittedDomains({clients: CLIENTS});
+  const networkPlan = () => registry.networkPlan(host?.bindings.current(), {clients: CLIENTS});
+  const integration = createPlatformIntegration({
+    stateDir, rootDir: root, installDir: REPO_ROOT, recovery, networkPlan, certDomains: allowedDomains, hostsDomains: allowedDomains,
+  });
+
+  if (command === '--restore') {
+    const r = await recovery.recoverOrphans();
+    console.log(JSON.stringify({ok: r.ok !== false && r.status !== 409, status: r.status || 200, code: r.code || null, recovered: r.recovered || []}));
+    if (r.status === 409) process.exitCode = 1;
+    return;
+  }
+  if (command === '--uninstall') {
+    const r = await recovery.uninstall({removeUserData: options.purge === true});
+    console.log(JSON.stringify({ok: r.ok === true}));
+    if (!r.ok) process.exitCode = 1;
+    return;
+  }
+  if (command !== 'panel') throw new Error('用法：node cli.js panel [--port 0] [--no-open]');
+
+  const recovered = await recovery.recoverOrphans();
+  if (recovered.status === 409) { console.error(recovered.message); process.exitCode = 1; return; }
+  if (recovered.report?.failed.length) console.error('部分孤立设置未能自动恢复，可在面板里再次还原');
+
+  let services, credentialTransport = {};
+  const serviceMod = tryRequire('../../bridge/service');
+  if (serviceMod) {
+    services = serviceMod.createServices('generic', {stateDir: path.join(root, '.state', 'host'), sharedDir: resolveSharedDir(root)});
+    const catalogBase = process.env.BRIDGE_CATALOG_API || 'http://127.0.0.1:3000';
+    if (typeof services.credentialsFor === 'function') {
+      credentialTransport = {
+        transport: (name) => createTransport({base: catalogBase, credentials: () => services.credentialsFor(name)}),
+        pluginOptions: (name) => ({cookieProvider: () => services.credentialsFor(name)}),
+      };
+    }
+  }
+  try { host = await startPluginHost({root, services, port: 17650, quiet: true, allowEmpty: true, ...credentialTransport}); }
+  catch (e) { console.error('曲库宿主未启动：' + e.message); }
+
+  const accountsManager = accountApi(root, host?.bindings, services);
+  const audioSettings = services?.audioSettings || createAudioSettingsStore(path.join(resolveSharedDir(root), 'audio-settings.json'));
+  const slotAccounts = services?.slotAccounts || createSlotAccountsStore(path.join(resolveSharedDir(root), 'slot-accounts.json'));
+  const gwCtrlMod = tryRequire('../../bridge/gateways/controller');
+  const gateway = gwCtrlMod?.createGatewayController
+    ? gwCtrlMod.createGatewayController({
+      root, stateDir, sharedDir: resolveSharedDir(root), cliPath: path.join(REPO_ROOT, 'cli.js'),
+      host, services, integration, networkPlan,
+    })
+    : {
+      status: async () => ({supported: false, running: false, managedByPanel: false, domains: [], needsGateway: false, reason: '当前运行模式不含第三方流媒体入口模块'}),
+      start: async () => { throw Object.assign(new Error('当前运行模式不含流媒体替换网关模块'), {status: 501, code: 'GATEWAY_UNSUPPORTED'}); },
+      stop: async () => ({status: 'pass', already: true}),
+    };
+
+  const pluginsDir = path.join(root, 'plugins');
+  try { fs.mkdirSync(pluginsDir, {recursive: true}); } catch {}
+
+  let closing = false;
+  const panel = await createPanelServer({
+    port: options.port, stateDir, recovery, integration, registry, networkPlan, gateway, slotAccounts,
+    bindings: bindingApi(host?.bindings, root), accounts: accountsManager, audioSettings, cacheRoot: path.join(root, '.state', 'cache'),
+    pluginsDir, onOpenPluginsDir: () => openFolder(pluginsDir),
+    onShutdown: async () => shutdown(),
+  });
+  accountsManager.verify?.().catch((e) => console.error('[verify] 启动自检失败：' + e.message));
+
+  async function shutdown() {
+    if (closing) return;
+    closing = true;
+    accountsManager.close?.();
+    await panel.close();
+    await gateway.stop({onlyIfManaged: true}).catch((e) => console.error('停止替换网关失败：' + e.message));
+    await host?.close?.();
+    try { services?.close?.(); } catch {}
+    await recovery.restore(null, {scope: 'session'});
+  }
+  const stop = () => shutdown().catch((e) => console.error(e.message)).finally(() => process.exit(0));
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
+  if (process.env.BRIDGE_APP_MODE === '1' && process.stdin) {
+    let buf = '';
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', (chunk) => {
+      buf += chunk;
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const cmd = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (cmd === 'open') openPanel(panel.mintOpenUrl());
+        else if (cmd === 'restore') {
+          gateway.stop().catch(() => {}).finally(() => recovery.restore(null, {scope: 'session'}).catch(() => {}));
+        } else if (cmd === 'shutdown') stop();
+      }
+    });
+    process.stdin.on('end', () => stop());
+    process.stdin.resume();
+  }
+  console.log('控制面板 ' + panel.url);
+  if (options.open) openPanel(panel.url);
+  return panel;
+}
+
+module.exports = {start, runMaintenance, resolveSharedDir};

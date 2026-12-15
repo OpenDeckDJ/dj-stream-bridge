@@ -1,0 +1,114 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const {test} = require('node:test');
+const {createCatalogCache, dedupePlaylists, dedupeTracks} = require('../../src/host/catalog/cache');
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return {promise, resolve, reject};
+}
+
+test('coalesces concurrent reads, invalidates targeted writes, and blocks stale backfill', async () => {
+  let clock = 1000;
+  const cache = createCatalogCache({now: () => clock});
+  const first = deferred();
+  let calls = 0;
+  const load = () => { calls += 1; return calls === 1 ? first.promise : Promise.resolve({v: calls}); };
+
+  const p1 = cache.read({provider: 'amber', accountRevision: 'a1.1', kind: 'playlist', rawResourceId: 'p1', offset: 0, limit: 50, load});
+  const p2 = cache.read({provider: 'amber', accountRevision: 'a1.1', kind: 'playlist', rawResourceId: 'p1', offset: 0, limit: 50, load});
+  await cache.read({provider: 'amber', accountRevision: 'a1.1', kind: 'playlist', rawResourceId: 'p2', offset: 0, limit: 50, load: () => ({v: 'p2'})});
+
+  // Invalidate p1 while inflight -> stale result must not poison cache; unrelated p2 stays cached.
+  cache.invalidate({provider: 'amber', accountRevision: 'a1.1', reason: 'add', rawResourceId: 'p1'});
+  first.resolve({v: 'stale'});
+  await Promise.all([p1, p2]);
+  assert.equal(calls, 1);
+
+  const fresh = await cache.read({provider: 'amber', accountRevision: 'a1.1', kind: 'playlist', rawResourceId: 'p1', offset: 0, limit: 50, load});
+  assert.deepEqual(fresh, {v: 2});
+  let p2Calls = 0;
+  assert.deepEqual(await cache.read({provider: 'amber', accountRevision: 'a1.1', kind: 'playlist', rawResourceId: 'p2', offset: 0, limit: 50, load: () => { p2Calls += 1; return {v: 'new'}; }}), {v: 'p2'});
+  assert.equal(p2Calls, 0);
+});
+
+test('enforces bounded concurrency, foreground priority, abort isolation, and 429 backoff', async () => {
+  const delays = [];
+  const cache = createCatalogCache({
+    maxConcurrent: 4, maxBackground: 2, ratePerSecond: 1000, burst: 20,
+    sleep: (ms) => { delays.push(ms); return Promise.resolve(); },
+  });
+  let active = 0;
+  let peak = 0;
+  const gates = [];
+  const tasks = Array.from({length: 6}, (_, i) => cache.read({
+    provider: 'amber', accountRevision: 'a1.1', kind: 'playlist', rawResourceId: 'p' + i, offset: 0, limit: 10,
+    load: () => {
+      active += 1; peak = Math.max(peak, active);
+      const g = deferred(); gates.push(g);
+      return g.promise.finally(() => { active -= 1; });
+    },
+  }));
+  while (gates.length < 4) await new Promise((r) => setTimeout(r, 2));
+  assert.equal(peak, 4);
+  for (let i = 0; i < 6; i++) {
+    while (!gates[i]) await new Promise((r) => setTimeout(r, 2));
+    gates[i].resolve({ok: i});
+  }
+  await Promise.all(tasks);
+
+  let attempts = 0;
+  const res = await cache.read({
+    provider: 'amber', accountRevision: 'a1.1', kind: 'search', query: 'q', offset: 0, limit: 10,
+    load() {
+      attempts += 1;
+      if (attempts < 3) throw Object.assign(new Error('429'), {status: 429});
+      return {ok: true};
+    },
+  });
+  assert.deepEqual(res, {ok: true});
+  assert.deepEqual(delays, [1000, 2000]);
+});
+
+test('stale-while-revalidate refreshes in background and provider logout aborts inflight', async () => {
+  let clock = 1000;
+  const cache = createCatalogCache({now: () => clock, libraryFreshMs: 100, libraryStaleMs: 500});
+  let v = 0;
+  const first = await cache.read({provider: 'amber', accountRevision: 'a1.1', kind: 'library', offset: 0, limit: 100, load: () => ({v: ++v})});
+  assert.deepEqual(first, {v: 1});
+  clock += 150;
+  const stale = await cache.read({provider: 'amber', accountRevision: 'a1.1', kind: 'library', offset: 0, limit: 100, load: () => ({v: ++v})});
+  assert.deepEqual(stale, {v: 1});
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(await cache.read({provider: 'amber', accountRevision: 'a1.1', kind: 'library', offset: 0, limit: 100, load: () => ({v: ++v})}), {v: 2});
+
+  let aborted = false;
+  let started;
+  const entered = new Promise((r) => { started = r; });
+  const pending = cache.read({
+    provider: 'amber', accountRevision: 'a1.1', kind: 'playlist', rawResourceId: 'slow', offset: 0, limit: 10,
+    load: (signal) => {
+      started();
+      return new Promise((_r, rej) => { signal.addEventListener('abort', () => { aborted = true; rej(new Error('aborted')); }); });
+    },
+  });
+  await entered;
+  cache.invalidateProvider('amber');
+  await assert.rejects(pending);
+  assert.equal(aborted, true);
+});
+
+test('dedupePlaylists merges ownership flags and preserves distinct same-name playlists', () => {
+  const merged = dedupePlaylists([
+    {id: '1', title: 'Fav Copy', favorited: true, owned: false},
+    {id: '1', title: 'Owned', owned: true},
+    {id: '2', title: 'Owned', owned: true},
+  ]);
+  assert.equal(merged.length, 2);
+  assert.equal(merged[0].owned, true);
+  assert.equal(merged[0].favorited, true);
+  assert.equal(merged[0].editable, true);
+  assert.equal(dedupeTracks([{id: 'a'}, {id: 'b'}, {id: 'a'}]).length, 2);
+});

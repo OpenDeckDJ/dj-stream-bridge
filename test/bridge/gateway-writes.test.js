@@ -1,0 +1,158 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+const {test} = require('node:test');
+const {createServices} = require('../../src/bridge/service');
+const {createTidalGateway} = require('../../src/bridge/gateways/tidal');
+const {createSoundCloudGateway} = require('../../src/bridge/gateways/soundcloud');
+const {capabilitiesOf} = require('../../src/host/catalog/read');
+
+function writableLibrary() {
+  const creator = {id: '1', name: 'DJ'};
+  const playlists = new Map([
+    ['p1', {provider: 'amber', id: 'p1', title: 'Owned', trackCount: 2, owned: true, editable: true, deletable: true, revision: 'r1', creator}],
+    ['p2', {provider: 'amber', id: 'p2', title: 'Subscribed', trackCount: 1, favorited: true, owned: false, revision: 'r2', creator}],
+  ]);
+  const tracks = new Map([['p1', [
+    {provider: 'amber', id: 't1', title: 'One', artists: [{id: 'a1', name: 'A'}], album: {id: 'al1', title: 'Al'}, durationMs: 120000},
+    {provider: 'amber', id: 't2', title: 'Two', artists: [{id: 'a2', name: 'B'}], album: {id: 'al1', title: 'Al'}, durationMs: 120000},
+  ]]]);
+  const likes = new Map();
+  let seq = 10;
+  let trackScans = 0;
+  const provider = {
+    authKind: 'session',
+    searchTracks: (_q, p = {limit: 25, offset: 0}) => ({items: [{provider: 'amber', id: 't1', title: 'One', artists: [{id: 'a1', name: 'A'}], album: {id: 'al1', title: 'Al'}, durationMs: 120000}], total: 1, ...p}),
+    getTrack: (id) => ({provider: 'amber', id, title: 'Track ' + id, artists: [{id: 'a1', name: 'A'}], album: {id: 'al1', title: 'Al'}, durationMs: 120000}),
+    getUserPlaylists: (_u, p = {limit: 50, offset: 0}) => ({
+      items: [
+        {provider: 'amber', id: 'p1', title: 'Owned Fav Copy', favorited: true, owned: false, trackCount: 2, creator},
+        ...playlists.values(),
+      ],
+      total: playlists.size + 1,
+      ...p,
+    }),
+    getPlaylist: (id) => playlists.get(id) || null,
+    getPlaylistTracks: (id, p = {limit: 50, offset: 0}) => {
+      trackScans += 1;
+      return {items: [...(tracks.get(id) || [])], total: (tracks.get(id) || []).length, ...p};
+    },
+    createPlaylist(name) {
+      if (!name) return {id: ''};
+      const id = 'p' + (++seq);
+      const row = {provider: 'amber', id, title: name, trackCount: 0, owned: true, editable: true, deletable: true, revision: 'r' + seq, creator};
+      playlists.set(id, row);
+      tracks.set(id, []);
+      return row;
+    },
+    updatePlaylist(id, {name}) {
+      const row = playlists.get(id);
+      row.title = name;
+      return row;
+    },
+    deletePlaylist(id) { playlists.delete(id); tracks.delete(id); return {deleted: true}; },
+    addPlaylistTracks(id, list) {
+      const arr = tracks.get(id) || [];
+      for (const tid of list) arr.push({provider: 'amber', id: tid, title: tid, artists: [{id: 'a1', name: 'A'}], album: {id: 'al1', title: 'Al'}, durationMs: 120000});
+      tracks.set(id, arr);
+      playlists.get(id).trackCount = arr.length;
+      return {added: list.length, count: arr.length};
+    },
+    removePlaylistTracks(id, list) {
+      const arr = (tracks.get(id) || []).filter((r) => !list.includes(r.id));
+      tracks.set(id, arr);
+      playlists.get(id).trackCount = arr.length;
+      return {removed: list.length, count: arr.length};
+    },
+    setTrackLiked(id, liked) { likes.set(id, liked); return {liked}; },
+  };
+  return {provider, playlists, tracks, likes, trackScans: () => trackScans};
+}
+
+async function req(url, init) {
+  const res = await fetch(url, init);
+  const text = await res.text();
+  return {status: res.status, body: text ? JSON.parse(text) : null};
+}
+
+test('TIDAL gateway playlist CRUD, permission 403, unauthenticated 401, and ownership merge without scanning tracks', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-gw-write-'));
+  const lib = writableLibrary();
+  const services = createServices('serato', {stateDir: path.join(dir, 'state'), providers: {amber: lib.provider}});
+  const server = http.createServer(createTidalGateway({services, providerName: 'amber', audioDir: path.join(dir, 'a')}));
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(async () => {
+    await new Promise((r) => { server.close(r); server.closeAllConnections?.(); });
+    services.close();
+    fs.rmSync(dir, {recursive: true, force: true});
+  });
+  const base = 'http://127.0.0.1:' + server.address().port;
+
+  // Unauthenticated write -> 401
+  assert.equal((await req(base + '/v1/users/1/playlists', {method: 'POST', body: JSON.stringify({title: 'NoAuth'})})).status, 401);
+
+  services.accounts.save({uid: '1', cookie: 'session=ok'});
+
+  // Ownership merge deduplicates p1 and never scans playlist contents
+  const lists = await req(base + '/v1/playlists');
+  assert.equal(lists.status, 200);
+  const p1 = lists.body.items.find((r) => String(r.uuid).includes('p1'));
+  assert.equal(p1.owned, true);
+  assert.equal(p1.favorited, true);
+  assert.equal(lib.trackScans(), 0);
+
+  // Subscribed (favorited, non-owned) playlist write -> 403
+  assert.equal((await req(base + '/v1/playlists/pl_amber:p2', {method: 'PATCH', body: JSON.stringify({title: 'No'})})).status, 403);
+
+  // Create -> rename -> add track (resolved via client ID) -> remove by position -> delete
+  const created = await req(base + '/v1/users/1/playlists', {method: 'POST', body: JSON.stringify({title: 'Live Set'})});
+  assert.equal(created.status, 201);
+  const id = String(created.body.uuid);
+  assert.equal((await req(base + '/v1/playlists/' + id, {method: 'PATCH', body: JSON.stringify({title: 'Renamed'})})).status, 200);
+  const track = (await req(base + '/v1/search/tracks?query=x')).body.items[0];
+  assert.equal((await req(base + '/v1/playlists/' + id + '/items', {method: 'POST', body: JSON.stringify({trackIds: [track.id]})})).status, 200);
+  assert.equal((await req(base + '/v1/playlists/' + id + '/items/0', {method: 'DELETE'})).status, 200);
+  assert.equal((await req(base + '/v1/playlists/' + id, {method: 'DELETE'})).status, 200);
+
+  // Track like & favoritePlaylist unsupported 501
+  assert.equal((await req(base + '/v1/favorites/tracks/' + track.id, {method: 'POST'})).status, 200);
+  assert.equal(lib.likes.get('t1'), true);
+  assert.equal((await req(base + '/v1/favorites/playlists/pl_amber:p1', {method: 'POST'})).status, 501);
+});
+
+test('SoundCloud gateway playlist CRUD, likes, and malformed upstream write guards', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-sc-write-'));
+  const lib = writableLibrary();
+  const services = createServices('serato', {stateDir: path.join(dir, 'state'), providers: {amber: lib.provider}});
+  services.accounts.save({uid: '1', cookie: 'session=ok'});
+  const server = http.createServer(createSoundCloudGateway({services, providerName: 'amber', audioDir: path.join(dir, 'a')}));
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(async () => {
+    await new Promise((r) => { server.close(r); server.closeAllConnections?.(); });
+    services.close();
+    fs.rmSync(dir, {recursive: true, force: true});
+  });
+  const base = 'http://127.0.0.1:' + server.address().port;
+
+  // Empty create returning empty id -> 502
+  assert.equal((await req(base + '/v2/playlists', {method: 'POST', body: JSON.stringify({title: ''})})).status, 502);
+
+  const created = await req(base + '/v2/playlists', {method: 'POST', body: JSON.stringify({title: 'SC Set'})});
+  assert.equal(created.status, 201);
+  const trackNum = (await req(base + '/v2/search/tracks?q=x')).body.collection[0].id;
+  assert.equal((await req(base + '/v2/playlists/' + created.body.id + '/tracks', {method: 'POST', body: JSON.stringify({track_ids: [trackNum]})})).status, 200);
+  assert.equal((await req(base + '/v2/playlists/' + created.body.id + '/tracks/' + trackNum, {method: 'DELETE'})).status, 200);
+  assert.equal((await req(base + '/v2/likes/tracks/' + trackNum, {method: 'PUT'})).status, 200);
+  assert.equal((await req(base + '/v2/playlists/' + created.body.id, {method: 'DELETE'})).status, 200);
+});
+
+test('capabilitiesOf accurately reports write methods', () => {
+  const caps = capabilitiesOf('amber', {searchTracks() {}, createPlaylist() {}, deletePlaylist() {}});
+  assert.equal(caps.writes.createPlaylist, true);
+  assert.equal(caps.writes.deletePlaylist, true);
+  assert.equal(caps.writes.addTracks, false);
+});

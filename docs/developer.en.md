@@ -1,0 +1,153 @@
+# Developer Documentation
+
+[Back to README](../README.en.md) · [中文开发文档](developer.md) · [Public Host Spec](plugin-host.md)
+
+---
+
+## 1. Repository Layout & Layer Boundaries
+
+<p align="center">
+  <img src="assets/architecture.svg" alt="DJ Music Bridge Three-Layer Architecture" width="100%" />
+</p>
+
+The repository separates the **open-core neutral plugin host** from the **full streaming bridge extension**, so directory boundaries directly match distribution boundaries:
+
+```text
+dj-stream-bridge/
+├── cli.js                    # Single CLI entrypoint (default host / panel / host / --restore / --uninstall / route)
+├── src/
+│   ├── host/                 # Standalone open-core plugin host (exported by directory via scripts/export-public.sh)
+│   │   ├── index.js          # :17650 host lifecycle & hot-reload
+│   │   ├── plugins.js        # Single-file plugin discovery, validation & registration
+│   │   ├── transport.js      # Generic HTTP transport & cross-platform state paths
+│   │   ├── bindings.js       # Client & slot binding snapshots
+│   │   ├── router.js         # Loopback socket-owner router (via routepeer)
+│   │   ├── slots.js          # /v1/slots HTTP routing
+│   │   ├── entries.js        # Declarative entry registry & on-demand network plan
+│   │   ├── catalog/          # formats, serato-ids, read/write/cache, online-source, source-ids, playback, media, audio-settings
+│   │   ├── accounts/         # login-flows, slot-accounts (B2B multi-account & VIP delegation)
+│   │   ├── panel/            # server.js, controller.js, public/{index.html,app.js,style.css}
+│   │   └── system/           # integration, certificates (pure-Node CA), recovery, installed-clients
+│   └── bridge/               # Full bridge extension (:443 gateways + shared accounts + managed hosts)
+│       ├── index.js          # Unified :17650 + :443 startup & IPv6/peer resolver
+│       ├── service.js        # Shared service & AsyncLocalStorage account/slot context
+│       ├── accounts/         # store (SQLite-locked multi-account), auth, connect (slot login broker), verify
+│       ├── gateways/         # server, adapters, controller, shared, tidal, soundcloud, kuvo, upstream
+│       └── system/           # hosts.sh, rollback-hosts.js (runtime system helpers)
+├── native/
+│   ├── routepeer/            # Go loopback socket-owner helper (with build.js)
+│   ├── virtualdj/            # C++ VirtualDJ OnlineSource plugin (with build.js)
+│   ├── macos-netext/         # Reserved scaffold: macOS Network Extension transparent proxy
+│   └── windows-network/      # Reserved scaffold: Windows WFP redirect headers & design notes
+├── plugins/                  # Gitignored: strictly one self-contained *.js file per music provider
+├── scripts/                  # export-public.sh, package-release.js, validate-plugin.js
+└── test/                     # test/host/ (runs in public export too) & test/bridge/ (gateways, accounts, rollback)
+```
+
+### Request Lifecycle
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant DJ as DJ App (djay / Serato / rekordbox / VDJ)
+    participant Net as Loopback (:443 HTTPS / :17650 HTTP)
+    participant Peer as routepeer + Token/UA Detection
+    participant Bridge as Unified Host (bindings + slot-accounts)
+    participant Plugin as Single-File Plugin (plugins/*.js)
+
+    DJ->>Net: Library / Search / Playback request
+    Net->>Peer: Identify calling DJ app & slot (client, slot)
+    Peer->>Bridge: Enter AsyncLocalStorage slot context
+    alt Client unbound or slot set to null
+        Bridge-->>DJ: Transparently passthrough to original upstream
+    else Bound to a music plugin
+        Bridge->>Plugin: Library read → slot library account(s) (single or B2B merged)
+        Plugin-->>Bridge: Normalized catalog + HTTPS-proxied covers
+        DJ->>Bridge: Deck load / Range stream request
+        Bridge->>Plugin: resolvePlayback → slot VIP playback account + global quality
+        Plugin-->>DJ: Client-compatible audio stream (206 Range + cache)
+    end
+```
+
+---
+
+## 2. Client Adaptation & Safety Guarantees
+
+1. **VirtualDJ Pro Native Plugin (Zero System Mutation)**: `DJMusicBridge.bundle` / `DJMusicBridge.dll` talks directly to `http://127.0.0.1:17650` — no CA trust, no `hosts` edits.
+2. **Managed `:443` Gateway (djay / Serato / rekordbox)**:
+   - **Zero-Module = Zero-Interception**: `src/host/entries.js` issues certs and managed `hosts` strictly for active bound domains; unbound clients or `null` slots pass through transparently.
+   - **Pure-Node Certs & Exact Rollback**: `src/host/system/certificates.js` needs no `openssl` binary; managed `hosts` lines carry a unique `session UUID` and roll back cleanly on exit or `npm run restore` without modifying proxy configs.
+3. **Per-Client Media & Protocol Notes**:
+   - **djay Pro**: TIDAL slot delivers direct MP3 or full seekable FLAC (`Content-Length` + `206 Range`); SoundCloud slot serves relative ByteRange HLS.
+   - **Serato DJ Pro**: TIDAL slot delivers FLAC / LC-AAC `.m4a`; SoundCloud slot delivers fMP4 HLS; `myserato` / `sera.to` always pass through transparently.
+   - **rekordbox 7**: TIDAL login exchanges via 3 `cloud.kuvo.com` `ex_access_token/tidal*` endpoints (with non-empty JWT `cuk`); `src/bridge/gateways/kuvo.js` intercepts only those 3 paths and transparently proxies all other `cloud.kuvo.com` requests (including `rekordboxAgent`); SoundCloud slot delivers Direct MP3.
+4. **Shared Cross-Process Configs**:
+   - `shared/audio-settings.json`: global quality (`lossless` / `exhigh` / `standard`) & client quality override, live-shared across panel, `:17650`, and `:443`.
+   - `shared/slot-accounts.json`: per `<client>:<slot>` `{libraryProfileIds, playbackProfileId, mergeLabel}` for B2B merged playlists and VIP playback delegation with isolated audio cache buckets.
+
+---
+
+## 3. Single-File Plugin Contract
+
+Drop one plaintext UTF-8 CommonJS file (≤ 512 KiB, no NUL bytes, **zero companion files**) into `plugins/<name>.js`:
+
+```js
+module.exports = {
+  name: 'my-provider',          // Must match filename (2–32 lowercase alphanumeric/hyphen chars)
+  displayName: 'My Library Plugin',
+  authKind: 'cookie',           // 'cookie' | 'session'
+  chartPlaylistId: null,        // Optional chart playlist ID
+  localApi: false,              // Set true only if the plugin needs an external :3000 API
+
+  // Optional: startup verification & auto-refresh exported directly on the plugin
+  async verifyCookie(cookie) { return {ok: true, uid: '1', nick: 'DJ'}; },
+  async refreshCookie(cookie) { return {ok: false, invalid: true, reason: 'Please sign in again'}; },
+
+  // Optional: QR / cookie auth handler; shared helpers are injected via helpers.auth
+  createAuth({api, accounts, helpers}) { /* ... */ },
+
+  createProvider(api, {cookieProvider} = {}) {
+    return {
+      searchTracks: async (query, {limit, offset, signal}) => ({items: [], total: 0, limit, offset}),
+      getTrack: async (id) => ({provider: 'my-provider', id, title: '', artists: [], album: {}, durationMs: 0}),
+      getUserPlaylists: async (uid, {limit, offset, signal}) => ({items: [], total: 0, limit, offset}),
+      getPlaylistTracks: async (id, {limit, offset, signal}) => ({items: [], total: 0, limit, offset}),
+      resolvePlayback: async (id, {authenticated, level, allowLow}) => ({url: '', format: 'flac', mimeType: 'audio/flac', bitrate: 999000}),
+      // Optional: searchPlaylists / getPlaylist / getLikedTracks / createPlaylist / updatePlaylist / deletePlaylist / addPlaylistTracks / removePlaylistTracks
+    };
+  },
+};
+```
+
+```bash
+npm run validate:plugin -- ./plugins/my-provider.js
+./scripts/export-public.sh /path/to/empty-dir --verify
+```
+
+---
+
+## 4. CLI, Builds & Automated Testing
+
+```bash
+# Runtime & Maintenance
+node cli.js panel [--port 0] [--no-open]   # Launch visual Control Panel + :17650 host
+node cli.js                                # Launch headless :17650 host from bindings.json
+node cli.js host --cert PEM --key KEY      # Launch headless unified :17650 + :443 host
+node cli.js --restore                      # Roll back managed hosts & session changes
+node cli.js --uninstall [--purge-data]     # Uninstall managed CA & VDJ plugin and restore system
+node cli.js route --list-apps              # Print detected local DJ installations
+
+# Native Builds, Packaging & Tests
+npm run build:router                       # Build Go loopback helper routepeer
+npm run build:virtualdj                    # Build C++ VirtualDJ plugin (.bundle / .dll)
+npm run package:release                    # Package turnkey release bundle into dist/
+npm test                                   # Run all test/host + test/bridge suites (incl. routepeer & VirtualDJ C++ D01–D13)
+```
+
+---
+
+## 5. Related Documentation
+
+- [Public Host & OnlineSource HTTP v1 Specification](plugin-host.md)
+- [VirtualDJ C++ Native Plugin Build Guide](../native/virtualdj/README.md)
+- [macOS Network Extension Scaffold](../native/macos-netext/README.md) · [Windows WFP Scaffold](../native/windows-network/README.md)

@@ -1,0 +1,710 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+const tls = require('node:tls');
+const {test} = require('node:test');
+const {createPanelServer} = require('../../src/host/panel/server');
+const {createPlatformIntegration} = require('../../src/host/system/integration');
+const {createRecoveryEngine} = require('../../src/host/system/recovery');
+
+function tempDir() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'dj-panel-'));
+}
+
+function request(port, {method = 'GET', path: route = '/', headers = {}, body} = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      hostname: '127.0.0.1',
+      port,
+      method,
+      path: route,
+      headers,
+      setHost: !headers.host,
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        let json = null;
+        try { json = text ? JSON.parse(text) : null; } catch { json = null; }
+        resolve({status: res.statusCode, headers: res.headers, text, json});
+      });
+    });
+    req.on('error', reject);
+    if (body) req.end(body);
+    else req.end();
+  });
+}
+
+function listen(port, onRequest) {
+  const server = http.createServer(onRequest);
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, '127.0.0.1', () => resolve(server));
+  });
+}
+
+async function openPanel(options) {
+  const panel = await createPanelServer(options);
+  return panel;
+}
+
+async function sessionFor(panel) {
+  const opened = await request(panel.port, {path: '/?token=' + encodeURIComponent(panel.token)});
+  assert.equal(opened.status, 302);
+  assert.equal(opened.headers.location, '/');
+  assert.match(String(opened.headers['set-cookie']), /HttpOnly/i);
+  assert.match(String(opened.headers['set-cookie']), /SameSite=Strict/i);
+  const cookie = String(opened.headers['set-cookie']).split(';')[0];
+  const boot = await request(panel.port, {path: '/panel/v1/bootstrap', headers: {cookie}});
+  assert.equal(boot.status, 200);
+  return {cookie, csrf: boot.json.data.csrfToken};
+}
+
+function writeHeaders(panel, session, extra) {
+  return {
+    cookie: session.cookie,
+    host: '127.0.0.1:' + panel.port,
+    origin: 'http://127.0.0.1:' + panel.port,
+    'sec-fetch-site': 'same-origin',
+    'x-panel-csrf': session.csrf,
+    'content-type': 'application/json',
+    ...extra,
+  };
+}
+
+test('控制面只监听本机，且不与曲库端口共用路由', async (t) => {
+  let catalog;
+  try {
+    catalog = await listen(17650, (req, res) => {
+      const route = String(req.url || '');
+      res.writeHead(route.startsWith('/v1/') ? 200 : 404);
+      res.end(route.startsWith('/v1/') ? 'catalog' : 'absent');
+    });
+  } catch {
+    catalog = await listen(0, (req, res) => {
+      res.writeHead(404);
+      res.end('catalog');
+    });
+  }
+  t.after(() => new Promise((resolve) => catalog.close(resolve)));
+  const panel = await openPanel();
+  t.after(() => panel.close());
+  assert.equal(panel.server.address().address, '127.0.0.1');
+  assert.notEqual(panel.port, catalog.address().port);
+  const slots = await request(panel.port, {path: '/v1/slots'});
+  assert.equal(slots.status, 404);
+  const leaked = await request(catalog.address().port, {path: '/panel/v1/bootstrap'});
+  assert.equal(leaked.status, 404);
+  const closed = await request(panel.port, {path: '/panel/v1/bootstrap'});
+  assert.equal(closed.status, 401);
+  assert.match(String(closed.headers['content-security-policy']), /frame-ancestors 'none'/);
+  assert.match(String(closed.headers['cache-control']), /no-store/);
+  assert.equal(closed.headers['x-content-type-options'], 'nosniff');
+});
+
+test('一次性启动地址换成 Cookie 后，错误来源和缺少校验都会被拒绝', async (t) => {
+  const panel = await openPanel();
+  t.after(() => panel.close());
+  const session = await sessionFor(panel);
+  const replay = await request(panel.port, {path: '/?token=' + encodeURIComponent(panel.token)});
+  assert.equal(replay.status, 401);
+  const wrongHost = await request(panel.port, {
+    method: 'POST',
+    path: '/panel/v1/discovery/scan',
+    headers: writeHeaders(panel, session, {host: 'localhost:' + panel.port}),
+    body: '{}',
+  });
+  assert.equal(wrongHost.status, 403);
+  assert.equal(wrongHost.json.error.code, 'BAD_HOST');
+  const wrongOrigin = await request(panel.port, {
+    method: 'POST',
+    path: '/panel/v1/discovery/scan',
+    headers: writeHeaders(panel, session, {origin: 'http://localhost:' + panel.port}),
+    body: '{}',
+  });
+  assert.equal(wrongOrigin.status, 403);
+  assert.equal(wrongOrigin.json.error.code, 'BAD_ORIGIN');
+  const crossSite = await request(panel.port, {
+    method: 'POST',
+    path: '/panel/v1/discovery/scan',
+    headers: writeHeaders(panel, session, {'sec-fetch-site': 'cross-site'}),
+    body: '{}',
+  });
+  assert.equal(crossSite.status, 403);
+  const missing = await request(panel.port, {
+    method: 'POST',
+    path: '/panel/v1/discovery/scan',
+    headers: writeHeaders(panel, session, {'x-panel-csrf': ''}),
+    body: '{}',
+  });
+  assert.equal(missing.status, 403);
+  assert.equal(missing.json.error.code, 'BAD_CSRF');
+});
+
+test('向导可以扫描软件、对纯 VirtualDJ Pro 跳过信任，并返回自检', async (t) => {
+  const panel = await openPanel({
+    integration: {
+      async inspect() {
+        return {clients: [
+          {clientId: 'rekordbox', displayName: 'rekordbox', edition: 'unknown', version: '7'},
+          {clientId: 'virtualdj', displayName: 'VirtualDJ', edition: 'pro', version: '2025'},
+        ]};
+      },
+      async health() {
+        return {checks: [
+          {id: 'catalog', status: 'pass'},
+          {id: 'certificate', status: 'skipped', reason: 'native'},
+          {id: 'plugin', status: 'pass'},
+        ]};
+      },
+    },
+  });
+  t.after(() => panel.close());
+  const session = await sessionFor(panel);
+  const scanned = await request(panel.port, {
+    method: 'POST',
+    path: '/panel/v1/discovery/scan',
+    headers: writeHeaders(panel, session),
+    body: JSON.stringify({select: ['virtualdj']}),
+  });
+  assert.equal(scanned.status, 200);
+  assert.equal(scanned.json.data.clients.length, 2);
+  const plan = await request(panel.port, {path: '/panel/v1/integration/plan', headers: {cookie: session.cookie}});
+  assert.equal(plan.json.data.certificate, 'skipped');
+  assert.match(plan.json.data.reason, /VirtualDJ Pro/);
+  const health = await request(panel.port, {
+    method: 'POST',
+    path: '/panel/v1/health/run',
+    headers: writeHeaders(panel, session),
+    body: '{}',
+  });
+  assert.equal(health.json.data.checks.find((item) => item.id === 'certificate').status, 'skipped');
+});
+
+test('槽位热切写入新目标，旧版本号返回 409 且不覆盖', async (t) => {
+  const state = {revision: 7, providerId: 'blue'};
+  const panel = await openPanel({
+    bindings: {
+      snapshot() {
+        return {revision: state.revision, clients: [{client: 'rekordbox', slots: [{slot: 'one', providerId: state.providerId}]}]};
+      },
+      async write(client, slot, providerId, expectedRevision) {
+        assert.equal(client, 'rekordbox');
+        assert.equal(slot, 'one');
+        if (expectedRevision !== state.revision) {
+          throw Object.assign(new Error('设置已更新，请刷新后重试'), {status: 409, code: 'REVISION_MISMATCH'});
+        }
+        state.providerId = providerId;
+        state.revision += 1;
+        return {revision: state.revision, providerId};
+      },
+    },
+  });
+  t.after(() => panel.close());
+  const session = await sessionFor(panel);
+  const moved = await request(panel.port, {
+    method: 'PUT',
+    path: '/panel/v1/clients/rekordbox/slots/one',
+    headers: writeHeaders(panel, session),
+    body: JSON.stringify({providerId: 'amber', expectedRevision: 7}),
+  });
+  assert.equal(moved.status, 200);
+  assert.equal(state.providerId, 'amber');
+  const stale = await request(panel.port, {
+    method: 'PUT',
+    path: '/panel/v1/clients/rekordbox/slots/one',
+    headers: writeHeaders(panel, session),
+    body: JSON.stringify({providerId: 'blue', expectedRevision: 7}),
+  });
+  assert.equal(stale.status, 409);
+  assert.equal(stale.json.error.code, 'REVISION_MISMATCH');
+  assert.equal(state.providerId, 'amber');
+});
+
+test('断开一个软件保留共享账号，退出共享账号则保留其余绑定', async (t) => {
+  const state = {
+    revision: 3,
+    signedIn: true,
+    slots: {rekordbox: 'blue', djay: 'blue'},
+  };
+  function snapshot() {
+    return {
+      revision: state.revision,
+      clients: Object.entries(state.slots).map(([client, providerId]) => ({
+        client,
+        slots: [{slot: 'one', providerId}],
+      })),
+    };
+  }
+  const panel = await openPanel({
+    bindings: {
+      snapshot,
+      async write(client, slot, providerId, expectedRevision) {
+        if (expectedRevision !== state.revision) {
+          throw Object.assign(new Error('设置已更新，请刷新后重试'), {status: 409, code: 'REVISION_MISMATCH'});
+        }
+        assert.equal(slot, 'one');
+        state.slots[client] = providerId;
+        state.revision += 1;
+        return {revision: state.revision, providerId};
+      },
+    },
+    accounts: {
+      list() {
+        return [{providerId: 'blue', displayName: '蓝色曲库', signedIn: state.signedIn, clients: ['rekordbox', 'djay']}];
+      },
+      async logout() {
+        const affected = state.signedIn ? ['rekordbox', 'djay'] : [];
+        state.signedIn = false;
+        return {affected};
+      },
+    },
+  });
+  t.after(() => panel.close());
+  const session = await sessionFor(panel);
+  const unbound = await request(panel.port, {
+    method: 'PUT',
+    path: '/panel/v1/clients/rekordbox/slots/one',
+    headers: writeHeaders(panel, session),
+    body: JSON.stringify({providerId: null, expectedRevision: 3}),
+  });
+  assert.equal(unbound.status, 200);
+  assert.equal(state.slots.rekordbox, null);
+  assert.equal(state.signedIn, true);
+  const loggedOut = await request(panel.port, {
+    method: 'POST',
+    path: '/panel/v1/accounts/blue/logout',
+    headers: writeHeaders(panel, session),
+    body: '{}',
+  });
+  assert.equal(loggedOut.status, 200);
+  assert.equal(state.signedIn, false);
+  assert.deepEqual(loggedOut.json.data.affected, ['rekordbox', 'djay']);
+  assert.equal(state.slots.djay, 'blue');
+  assert.equal(loggedOut.json.data.bindings.clients.find((item) => item.client === 'djay').slots[0].providerId, 'blue');
+});
+
+test('诊断包去掉登录机密、私钥和带参数的媒体地址', async (t) => {
+  const cookieValue = 'LEAK_COOKIE_9f3a';
+  const tokenValue = 'LEAK_TOKEN_9f3a';
+  const keyMaterial = [
+    '-----BEGIN ',
+    'PRIVATE KEY-----\nABC\n-----END ',
+    'PRIVATE KEY-----',
+  ].join('');
+  const panel = await openPanel({
+    diagnostics() {
+      return {
+        cookie: cookieValue,
+        authorization: tokenValue,
+        note: keyMaterial,
+        mediaUrl: 'https://cdn.example/audio/1?token=' + tokenValue,
+        home: '/Users/someone/Library/secret',
+        status: 200,
+      };
+    },
+  });
+  t.after(() => panel.close());
+  const session = await sessionFor(panel);
+  const exported = await request(panel.port, {
+    method: 'POST',
+    path: '/panel/v1/diagnostics/export',
+    headers: writeHeaders(panel, session),
+    body: '{}',
+  });
+  assert.equal(exported.status, 200);
+  assert.equal(exported.json.data.extra.status, 200);
+  assert.equal(exported.json.data.extra.note, '[redacted]');
+  assert.equal(exported.json.data.extra.mediaUrl, '[redacted-url]');
+  assert.equal(exported.json.data.extra.home, '[path]');
+  assert.equal(exported.text.includes(cookieValue), false);
+  assert.equal(exported.text.includes(tokenValue), false);
+  assert.equal(exported.text.includes('PRIVATE KEY'), false);
+});
+
+test('清理缓存保留正在播放的文件，恢复和二次卸载都不动用户笔记', async (t) => {
+  const root = tempDir();
+  const audio = path.join(root, 'cache', 'audio');
+  fs.mkdirSync(audio, {recursive: true});
+  fs.writeFileSync(path.join(audio, 'playing.bin'), 'live');
+  fs.writeFileSync(path.join(audio, 'old.bin'), 'stale');
+  const files = path.join(root, 'files');
+  fs.mkdirSync(files);
+  const handlers = {
+    service: {
+      async read(resource) {
+        const file = path.join(files, resource.resourceId);
+        if (!fs.existsSync(file)) return {exists: false};
+        return {exists: true, body: fs.readFileSync(file, 'utf8')};
+      },
+      async restore(resource) {
+        const file = path.join(files, resource.resourceId);
+        if (!resource.before || resource.before.exists === false) fs.rmSync(file, {force: true});
+        else fs.writeFileSync(file, resource.before.body);
+      },
+    },
+  };
+  handlers.plugin = handlers.service;
+  const recovery = createRecoveryEngine({stateDir: path.join(root, 'state'), handlers, mode: 'managed'});
+  await recovery.apply({
+    kind: 'service', scope: 'session', ownership: 'created', resourceId: 'sess',
+    before: {exists: false}, expected: {exists: true, body: 'S'},
+  }, async () => fs.writeFileSync(path.join(files, 'sess'), 'S'));
+  await recovery.apply({
+    kind: 'plugin', scope: 'installation', ownership: 'created', resourceId: 'inst',
+    before: {exists: false}, expected: {exists: true, body: 'I'},
+  }, async () => fs.writeFileSync(path.join(files, 'inst'), 'I'));
+  fs.writeFileSync(path.join(root, 'state', 'user-note.txt'), 'keep');
+  let shutdown = '';
+  const panel = await openPanel({
+    cacheRoot: path.join(root, 'cache'),
+    activeFiles: () => [path.join(audio, 'playing.bin')],
+    recovery,
+    onShutdown(reason) { shutdown = reason; },
+  });
+  t.after(() => panel.close());
+  const session = await sessionFor(panel);
+  const cleared = await request(panel.port, {
+    method: 'POST',
+    path: '/panel/v1/cache/clear',
+    headers: writeHeaders(panel, session),
+    body: JSON.stringify({scope: 'audio'}),
+  });
+  assert.equal(cleared.json.data.removedEntries, 1);
+  assert.equal(cleared.json.data.skippedActive, 1);
+  assert.equal(fs.existsSync(path.join(audio, 'old.bin')), false);
+  assert.equal(fs.readFileSync(path.join(audio, 'playing.bin'), 'utf8'), 'live');
+  const restored = await request(panel.port, {
+    method: 'POST',
+    path: '/panel/v1/recovery/restore',
+    headers: writeHeaders(panel, session),
+    body: '{}',
+  });
+  assert.equal(restored.status, 200);
+  assert.equal(fs.existsSync(path.join(files, 'sess')), false);
+  assert.equal(fs.existsSync(path.join(files, 'inst')), true);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(shutdown, 'restore');
+  const removed = await request(panel.port, {
+    method: 'POST',
+    path: '/panel/v1/maintenance/uninstall',
+    headers: writeHeaders(panel, session),
+    body: JSON.stringify({removeUserData: false}),
+  });
+  assert.equal(removed.json.data.ok, true);
+  assert.equal(fs.existsSync(path.join(files, 'inst')), false);
+  const again = await request(panel.port, {
+    method: 'POST',
+    path: '/panel/v1/maintenance/uninstall',
+    headers: writeHeaders(panel, session),
+    body: JSON.stringify({removeUserData: false}),
+  });
+  assert.equal(again.json.data.ok, true);
+  assert.equal(fs.readFileSync(path.join(root, 'state', 'user-note.txt'), 'utf8'), 'keep');
+});
+
+test('已安装的根证书和已登录账号会自动推进向导步骤，自检有失败项时不误报完成', async (t) => {
+  let healthOk = false;
+  const panel = await openPanel({
+    integration: {
+      async inspect() {
+        return {
+          clients: [{clientId: 'rekordbox', displayName: 'rekordbox', version: '7.3', availableModes: ['managed']}],
+          certificate: {status: 'pass', filesPresent: true, chainTrusted: true, systemTrusted: true, fingerprint: 'AA:BB'},
+          plugin: {state: 'missing'},
+        };
+      },
+      async verifyCert() {
+        return {status: 'pass', filesPresent: true, chainTrusted: true, systemTrusted: true, fingerprint: 'AA:BB'};
+      },
+      async health() {
+        return {checks: [
+          {id: 'catalog', status: healthOk ? 'pass' : 'fail'},
+          {id: 'certificate', status: 'pass'},
+        ]};
+      },
+    },
+    accounts: {
+      list() {
+        return [{providerId: 'blue', displayName: '蓝色曲库', signedIn: true, clients: ['rekordbox']}];
+      },
+    },
+  });
+  t.after(() => panel.close());
+  const session = await sessionFor(panel);
+  const scan = await request(panel.port, {
+    method: 'POST',
+    path: '/panel/v1/discovery/scan',
+    headers: writeHeaders(panel, session),
+    body: JSON.stringify({select: ['rekordbox']}),
+  });
+  assert.equal(scan.status, 200);
+  const w1 = scan.json.data.wizard;
+  assert.equal(w1.certificate, 'pass');
+  assert.equal(w1.steps.find((s) => s.id === 'discover').status, 'pass');
+  assert.equal(w1.steps.find((s) => s.id === 'certificate').status, 'pass');
+  assert.equal(w1.steps.find((s) => s.id === 'login').status, 'pass');
+  assert.equal(w1.nextStep, 'health');
+
+  const failedHealth = await request(panel.port, {
+    method: 'POST',
+    path: '/panel/v1/health/run',
+    headers: writeHeaders(panel, session),
+    body: '{}',
+  });
+  assert.equal(failedHealth.status, 200);
+  assert.equal(failedHealth.json.data.wizard.steps.find((s) => s.id === 'health').status, 'fail');
+  assert.equal(failedHealth.json.data.wizard.nextStep, 'health');
+
+  healthOk = true;
+  const health = await request(panel.port, {
+    method: 'POST',
+    path: '/panel/v1/health/run',
+    headers: writeHeaders(panel, session),
+    body: '{}',
+  });
+  assert.equal(health.status, 200);
+  assert.equal(health.json.data.wizard.steps.find((s) => s.id === 'health').status, 'pass');
+  assert.equal(health.json.data.wizard.nextStep, 'done');
+
+  const slots = await request(panel.port, {path: '/panel/v1/bindings', headers: {cookie: session.cookie}});
+  assert.equal(slots.status, 200);
+  assert.equal(slots.json.data.clients.some((item) => item.client === 'rekordbox'), true);
+  assert.deepEqual(slots.json.data.providers, ['blue']);
+});
+
+test('纯 Node 自签 CA 与服务器证书可直接完成真实 TLS 握手', async () => {
+  const root = tempDir();
+  const recovery = createRecoveryEngine({stateDir: path.join(root, 'state'), mode: 'managed'});
+  const certDir = path.join(root, 'certs');
+  const integration = createPlatformIntegration({
+    stateDir: path.join(root, 'state'),
+    rootDir: root,
+    recovery,
+    certDir,
+    certDomains: ['local.example'],
+  });
+  await integration.ensureMaterials();
+  const caPem = fs.readFileSync(path.join(certDir, 'ca.pem'));
+  const certPem = fs.readFileSync(path.join(certDir, 'server.pem'));
+  const keyPem = fs.readFileSync(path.join(certDir, 'server.key'));
+  const caX = new crypto.X509Certificate(caPem);
+  const srvX = new crypto.X509Certificate(certPem);
+  assert.equal(caX.ca, true);
+  assert.equal(srvX.verify(caX.publicKey), true);
+  assert.equal(srvX.checkHost('localhost'), 'localhost');
+  assert.equal(srvX.checkHost('local.example'), 'local.example');
+  assert.equal(srvX.checkIP('127.0.0.1'), '127.0.0.1');
+  assert.equal(srvX.checkIP('::1'), '::1');
+  const authorized = await new Promise((resolve, reject) => {
+    const srv = tls.createServer({cert: certPem, key: keyPem}, (s) => s.end());
+    srv.listen(0, '127.0.0.1', () => {
+      const sock = tls.connect({
+        host: '127.0.0.1',
+        port: srv.address().port,
+        servername: 'localhost',
+        ca: caPem,
+        rejectUnauthorized: true,
+      }, () => {
+        const ok = sock.authorized;
+        sock.end();
+        srv.close(() => resolve(ok));
+      });
+      sock.once('error', (err) => srv.close(() => reject(err)));
+    });
+  });
+  assert.equal(authorized, true);
+});
+
+test('面板全局音质接口校验参数并持久化保存', async (t) => {
+  const stateDir = tempDir();
+  const panel = await createPanelServer({stateDir});
+  t.after(() => panel.close());
+  const session = await sessionFor(panel);
+
+  const initial = await request(panel.port, {path: '/panel/v1/audio', headers: {cookie: session.cookie}});
+  assert.equal(initial.status, 200);
+  assert.deepEqual(initial.json.data, {quality: 'lossless', allowLowBitrate: false, ignoreClientQuality: true});
+
+  const bad = await request(panel.port, {
+    method: 'PUT', path: '/panel/v1/audio',
+    headers: writeHeaders(panel, session),
+    body: JSON.stringify({quality: 'invalid'}),
+  });
+  assert.equal(bad.status, 422);
+
+  const saved = await request(panel.port, {
+    method: 'PUT', path: '/panel/v1/audio',
+    headers: writeHeaders(panel, session),
+    body: JSON.stringify({quality: 'exhigh', allowLowBitrate: true, ignoreClientQuality: true}),
+  });
+  assert.equal(saved.status, 200);
+  assert.deepEqual(saved.json.data, {quality: 'exhigh', allowLowBitrate: true, ignoreClientQuality: true});
+
+  const reread = await request(panel.port, {path: '/panel/v1/audio', headers: {cookie: session.cookie}});
+  assert.deepEqual(reread.json.data, {quality: 'exhigh', allowLowBitrate: true, ignoreClientQuality: true});
+});
+
+test('面板一键启停 443 替换网关，并在还原系统设置时先关闭网关', async (t) => {
+  const root = tempDir();
+  const recovery = createRecoveryEngine({stateDir: path.join(root, 'state'), mode: 'managed'});
+  let running = false;
+  let stopCalls = 0;
+  const gwState = () => ({
+    supported: true, running, managedByPanel: running, external: false, elevated: false,
+    pid: running ? process.pid : null, port: 443, hostsManaged: running,
+    domains: ['api.example'], needsGateway: true, reason: null,
+  });
+  const panel = await createPanelServer({
+    stateDir: path.join(root, 'state'),
+    recovery,
+    gateway: {
+      status: async () => gwState(),
+      start: async () => { running = true; return {status: 'pass', started: true, gateway: gwState()}; },
+      stop: async () => { stopCalls += 1; running = false; return {status: 'pass', stopped: true, gateway: gwState()}; },
+    },
+  });
+  t.after(() => panel.close());
+  const session = await sessionFor(panel);
+
+  const before = await request(panel.port, {path: '/panel/v1/gateway', headers: {cookie: session.cookie}});
+  assert.equal(before.status, 200);
+  assert.equal(before.json.data.running, false);
+
+  const started = await request(panel.port, {method: 'POST', path: '/panel/v1/gateway/start', headers: writeHeaders(panel, session), body: '{}'});
+  assert.equal(started.status, 200);
+  assert.equal(started.json.data.gateway.running, true);
+  assert.equal(started.json.data.gateway.hostsManaged, true);
+
+  const stopped = await request(panel.port, {method: 'POST', path: '/panel/v1/gateway/stop', headers: writeHeaders(panel, session), body: '{}'});
+  assert.equal(stopped.status, 200);
+  assert.equal(stopped.json.data.gateway.running, false);
+  assert.equal(stopCalls, 1);
+
+  await request(panel.port, {method: 'POST', path: '/panel/v1/gateway/start', headers: writeHeaders(panel, session), body: '{}'});
+  assert.equal(running, true);
+  const restored = await request(panel.port, {method: 'POST', path: '/panel/v1/recovery/restore', headers: writeHeaders(panel, session), body: '{}'});
+  assert.equal(restored.status, 200);
+  assert.equal(running, false);
+  assert.equal(stopCalls, 2);
+});
+
+test('面板槽位支持保存 B2B 多账号合并与 VIP 播放借权配置，且旧版本号 409 不污染配置', async (t) => {
+  const stateDir = tempDir();
+  const state = {revision: 2, slots: {one: null, two: null}};
+  const panel = await createPanelServer({
+    stateDir,
+    bindings: {
+      snapshot: () => ({
+        revision: state.revision,
+        clients: [{client: 'djay', slots: [{slot: 'one', providerId: state.slots.one}, {slot: 'two', providerId: state.slots.two}]}],
+      }),
+      async writeClient(client, slots, expectedRevision) {
+        if (expectedRevision !== state.revision) throw Object.assign(new Error('conflict'), {status: 409, code: 'REVISION_MISMATCH'});
+        state.slots = {...state.slots, ...slots};
+        state.revision += 1;
+        return {revision: state.revision, client, slots: state.slots};
+      },
+    },
+  });
+  t.after(() => panel.close());
+  const session = await sessionFor(panel);
+
+  const saved = await request(panel.port, {
+    method: 'PUT', path: '/panel/v1/clients/djay/slots',
+    headers: writeHeaders(panel, session),
+    body: JSON.stringify({
+      expectedRevision: 2,
+      slots: {one: 'blue', two: 'blue'},
+      slotAccounts: {
+        one: {libraryProfileIds: ['acc-friend'], playbackProfileId: 'acc-vip', mergeLabel: true},
+        two: {libraryProfileIds: ['acc-vip', 'acc-friend'], playbackProfileId: 'acc-vip', mergeLabel: true},
+      },
+    }),
+  });
+  assert.equal(saved.status, 200);
+
+  const bindingsRes = await request(panel.port, {path: '/panel/v1/bindings', headers: {cookie: session.cookie}});
+  const djay = bindingsRes.json.data.clients.find((c) => c.client === 'djay');
+  assert.deepEqual(djay.slots.find((s) => s.slot === 'one').accountConfig, {
+    libraryProfileIds: ['acc-friend'], playbackProfileId: 'acc-vip', mergeLabel: true,
+  });
+  assert.deepEqual(djay.slots.find((s) => s.slot === 'two').accountConfig, {
+    libraryProfileIds: ['acc-vip', 'acc-friend'], playbackProfileId: 'acc-vip', mergeLabel: true,
+  });
+
+  // Stale revision must not overwrite slotAccounts
+  const stale = await request(panel.port, {
+    method: 'PUT', path: '/panel/v1/clients/djay/slots',
+    headers: writeHeaders(panel, session),
+    body: JSON.stringify({
+      expectedRevision: 2,
+      slots: {one: 'blue'},
+      slotAccounts: {one: {libraryProfileIds: [], playbackProfileId: null}},
+    }),
+  });
+  assert.equal(stale.status, 409);
+  const all = await request(panel.port, {path: '/panel/v1/slot-accounts', headers: {cookie: session.cookie}});
+  assert.equal(all.json.data['djay:one'].playbackProfileId, 'acc-vip');
+});
+
+test('面板账号扫码登录接口支持发起、轮询完成与取消，且 CSP 允许 data: 二维码图', async (t) => {
+  const stateDir = tempDir();
+  const sessions = new Map();
+  let cancelled = false;
+  const panel = await createPanelServer({
+    stateDir,
+    accounts: {
+      list: () => [{providerId: 'blue', displayName: 'Blue', loginMethods: [{id: 'm1', label: '扫码方式一'}], signedIn: false, profiles: [], clients: []}],
+      startLogin(providerId, {method}) {
+        const sessionId = 'qr-sess-12345678';
+        sessions.set(sessionId, {sessionId, providerId, method: method || 'm1', status: 'waiting', qrimg: 'data:image/png;base64,AA==', message: '等待扫码'});
+        return sessions.get(sessionId);
+      },
+      pollLogin(_p, sid) {
+        const s = sessions.get(sid);
+        if (!s) throw Object.assign(new Error('not found'), {status: 404});
+        return {...s, status: 'authorized', profile: {id: 'acc-1', label: 'DJ'}};
+      },
+      cancelLogin(_p, sid) {
+        cancelled = sessions.delete(sid);
+        return {cancelled: true};
+      },
+      logout: async () => ({affected: []}),
+    },
+  });
+  t.after(() => panel.close());
+  const session = await sessionFor(panel);
+
+  const page = await request(panel.port, {path: '/', headers: {cookie: session.cookie}});
+  assert.match(page.headers['content-security-policy'], /img-src 'self' data:/);
+
+  const started = await request(panel.port, {
+    method: 'POST', path: '/panel/v1/accounts/blue/login',
+    headers: writeHeaders(panel, session),
+    body: JSON.stringify({method: 'm1', label: '主号'}),
+  });
+  assert.equal(started.status, 200);
+  assert.equal(started.json.data.qrimg, 'data:image/png;base64,AA==');
+
+  const polled = await request(panel.port, {
+    path: '/panel/v1/accounts/blue/login/' + started.json.data.sessionId,
+    headers: {cookie: session.cookie},
+  });
+  assert.equal(polled.status, 200);
+  assert.equal(polled.json.data.status, 'authorized');
+  assert.equal(polled.json.data.profile.label, 'DJ');
+
+  const del = await request(panel.port, {
+    method: 'DELETE', path: '/panel/v1/accounts/blue/login/' + started.json.data.sessionId,
+    headers: writeHeaders(panel, session),
+  });
+  assert.equal(del.status, 200);
+  assert.equal(cancelled, true);
+});

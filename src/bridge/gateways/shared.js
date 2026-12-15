@@ -1,0 +1,459 @@
+'use strict';
+
+// 入口网关共用的协议、缓存、转码、登录闸门与文件响应工具。
+
+const fs = require('node:fs');
+const http = require('node:http');
+const https = require('node:https');
+const path = require('node:path');
+const {execFileSync} = require('node:child_process');
+const {pipeline} = require('node:stream/promises');
+const {collectPlaylistSnapshot, sliceSnapshot} = require('../../host/catalog/cache');
+
+const AVAILABILITY = new Set(['full', 'preview', 'unavailable', 'unknown']);
+const KNOWN_CLIENTS = new Set(['rekordbox', 'serato', 'djay', 'virtualdj', 'traktor']);
+const encoderCache = new Map();
+
+function sendJson(res, status, value) {
+  const text = JSON.stringify(value);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(text),
+    'Cache-Control': 'no-store',
+  });
+  res.end(text);
+}
+
+const pageOf = (items, total, limit, offset) => ({
+  limit: Number.isFinite(limit) ? limit : items.length,
+  offset: Number.isFinite(offset) ? offset : 0,
+  totalNumberOfItems: Number.isFinite(total) ? total : items.length,
+  items,
+});
+const emptyPage = (limit, offset) => pageOf([], 0, limit, offset);
+
+// n2_<hex>（大小写不敏感、无 '-'）与旧版 n1_<base64url> 均为本桥封面句柄；也接受原始 http(s) 地址。
+function coverUrl(cover) {
+  if (!cover) return null;
+  if (/^https?:\/\//.test(cover)) return cover;
+  const cleaned = String(cover)
+    .replace(/\/\d+x\d+\.(jpg|jpeg|png|webp)$/i, '')
+    .replace(/-(?:large|t\d+x\d+|crop|badge|small|tiny|mini|original)\.(jpg|jpeg|png|webp)$/i, '')
+    .replace(/\.(jpg|jpeg|png|webp)$/i, '')
+    .replace(/\/+$/, '');
+  try {
+    if (/^n2_/i.test(cleaned)) {
+      const hex = cleaned.slice(3).replace(/\//g, '');
+      if (!hex || hex.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(hex)) return null;
+      const url = Buffer.from(hex, 'hex').toString('utf8');
+      return /^https?:\/\//.test(url) ? url : null;
+    }
+    const url = Buffer.from(cleaned.replace(/^n1_/i, '').replace(/\//g, '-'), 'base64url').toString('utf8');
+    return /^https?:\/\//.test(url) ? url : null;
+  } catch { return null; }
+}
+
+function proxyCover(res, encoded, notFound = () => sendJson(res, 404, {error: 'no image'}), redirects = 0, attempt = 0) {
+  const target = coverUrl(encoded);
+  if (!target) return notFound();
+  const req = (target.startsWith('http:') ? http : https).get(target, {
+    headers: {'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15'},
+    timeout: 10000,
+  }, (r) => {
+    const status = r.statusCode || 200;
+    if ([301, 302, 303, 307, 308].includes(status) && r.headers.location && redirects < 3) {
+      r.resume();
+      try { return proxyCover(res, new URL(r.headers.location, target).href, notFound, redirects + 1, 0); }
+      catch { return notFound(); }
+    }
+    const rawType = String(r.headers['content-type'] || 'image/jpeg').trim();
+    const ok = status >= 200 && status < 300;
+    const contentType = /^(?:image\/jpg|application\/octet-stream)\b/i.test(rawType) ? 'image/jpeg' : rawType;
+    const headers = {
+      'Content-Type': contentType,
+      'Cache-Control': ok ? 'public, max-age=86400' : 'no-store',
+    };
+    if (r.headers['content-length']) headers['Content-Length'] = r.headers['content-length'];
+    res.writeHead(status, headers);
+    r.pipe(res);
+  });
+  req.on('timeout', () => req.destroy(new Error('cover timeout')));
+  req.on('error', () => {
+    if (!res.headersSent && attempt < 1) return proxyCover(res, target, notFound, redirects, attempt + 1);
+    if (!res.headersSent) res.writeHead(502, {'Cache-Control': 'no-store'});
+    res.end();
+  });
+  return req;
+}
+
+function parseRange(value, length) {
+  if (value === undefined) return {start: 0, end: length - 1, partial: false};
+  const m = /^bytes=(\d*)-(\d*)$/.exec(value);
+  if (!m || (!m[1] && !m[2])) return null;
+  const start = m[1] ? Number(m[1]) : Math.max(0, length - Number(m[2]));
+  const end = !m[1] || !m[2] ? length - 1 : Math.min(Number(m[2]), length - 1);
+  return Number.isSafeInteger(start) && start <= end && start < length ? {start, end, partial: true} : null;
+}
+
+function serveLocalFile(req, res, file, contentType) {
+  const length = fs.statSync(file).size;
+  const range = parseRange(req.headers.range, length);
+  if (!range) {
+    res.writeHead(416, {'Content-Range': 'bytes */' + length, 'Cache-Control': 'no-store'});
+    return res.end();
+  }
+  const headers = {
+    'Content-Type': contentType, 'Accept-Ranges': 'bytes',
+    'Content-Length': range.end - range.start + 1, 'Cache-Control': 'no-store',
+  };
+  if (range.partial) headers['Content-Range'] = 'bytes ' + range.start + '-' + range.end + '/' + length;
+  res.writeHead(range.partial ? 206 : 200, headers);
+  if (req.method === 'HEAD') return res.end();
+  const input = fs.createReadStream(file, {start: range.start, end: range.end});
+  return pipeline(input, res).catch((error) => {
+    input.destroy();
+    if (!res.closed && !res.destroyed && !res.writableEnded) throw error;
+  });
+}
+
+function assertBitrate(source, {minBitrate, allowLow} = {}) {
+  const min = Number(minBitrate ?? process.env.BRIDGE_MIN_BITRATE ?? 320000);
+  const relaxed = allowLow ?? process.env.BRIDGE_ALLOW_LOW_BITRATE === '1';
+  const bitrate = Number(source.bitrate || 0);
+  const lossless = /flac/i.test(source.mimeType || '') || source.format === 'flac';
+  if (relaxed || lossless || !bitrate || bitrate >= min) return;
+  throw Object.assign(new Error('音源只有 ' + Math.round(bitrate / 1000) + ' kbps，低于 ' + Math.round(min / 1000)
+    + ' kbps 下限（账号可能不是会员；调试可设 BRIDGE_ALLOW_LOW_BITRATE=1）'), {status: 403, code: 'PLAYBACK_LOW_BITRATE'});
+}
+
+function resolveFfmpeg(explicit) {
+  if (explicit) return explicit;
+  if (process.env.FFMPEG) return process.env.FFMPEG;
+  for (const candidate of ['/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg']) {
+    try { if (fs.existsSync(candidate)) return candidate; } catch {}
+  }
+  return 'ffmpeg';
+}
+
+function detectAacEncoder(ffmpegBin) {
+  if (process.env.BRIDGE_AAC_ENCODER) return process.env.BRIDGE_AAC_ENCODER;
+  if (process.platform !== 'darwin') return 'aac';
+  if (encoderCache.has(ffmpegBin)) return encoderCache.get(ffmpegBin);
+  let codec = 'aac';
+  try {
+    const out = execFileSync(ffmpegBin, ['-hide_banner', '-encoders'], {encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore']});
+    if (/\baac_at\b/.test(out)) codec = 'aac_at';
+  } catch {}
+  encoderCache.set(ffmpegBin, codec);
+  return codec;
+}
+
+function pruneAudioCache(dir, {maxBytes = 2 * 1024 ** 3, maxAgeMs = 7 * 24 * 3600 * 1000, now = Date.now()} = {}) {
+  let entries;
+  try { entries = fs.readdirSync(dir); } catch { return {removed: 0, freed: 0, kept: 0}; }
+  const survivors = [];
+  let removed = 0, freed = 0;
+  for (const name of entries) {
+    if (!/\.(flac|mp3|m4a|source|json|part)$/.test(name)) continue;
+    const file = path.join(dir, name);
+    let stat;
+    try { stat = fs.statSync(file); } catch { continue; }
+    if (now - stat.mtimeMs > maxAgeMs) {
+      try { fs.rmSync(file, {force: true}); removed++; freed += stat.size; continue; } catch {}
+    }
+    survivors.push({file, size: stat.size, mtime: stat.mtimeMs});
+  }
+  let total = survivors.reduce((sum, entry) => sum + entry.size, 0);
+  survivors.sort((a, b) => a.mtime - b.mtime);
+  for (const entry of survivors) {
+    if (total <= maxBytes) break;
+    try { fs.rmSync(entry.file, {force: true}); removed++; freed += entry.size; total -= entry.size; } catch {}
+  }
+  return {removed, freed, kept: Math.max(0, survivors.length - removed)};
+}
+
+function isAudioCacheReady(file, fingerprint) {
+  try {
+    if (fs.statSync(file).size <= 4096) return false;
+    return JSON.parse(fs.readFileSync(file + '.json', 'utf8')).fingerprint === fingerprint;
+  } catch { return false; }
+}
+
+function requestSignal(req, res) {
+  const controller = new AbortController();
+  const stop = () => { if (!controller.signal.aborted) controller.abort(); };
+  if (req.aborted || req.destroyed) stop();
+  req.once('aborted', stop);
+  req.once('close', () => { if (req.aborted || req.destroyed) stop(); });
+  if (res) res.once('close', () => { if (!res.writableEnded) stop(); });
+  return controller.signal;
+}
+
+function normalizeBridgeClient(value) {
+  const name = String(value || '').trim().toLowerCase();
+  return KNOWN_CLIENTS.has(name) ? name : null;
+}
+
+function extractClientFromToken(token) {
+  const raw = String(token || '').trim().replace(/^(?:Bearer|OAuth)\s+/i, '').trim();
+  if (!raw) return null;
+  const parts = raw.split('.');
+  if (parts.length === 3 && parts[2] === 'dj-music-bridge') {
+    try {
+      const claim = normalizeBridgeClient(JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'))?.client);
+      if (claim) return claim;
+    } catch {}
+  }
+  const m = /^(?:local-auth-code|dj-music-bridge-(?:local(?:-refresh)?|soundcloud(?:-refresh)?))\.([a-z0-9_-]+)$/i.exec(raw);
+  return m ? normalizeBridgeClient(m[1]) : null;
+}
+
+const clientFromOAuth = (req, body) => normalizeBridgeClient(req._bridgeClient)
+  || extractClientFromToken(body?.code)
+  || extractClientFromToken(body?.refresh_token);
+
+async function readJsonBody(req, {formFallback = false} = {}) {
+  let buf = req._rawBodyBuf;
+  if (!Buffer.isBuffer(buf)) {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    buf = req._rawBodyBuf = Buffer.concat(chunks);
+  }
+  const raw = buf.toString('utf8');
+  if (!raw.trim()) return {};
+  try { return JSON.parse(raw); }
+  catch { return formFallback ? Object.fromEntries(new URLSearchParams(raw)) : {}; }
+}
+
+const trackMeta = (track) => ({
+  availability: AVAILABILITY.has(track?.availability) ? track.availability : 'unknown',
+  bpm: typeof track?.bpm === 'number' && Number.isFinite(track.bpm) ? track.bpm : null,
+  key: Number.isInteger(track?.key) && track.key >= 1 && track.key <= 24 ? track.key : null,
+  year: Number.isInteger(track?.year) && track.year >= 1000 && track.year <= 9999 ? track.year : null,
+});
+
+function copyPlaylistMeta(body, row) {
+  for (const key of ['owned', 'favorited', 'editable', 'deletable', 'revision']) {
+    if (row[key] !== undefined) body[key] = row[key];
+  }
+  return body;
+}
+
+function resolvePrimaryProvider(services, providerName) {
+  const primary = providerName || services.providerNames[0];
+  if (!primary || !services.providerNames.includes(primary)) throw Object.assign(new Error('未知音乐平台：' + (primary || '(none)')), {status: 404});
+  return primary;
+}
+
+function createFileLogger(logPath, envVar) {
+  return (line) => {
+    const target = logPath || (envVar && process.env[envVar]);
+    if (target) fs.appendFile(target, new Date().toISOString() + ' ' + line + '\n', () => {});
+  };
+}
+
+function createLoginGate({services, provider} = {}) {
+  const auth = typeof services?.authFor === 'function' ? services.authFor(provider) : null;
+  if (!auth) return null;
+  return {
+    hasAccount: () => auth.hasAccount(),
+    ensureFresh: () => (typeof auth.ensureFresh === 'function' ? auth.ensureFresh() : true),
+    page: (nonce, next, formAction) => (auth.entryPage || auth.page)({nonce, next, formAction}),
+    handle: (req, res, url, next) => auth.handle(req, res, url, {next, accounts: services.accounts, services}),
+  };
+}
+
+async function maybeServeLoginGatePage(loginGate, req, res, next) {
+  if (!loginGate || !/text\/html/.test(req.headers.accept || '')) return false;
+  if (loginGate.hasAccount() && await loginGate.ensureFresh()) return false;
+  res.writeHead(200, {'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store'});
+  res.end(loginGate.page(Math.random().toString(36).slice(2), next, '/__login/cookie?next=' + encodeURIComponent(next)));
+  return true;
+}
+
+async function isTrackUnavailable(catalog, id, run) {
+  if (typeof catalog.track !== 'function') return false;
+  try {
+    const row = await run(() => catalog.track(id));
+    return Boolean(row && row.availability === 'unavailable');
+  } catch (error) {
+    return error?.code === 'PLAYBACK_UNAVAILABLE' || error?.code === 'playback_unavailable';
+  }
+}
+
+function prefixPlaylistRow(row, tag) {
+  if (!row || typeof row !== 'object' || !tag) return row;
+  const prefix = '[' + tag + '] ';
+  const next = {...row};
+  if (typeof next.title === 'string' && next.title && !next.title.startsWith(prefix)) next.title = prefix + next.title;
+  if (typeof next.name === 'string' && next.name && !next.name.startsWith(prefix)) next.name = prefix + next.name;
+  return next;
+}
+
+function createGatewayHelpers({services, primary, catalog, libraryCache, cacheScope = ''}) {
+  const authKind = () => (typeof services.authKindOf === 'function' ? services.authKindOf(primary) : 'cookie');
+  const uidFrom = (a) => {
+    if (!a) return null;
+    if (a.uid) return String(a.uid);
+    const m = /(?:^|;\s*)uin=([0-9]+)/.exec(a.cookie || '');
+    return m ? m[1] : null;
+  };
+  const policy = () => (typeof services.slotAccountPolicy === 'function' ? services.slotAccountPolicy(primary) : null);
+  const libraryAccounts = () => {
+    const p = policy();
+    if (p?.libraryProfiles?.length) return p.libraryProfiles;
+    const accounts = services.accounts;
+    if (!accounts) return [];
+    const fallback = authKind() === 'session' ? (accounts.current?.() || null) : (accounts.currentProvider?.(primary) || null);
+    return fallback ? [fallback] : [];
+  };
+  const currentAccount = () => libraryAccounts()[0] || null;
+  const playbackAccount = () => policy()?.playbackProfile || currentAccount();
+  const accountUid = () => uidFrom(currentAccount());
+  const runAsAccount = (account, fn, scoped = false) => (typeof services.withAccount === 'function'
+    ? services.withAccount(scoped && account ? {...account, provider: primary} : account, fn) : fn());
+  const runWithAccount = (fn, scoped = false) => runAsAccount(currentAccount(), fn, scoped);
+  const runWithPlaybackAccount = (fn, scoped = true) => runAsAccount(playbackAccount(), fn, scoped);
+  const runWithPlaylistOwner = (playlistId, fn, scoped = true) => {
+    const owner = services.resolvePlaylistOwner?.(primary, playlistId);
+    return runAsAccount(owner || currentAccount(), fn, scoped);
+  };
+  const accountRevision = () => {
+    const p = policy();
+    if (p?.policyKey) return p.policyKey;
+    return typeof services.accountRevisionOf === 'function' ? (services.accountRevisionOf(primary) || '') : '';
+  };
+  const playbackRevision = () => {
+    const pb = playbackAccount();
+    if (!pb) return '';
+    const p = policy();
+    if (p?.hasOverride && p.pbKey) return 'pb:' + p.pbKey;
+    return (typeof services.accountRevisionOf === 'function' ? (services.accountRevisionOf(primary) || '') : '') || pb.id || uidFrom(pb) || '';
+  };
+  const playbackCacheScope = (level) => {
+    const p = policy();
+    if (p?.hasOverride && p.playbackProfile?.id) {
+      const safe = String(p.playbackProfile.id).replace(/[^A-Za-z0-9_-]/g, '_');
+      return level + '-' + safe;
+    }
+    return level;
+  };
+  const requireWriter = async () => {
+    if ((services.accounts || typeof services.accountFor === 'function') && !accountUid()) {
+      throw Object.assign(new Error('未登录'), {status: 401, code: 'login_required'});
+    }
+    return null;
+  };
+  const scopedQuery = (query) => (cacheScope ? (query ? cacheScope + ':' + query : cacheScope) : (query || ''));
+  const cachedRead = (kind, rawResourceId, limit, offset, query, load, signal) => {
+    if (!libraryCache || typeof libraryCache.read !== 'function') return load();
+    return libraryCache.read({
+      provider: primary, accountRevision: accountRevision(), kind,
+      rawResourceId: String(rawResourceId || ''), query: scopedQuery(query),
+      offset, limit, signal, load,
+    });
+  };
+  const cachedUserPlaylists = (uid, limit, offset, signal, {withAccount = false} = {}) => {
+    const p = policy();
+    const list = libraryAccounts();
+    if (list.length > 1) {
+      const loadMerged = async (inner) => {
+        const settled = await Promise.allSettled(list.map(async (acc) => {
+          const accUid = uidFrom(acc);
+          if (!accUid) return {acc, items: []};
+          const snap = await runAsAccount(acc, () => collectPlaylistSnapshot((page) => catalog.userPlaylists(accUid, page), {signal: inner, pageSize: 100}), true);
+          return {acc, items: snap.items || []};
+        }));
+        const seen = new Set(), items = [];
+        let succeeded = 0, firstErr = null;
+        for (const res of settled) {
+          if (res.status !== 'fulfilled') { firstErr ||= res.reason; continue; }
+          succeeded += 1;
+          const {acc, items: rows} = res.value;
+          const tag = p?.mergeLabel !== false ? (acc.label || acc.nick || acc.uid || acc.id) : '';
+          for (const row of rows) {
+            const rawId = row?.id ?? row?.uuid;
+            if (rawId != null) {
+              const key = String(rawId);
+              if (seen.has(key)) continue;
+              seen.add(key);
+              services.rememberPlaylistOwner?.(primary, key, acc.id);
+            }
+            items.push(tag ? prefixPlaylistRow(row, tag) : row);
+          }
+        }
+        if (!succeeded && firstErr) throw firstErr;
+        return {items, total: items.length, totalNumberOfItems: items.length};
+      };
+      const read = libraryCache && typeof libraryCache.read === 'function'
+        ? libraryCache.read({
+          provider: primary, accountRevision: accountRevision(), kind: 'library',
+          rawResourceId: 'merged:' + list.map((a) => a.id || uidFrom(a) || '').join(','), query: scopedQuery(''),
+          offset: 0, limit: 1, signal, load: loadMerged,
+        })
+        : loadMerged(signal);
+      return Promise.resolve(read).then((snapshot) => sliceSnapshot(snapshot, limit, offset));
+    }
+    const single = list[0] || null;
+    const effectiveUid = (p?.hasOverride && uidFrom(single)) || uid;
+    const useAcct = withAccount || Boolean(p?.hasOverride && single);
+    const fetchPage = (page) => (useAcct ? runAsAccount(single, () => catalog.userPlaylists(effectiveUid, page), true) : catalog.userPlaylists(effectiveUid, page));
+    const tagOwners = (snapshot) => {
+      if (single?.id && Array.isArray(snapshot?.items)) {
+        for (const row of snapshot.items) {
+          const rawId = row?.id ?? row?.uuid;
+          if (rawId != null) services.rememberPlaylistOwner?.(primary, String(rawId), single.id);
+        }
+      }
+      return snapshot;
+    };
+    const read = libraryCache && typeof libraryCache.read === 'function'
+      ? libraryCache.read({
+        provider: primary, accountRevision: accountRevision(), kind: 'library',
+        rawResourceId: 'all:' + String(effectiveUid == null ? '' : effectiveUid), query: scopedQuery(''),
+        offset: 0, limit: 1, signal,
+        load: (inner) => collectPlaylistSnapshot(fetchPage, {signal: inner, pageSize: 100}).then(tagOwners),
+      })
+      : collectPlaylistSnapshot(fetchPage, {signal, pageSize: 100}).then(tagOwners);
+    return Promise.resolve(read).then((snapshot) => sliceSnapshot(snapshot, limit, offset));
+  };
+  const cachedPlaylistWindow = async (id, limit, offset, signal, {withAccount = false, fallbackQuery = 'tracks'} = {}) => {
+    const WINDOW = 500;
+    const owner = services.resolvePlaylistOwner?.(primary, id);
+    const useAcct = withAccount || Boolean(owner) || Boolean(policy()?.hasOverride);
+    const fetch = (opts) => (useAcct ? runAsAccount(owner || currentAccount(), () => catalog.playlistTracks(id, opts), true) : catalog.playlistTracks(id, opts));
+    const ownerTag = owner?.id ? 'o:' + owner.id + ':' : '';
+    const winOffset = Math.floor(offset / WINDOW) * WINDOW;
+    const relOffset = offset - winOffset;
+    if (limit <= WINDOW && relOffset + limit <= WINDOW) {
+      const win = await cachedRead('playlist', id, WINDOW, winOffset, ownerTag + 'win', () => fetch({limit: WINDOW, offset: winOffset}), signal);
+      return {...win, limit, offset, items: (Array.isArray(win.items) ? win.items : []).slice(relOffset, relOffset + limit)};
+    }
+    return cachedRead('playlist', id, limit, offset, ownerTag + fallbackQuery, () => fetch({limit, offset}), signal);
+  };
+  const cachedLikedWindow = async (uid, limit, offset, signal, {query = ''} = {}) => {
+    const WINDOW = 500;
+    const winOffset = Math.floor(offset / WINDOW) * WINDOW;
+    const relOffset = offset - winOffset;
+    const scope = query ? query + ':win' : 'win';
+    if (limit <= WINDOW && relOffset + limit <= WINDOW) {
+      const win = await cachedRead('liked', String(uid), WINDOW, winOffset, scope, () => runWithAccount(() => catalog.likedTracks(uid, {limit: WINDOW, offset: winOffset}), true), signal);
+      return {...win, limit, offset, items: (Array.isArray(win.items) ? win.items : []).slice(relOffset, relOffset + limit)};
+    }
+    return cachedRead('liked', String(uid), limit, offset, query, () => runWithAccount(() => catalog.likedTracks(uid, {limit, offset}), true), signal);
+  };
+  return {
+    policy, libraryAccounts, currentAccount, playbackAccount, accountUid,
+    runWithAccount, runWithPlaybackAccount, runWithPlaylistOwner,
+    accountRevision, playbackRevision, playbackCacheScope, requireWriter,
+    cachedRead, cachedUserPlaylists, cachedPlaylistWindow, cachedLikedWindow,
+  };
+}
+
+module.exports = {
+  sendJson, pageOf, emptyPage, coverUrl, proxyCover, parseRange, serveLocalFile,
+  assertBitrate, resolveFfmpeg, detectAacEncoder, pruneAudioCache, isAudioCacheReady,
+  requestSignal, readJsonBody, normalizeBridgeClient, extractClientFromToken, clientFromOAuth,
+  trackMeta, copyPlaylistMeta, resolvePrimaryProvider, createFileLogger,
+  createLoginGate, maybeServeLoginGatePage, isTrackUnavailable, createGatewayHelpers,
+};

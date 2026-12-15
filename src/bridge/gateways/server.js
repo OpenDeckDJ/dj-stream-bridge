@@ -1,0 +1,275 @@
+'use strict';
+
+// 多个入口跑在同一个 443 上：*.tidal.com / cloud.kuvo.com / *.soundcloud.com，以及透明透传 *.serato.com。
+
+const fs = require('node:fs');
+const https = require('node:https');
+const path = require('node:path');
+const {createTidalGateway} = require('./tidal');
+const {verifyStoredAccounts} = require('../accounts/verify');
+const {createSoundCloudGateway} = require('./soundcloud');
+const {DEFAULT_CUK, createKuvoProxy} = require('./kuvo');
+const {createUpstreamProxy} = require('./upstream');
+const {sendJson, proxyCover, readJsonBody, extractClientFromToken, createFileLogger} = require('./shared');
+const {discoverEntryModules} = require('../../host/entries');
+
+const SOUNDCLOUD_HOSTS = /(^|\.)soundcloud\.com$/i;
+const KUVO_HOSTS = /^cloud\.kuvo\.com$/i;
+const SERATO_HOSTS = /(^|\.)(serato\.com|sera\.to)$/i;
+const TOKEN_EXCHANGE_PATH = /^\/(?:v\d+\/)?(?:oauth2?|auth)\/token\/?$/i;
+const KNOWN_APPS = ['rekordbox', 'serato', 'djay', 'virtualdj', 'traktor'];
+const LOCAL_HOST = /^(localhost|127\.0\.0\.1|\[::1\])$/i;
+const defaultRegistry = discoverEntryModules();
+
+const hostAllowed = (host, registry = defaultRegistry, bindings) =>
+  (LOCAL_HOST.test(host) && registry.hasSlot('one')) || Boolean(registry.slotForHost(host, bindings));
+
+function clientFromOAuthParams(redirect, clientId) {
+  const redir = String(redirect || '');
+  if (/^rekordboxdj:/i.test(redir)) return 'rekordbox';
+  if (/^seratodjpro:/i.test(redir)) return 'serato';
+  if (/^djay([-a-z0-9]*)?:/i.test(redir)) return 'djay';
+  if (/^virtualdj:/i.test(redir)) return 'virtualdj';
+  const cid = String(clientId || '');
+  if (cid === '0HFiQe7aBoPqOzTxVedh8TAX2c84Pmmn') return 'serato';
+  if (cid === 'deGNU9GBMB2wuCz049XUmLXbG0sc2uvY' || cid === 'nnLgaNMrZEK4o7kR') return 'djay';
+  return null;
+}
+
+function detectClientFromRequest(req, {allowEmptyUa = true} = {}) {
+  const headers = req?.headers || {};
+  const fromAuth = extractClientFromToken(headers.authorization);
+  if (fromAuth) return fromAuth;
+  const host = String(headers.host || '').split(':')[0];
+  try {
+    const q = new URL(req.url || '/', 'https://' + (host || 'api.tidal.com')).searchParams;
+    const hit = clientFromOAuthParams(q.get('redirect_uri'), q.get('client_id'))
+      || extractClientFromToken(q.get('code'))
+      || extractClientFromToken(q.get('refresh_token'));
+    if (hit) return hit;
+  } catch {}
+  const ua = String(headers['user-agent'] || '');
+  if (/rekordbox/i.test(ua)) return 'rekordbox';
+  if (/djay/i.test(ua)) return 'djay';
+  if (/serato/i.test(ua)) return 'serato';
+  if (/virtualdj|\bvdj\b/i.test(ua)) return 'virtualdj';
+  if (/(^|\.)(rekordbox\.com|pioneerdj\.com)$|^cloud\.kuvo\.com$/i.test(host)) return 'rekordbox';
+  if (allowEmptyUa && !ua.trim()) {
+    const pathname = String(req.url || '').split('?')[0];
+    if (/(^|\.)tidal\.com$/i.test(host) && (headers.authorization || /[?&]countryCode=/i.test(String(req.url || ''))
+        || /^\/(?:v\d+\/oauth2\/token\b|stream\/|images\/)/i.test(pathname))) return 'serato';
+    if (SOUNDCLOUD_HOSTS.test(host) && (headers.authorization || /^\/(?:oauth\/token\b|(?:v2\/tracks|media|tracks)\b)/i.test(pathname))) return 'serato';
+  }
+  return null;
+}
+
+async function detectClientFromTokenBody(req) {
+  const len = Number(req.headers['content-length'] || 0);
+  if (Number.isFinite(len) && len > 65536) return null;
+  const params = await readJsonBody(req, {formFallback: true});
+  if (Buffer.isBuffer(req._rawBodyBuf) && req._rawBodyBuf.length > 65536) return null;
+  return extractClientFromToken(params.code) || extractClientFromToken(params.refresh_token)
+    || clientFromOAuthParams(params.redirect_uri, params.client_id);
+}
+
+const liveHasSlotProvider = (live, slot, name) => Boolean(live && name && KNOWN_APPS.some((a) => live.get(a, slot)?.provider === name));
+
+function normalizeBindings(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const client = String(k).trim().toLowerCase();
+    if (!client) continue;
+    if (v === null || v === '' || v === 'null' || v === 'passthrough') out[client] = null;
+    else if (typeof v === 'string') out[client] = v.trim();
+  }
+  return out;
+}
+
+function parseBindingsFlag(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return {};
+  if (text.startsWith('{')) return normalizeBindings(JSON.parse(text));
+  const out = {};
+  for (const part of text.split(',')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq <= 0) throw new Error('无效的 --tidal-bindings 项（需要 应用=插件 或 应用=null）：' + trimmed);
+    const provider = trimmed.slice(eq + 1).trim();
+    out[trimmed.slice(0, eq).trim().toLowerCase()] = !provider || provider === 'null' || provider === 'passthrough' ? null : provider;
+  }
+  return out;
+}
+
+function clientFromExecPath(execPath) {
+  const lower = String(execPath || '').toLowerCase();
+  return KNOWN_APPS.find((app) => lower.includes(app)) || null;
+}
+
+function splitSlotBindings(raw, {defaultTidal, defaultSoundcloud} = {}) {
+  const parsed = raw && typeof raw === 'object' && !Array.isArray(raw) ? normalizeBindings(raw) : parseBindingsFlag(raw);
+  const tidalBindings = {}, soundcloudBindings = {};
+  let tidalProvider = defaultTidal, soundcloudProvider = defaultSoundcloud;
+  for (const [key, value] of Object.entries(parsed)) {
+    if (key.endsWith(':soundcloud')) {
+      const app = key.slice(0, -11);
+      if (app === 'default' || app === '*') soundcloudProvider = value; else if (app) soundcloudBindings[app] = value;
+    } else if (key.endsWith(':tidal')) {
+      const app = key.slice(0, -6);
+      if (app === 'default' || app === '*') tidalProvider = value; else if (app) tidalBindings[app] = value;
+    } else tidalBindings[key] = value;
+  }
+  return {tidalBindings, soundcloudBindings, tidalProvider, soundcloudProvider};
+}
+
+function createEntryHandler({
+  services, tidalProvider, tidalBindings, soundcloudProvider, soundcloudBindings, audioDir, log,
+  kuvoUpstream = process.env.KUVO_UPSTREAM_HOST, tidalUpstream = process.env.TIDAL_UPSTREAM_HOST,
+  soundcloudUpstream = process.env.SOUNDCLOUD_UPSTREAM_HOST, resolveHost, resolveClient, bindingStore,
+  registry = defaultRegistry,
+} = {}) {
+  const appendLog = createFileLogger(log);
+  const cukStore = {cuk: DEFAULT_CUK, get() { return this.cuk; }, set(v) { if (v && String(v).trim()) this.cuk = String(v).trim(); }};
+  const bindings = normalizeBindings(tidalBindings), scBindings = normalizeBindings(soundcloudBindings);
+  const tidalGateways = new Map(), scGateways = new Map(), lastBound = new Map();
+  const scopedAudioDir = (prefix, key) => (audioDir ? path.join(audioDir, prefix + key) : undefined);
+
+  const tidalFor = (name) => {
+    const key = name || '__default__';
+    if (!tidalGateways.has(key)) tidalGateways.set(key, createTidalGateway({services, providerName: name || undefined, audioDir: scopedAudioDir('tidal-', key), log, cukStore}));
+    return tidalGateways.get(key);
+  };
+  const soundcloudFor = (name) => {
+    const key = name || '__default__';
+    if (!scGateways.has(key)) scGateways.set(key, createSoundCloudGateway({services, providerName: name || undefined, audioDir: scopedAudioDir('sc-', key), log}));
+    return scGateways.get(key);
+  };
+
+  const flat = KNOWN_APPS.map((client) => ({client, slots: {
+    one: Object.hasOwn(bindings, client) ? bindings[client] : tidalProvider,
+    two: Object.hasOwn(scBindings, client) ? scBindings[client] : soundcloudProvider,
+  }}));
+  const defaultTidal = tidalProvider && registry.hasSlot('one') ? tidalFor(tidalProvider) : null;
+  const defaultSoundcloud = soundcloudProvider && registry.hasSlot('two') ? soundcloudFor(soundcloudProvider) : null;
+  const kuvo = createKuvoProxy({upstream: kuvoUpstream, resolveHost, cukStore, log: appendLog});
+  const kuvoPassthrough = createUpstreamProxy({upstream: kuvoUpstream, resolveHost, log: appendLog});
+  const tidalPassthrough = createUpstreamProxy({upstream: tidalUpstream, resolveHost, log: appendLog});
+  const scPassthrough = createUpstreamProxy({upstream: soundcloudUpstream, resolveHost, log: appendLog});
+
+  const runInSlot = (client, slotName, fn) => (typeof services?.withSlotContext === 'function'
+    ? services.withSlotContext({client: client || 'default', slot: slotName}, fn) : fn());
+
+  function dispatchExplicit(req, res, {host, live, detected, slotName, explicit, tag, gatewayFor, passthrough}) {
+    if (!Array.isArray(services?.providerNames) || !services.providerNames.includes(explicit)) {
+      appendLog('[' + tag + '-provider] unknown ' + explicit);
+      return sendJson(res, 404, {error: 'unknown provider'});
+    }
+    if (!live || liveHasSlotProvider(live, slotName, explicit)) return runInSlot(detected, slotName, () => gatewayFor(explicit)(req, res));
+    appendLog('[' + tag + '-unbound] explicit=' + explicit + ' passthrough ' + host);
+    return passthrough(req, res, {targetHost: host});
+  }
+
+  function dispatchStandard(req, res, {host, live, detected, slotName, tag, flatMap, defaultGw, gatewayFor, passthrough}) {
+    if (live) {
+      const bound = detected && live.hasClient(detected) ? live.get(detected, slotName) : null;
+      if (bound?.provider) return runInSlot(detected, slotName, () => gatewayFor(bound.provider)(req, res));
+      appendLog('[' + tag + '-unbound] client=' + (detected || '-') + ' passthrough ' + host);
+      return passthrough(req, res, {targetHost: host});
+    }
+    if (detected && Object.hasOwn(flatMap, detected)) {
+      if (flatMap[detected] === null) { appendLog('[' + tag + '-unbound] client=' + detected + ' passthrough ' + host); return passthrough(req, res, {targetHost: host}); }
+      return runInSlot(detected, slotName, () => gatewayFor(flatMap[detected])(req, res));
+    }
+    if (defaultGw === null) { appendLog('[' + tag + '-unbound] default passthrough ' + host); return passthrough(req, res, {targetHost: host}); }
+    return runInSlot(detected, slotName, () => defaultGw(req, res));
+  }
+
+  return async function handler(req, res) {
+    if (String(req.url || '').startsWith('/__reload')) {
+      sendJson(res, 200, {reloading: true, at: new Date().toISOString()});
+      appendLog('[reload] requested');
+      setTimeout(() => process.exit(0), 200);
+      return;
+    }
+    const host = String(req.headers.host || '').split(':')[0];
+    const live = bindingStore?.current();
+    const slot = registry.slotForHost(host, live || flat);
+    if (live && slot) lastBound.set(slot, live);
+    if (!slot && !(LOCAL_HOST.test(host) && registry.hasSlot('one'))) {
+      const previous = registry.slotForHost(host);
+      if (lastBound.has(previous) && hostAllowed(host, registry, lastBound.get(previous))) {
+        const forward = previous === 'two' ? scPassthrough : KUVO_HOSTS.test(host) ? kuvoPassthrough : tidalPassthrough;
+        return forward(req, res, {targetHost: host});
+      }
+      appendLog('[host] rejected ' + host);
+      return sendJson(res, 421, {error: 'unexpected host'});
+    }
+
+    const pathname = String(req.url || '/').split('?')[0];
+    if (SERATO_HOSTS.test(host)) {
+      appendLog('[serato-pass] ' + req.method + ' ' + host + ' ' + pathname);
+      return tidalPassthrough(req, res, {targetHost: host});
+    }
+    if (/(^|\.)tidal\.com$/i.test(host) || SOUNDCLOUD_HOSTS.test(host)) {
+      const cover = /^\/images\/(n[12]_.+?)(?:\/\d+x\d+\.[a-z0-9]+|\/)?$/i.exec(pathname);
+      if (cover) return proxyCover(res, cover[1], () => { appendLog('[cover-404] ' + pathname); sendJson(res, 404, {error: 'no image'}); });
+    }
+
+    let detected = (typeof resolveClient === 'function' ? await resolveClient(req) : null) || detectClientFromRequest(req, {allowEmptyUa: false});
+    if (!detected && req.method === 'POST' && TOKEN_EXCHANGE_PATH.test(pathname)) detected = await detectClientFromTokenBody(req);
+    if (!detected) detected = detectClientFromRequest(req, {allowEmptyUa: true});
+    req._bridgeClient = detected || null;
+
+    if (slot === 'two') {
+      let explicit = null;
+      try {
+        const u = new URL(req.url || '/', 'https://' + host);
+        explicit = u.searchParams.get('__p') || ((/\/tracks\/[^/]+\/p\/([^/]+)\//.exec(u.pathname) || [])[1] && decodeURIComponent(/\/tracks\/[^/]+\/p\/([^/]+)\//.exec(u.pathname)[1])) || null;
+      } catch {}
+      if (explicit) return dispatchExplicit(req, res, {host, live, detected, slotName: 'two', explicit, tag: 'sc', gatewayFor: soundcloudFor, passthrough: scPassthrough});
+      return dispatchStandard(req, res, {host, live, detected, slotName: 'two', tag: 'sc', flatMap: scBindings, defaultGw: defaultSoundcloud, gatewayFor: soundcloudFor, passthrough: scPassthrough});
+    }
+
+    const tidalExplicit = /^\/(?:v\d+\/)?stream\/p\/([^/]+)\//i.exec(pathname);
+    if (tidalExplicit && /(^|\.)tidal\.com$/i.test(host)) {
+      return dispatchExplicit(req, res, {host, live, detected, slotName: 'one', explicit: decodeURIComponent(tidalExplicit[1]), tag: 'tidal', gatewayFor: tidalFor, passthrough: tidalPassthrough});
+    }
+    if (KUVO_HOSTS.test(host)) {
+      const unbound = live ? !(live.hasClient('rekordbox') && live.get('rekordbox', 'one')?.provider) : (Object.hasOwn(bindings, 'rekordbox') && bindings.rekordbox === null);
+      if (unbound) {
+        appendLog('[kuvo-unbound] passthrough ' + req.method + ' ' + pathname);
+        return kuvoPassthrough(req, res, {targetHost: 'cloud.kuvo.com'});
+      }
+      return kuvo(req, res);
+    }
+    return dispatchStandard(req, res, {host, live, detected, slotName: 'one', tag: 'tidal', flatMap: bindings, defaultGw: defaultTidal, gatewayFor: tidalFor, passthrough: tidalPassthrough});
+  };
+}
+
+function createEntryServer(options = {}) {
+  const {services, cert, key, log, skipAutoVerify = false} = options;
+  if (!cert || !key) throw new Error('入口服务需要证书：cert 与 key');
+  const handler = createEntryHandler(options);
+  const appendLog = createFileLogger(log);
+  const runVerify = () => verifyStoredAccounts(services, {allowDirect: true, log: appendLog}).catch((e) => appendLog('[verify] 自检失败：' + e.message));
+  let verifyTimer = null;
+  if (!skipAutoVerify) {
+    runVerify();
+    const minutes = Number(process.env.BRIDGE_VERIFY_MINUTES || 30);
+    if (Number.isFinite(minutes) && minutes > 0) {
+      verifyTimer = setInterval(runVerify, minutes * 60 * 1000);
+      verifyTimer.unref?.();
+    }
+  }
+  const server = https.createServer({key: fs.readFileSync(key), cert: fs.readFileSync(cert)}, handler);
+  if (verifyTimer) server.once('close', () => clearInterval(verifyTimer));
+  server.on('secureConnection', (s) => appendLog('[sni] ' + (s.servername || '(no-sni)')));
+  server.on('tlsClientError', (e, s) => appendLog('tls peer=' + (s?.remoteAddress ? s.remoteAddress + ':' + s.remotePort : '-') + ' sni=' + (s?.servername || '(no-sni)') + ' ' + e.message));
+  return server;
+}
+
+module.exports = {
+  createEntryServer, createEntryHandler, hostAllowed,
+  detectClientFromRequest, parseBindingsFlag, splitSlotBindings, clientFromExecPath,
+};

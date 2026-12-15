@@ -1,0 +1,399 @@
+//go:build windows
+
+package main
+
+import (
+	"encoding/binary"
+	"syscall"
+	"unsafe"
+)
+
+var (
+	user32   = syscall.NewLazyDLL("user32.dll")
+	shell32  = syscall.NewLazyDLL("shell32.dll")
+	kernel32 = syscall.NewLazyDLL("kernel32.dll")
+
+	procGetModuleHandleW        = kernel32.NewProc("GetModuleHandleW")
+	procCreateMutexW            = kernel32.NewProc("CreateMutexW")
+	procCreateEventW            = kernel32.NewProc("CreateEventW")
+	procOpenEventW              = kernel32.NewProc("OpenEventW")
+	procSetEvent                = kernel32.NewProc("SetEvent")
+	procWaitForSingleObject     = kernel32.NewProc("WaitForSingleObject")
+	procRegisterClassExW        = user32.NewProc("RegisterClassExW")
+	procCreateWindowExW         = user32.NewProc("CreateWindowExW")
+	procDestroyWindow           = user32.NewProc("DestroyWindow")
+	procDefWindowProcW          = user32.NewProc("DefWindowProcW")
+	procGetMessageW             = user32.NewProc("GetMessageW")
+	procTranslateMessage        = user32.NewProc("TranslateMessage")
+	procDispatchMessageW        = user32.NewProc("DispatchMessageW")
+	procPostMessageW            = user32.NewProc("PostMessageW")
+	procPostQuitMessage         = user32.NewProc("PostQuitMessage")
+	procLoadIconW               = user32.NewProc("LoadIconW")
+	procCreateIconFromResEx     = user32.NewProc("CreateIconFromResourceEx")
+	procDestroyIcon             = user32.NewProc("DestroyIcon")
+	procCreatePopupMenu         = user32.NewProc("CreatePopupMenu")
+	procAppendMenuW             = user32.NewProc("AppendMenuW")
+	procSetMenuDefaultItem      = user32.NewProc("SetMenuDefaultItem")
+	procTrackPopupMenu          = user32.NewProc("TrackPopupMenu")
+	procDestroyMenu             = user32.NewProc("DestroyMenu")
+	procGetCursorPos            = user32.NewProc("GetCursorPos")
+	procSetForegroundWindow     = user32.NewProc("SetForegroundWindow")
+	procMessageBoxW             = user32.NewProc("MessageBoxW")
+	procShellNotifyIconW        = shell32.NewProc("Shell_NotifyIconW")
+)
+
+const (
+	wmApp            = 0x8000
+	wmTrayCallback   = wmApp + 1
+	wmQuitRequested  = wmApp + 2
+	wmCommand        = 0x0111
+	wmClose          = 0x0010
+	wmDestroy        = 0x0002
+	wmQueryEndSess   = 0x0011
+	wmEndSession     = 0x0016
+	wmLButtonUp      = 0x0202
+	wmLButtonDblClk  = 0x0203
+	wmRButtonUp      = 0x0205
+	wmContextMenu    = 0x007B
+
+	nimAdd           = 0x00000000
+	nimModify        = 0x00000001
+	nimDelete        = 0x00000002
+	nifMessage       = 0x00000001
+	nifIcon          = 0x00000002
+	nifTip           = 0x00000004
+	nifInfo          = 0x00000010
+	niifInfo         = 0x00000001
+
+	mfString         = 0x00000000
+	mfSeparator      = 0x00000800
+	tpmRightButton   = 0x0002
+	tpmBottomAlign   = 0x0020
+	tpmLeftAlign     = 0x0000
+
+	mbOK             = 0x00000000
+	mbIconError      = 0x00000010
+	mbSetForeground  = 0x00010000
+
+	menuOpenPanel    = 1001
+	menuOpenPlugins  = 1002
+	menuRestoreNet   = 1003
+	menuQuitApp      = 1004
+
+	errorAlreadyExists = 183
+	eventModifyState   = 0x0002
+	infiniteWait       = 0xFFFFFFFF
+)
+
+type wndClassExW struct {
+	cbSize        uint32
+	style         uint32
+	lpfnWndProc   uintptr
+	cbClsExtra    int32
+	cbWndExtra    int32
+	hInstance     syscall.Handle
+	hIcon         syscall.Handle
+	hCursor       syscall.Handle
+	hbrBackground syscall.Handle
+	lpszMenuName  *uint16
+	lpszClassName *uint16
+	hIconSm       syscall.Handle
+}
+
+type point struct {
+	x int32
+	y int32
+}
+
+type msg struct {
+	hwnd    syscall.Handle
+	message uint32
+	wParam  uintptr
+	lParam  uintptr
+	time    uint32
+	pt      point
+}
+
+type notifyIconDataW struct {
+	cbSize           uint32
+	hWnd             syscall.Handle
+	uID              uint32
+	uFlags           uint32
+	uCallbackMessage uint32
+	hIcon            syscall.Handle
+	szTip            [128]uint16
+	dwState          uint32
+	dwStateMask      uint32
+	szInfo           [256]uint16
+	uVersion         uint32
+	szInfoTitle      [64]uint16
+	dwInfoFlags      uint32
+	guidItem         [16]byte
+	hBalloonIcon     syscall.Handle
+}
+
+type trayCallbacks struct {
+	onOpenPanel   func()
+	onOpenPlugins func()
+	onRestore     func()
+	onQuit        func()
+}
+
+var (
+	activeTrayCB   trayCallbacks
+	activeTrayHwnd syscall.Handle
+	activeTrayNID  notifyIconDataW
+	activeTrayIcon syscall.Handle
+	ownsTrayIcon   bool
+)
+
+func utf16Ptr(s string) *uint16 {
+	p, _ := syscall.UTF16PtrFromString(s)
+	return p
+}
+
+func copyUTF16(dst []uint16, s string) {
+	u, _ := syscall.UTF16FromString(s)
+	if len(u) > len(dst) {
+		u = u[:len(dst)]
+		u[len(dst)-1] = 0
+	}
+	copy(dst, u)
+}
+
+func showErrorBox(title, message string) {
+	procMessageBoxW.Call(0, uintptr(unsafe.Pointer(utf16Ptr(message))), uintptr(unsafe.Pointer(utf16Ptr(title))), mbOK|mbIconError|mbSetForeground)
+}
+
+func acquireSingleton(onSignal func()) (release func(), alreadyRunning bool) {
+	mutexName := utf16Ptr("Local\\DJMusicBridgeSingletonMutex")
+	hMutex, _, lastErr := procCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(mutexName)))
+	eventName := utf16Ptr("Local\\DJMusicBridgeOpenPanelEvent")
+
+	if lastErr == syscall.Errno(errorAlreadyExists) {
+		hEv, _, _ := procOpenEventW.Call(eventModifyState, 0, uintptr(unsafe.Pointer(eventName)))
+		if hEv != 0 {
+			procSetEvent.Call(hEv)
+			syscall.CloseHandle(syscall.Handle(hEv))
+		}
+		if hMutex != 0 {
+			syscall.CloseHandle(syscall.Handle(hMutex))
+		}
+		return func() {}, true
+	}
+
+	hEv, _, _ := procCreateEventW.Call(0, 0, 0, uintptr(unsafe.Pointer(eventName)))
+	stopCh := make(chan struct{})
+	if hEv != 0 {
+		go func() {
+			for {
+				ret, _, _ := procWaitForSingleObject.Call(hEv, 1000)
+				select {
+				case <-stopCh:
+					return
+				default:
+				}
+				if ret == 0 && onSignal != nil {
+					onSignal()
+				}
+			}
+		}()
+	}
+
+	return func() {
+		close(stopCh)
+		if hEv != 0 {
+			procSetEvent.Call(hEv)
+			syscall.CloseHandle(syscall.Handle(hEv))
+		}
+		if hMutex != 0 {
+			syscall.CloseHandle(syscall.Handle(hMutex))
+		}
+	}, false
+}
+
+func loadTrayIcon(hInst syscall.Handle) (syscall.Handle, bool) {
+	// 1. Prefer icon resource ID 1 compiled into exe (.syso)
+	h, _, _ := procLoadIconW.Call(uintptr(hInst), 1)
+	if h != 0 {
+		return syscall.Handle(h), false
+	}
+	// 2. Fallback: decode 32x32 PNG entry directly from embedded app.ico
+	if len(embeddedIcon) >= 22 {
+		count := int(binary.LittleEndian.Uint16(embeddedIcon[4:6]))
+		var bestOff, bestSize uint32
+		for i := 0; i < count; i++ {
+			base := 6 + i*16
+			if base+16 > len(embeddedIcon) {
+				break
+			}
+			w := int(embeddedIcon[base])
+			size := binary.LittleEndian.Uint32(embeddedIcon[base+8 : base+12])
+			off := binary.LittleEndian.Uint32(embeddedIcon[base+12 : base+16])
+			if int(off+size) <= len(embeddedIcon) && (bestSize == 0 || w == 32 || w == 48) {
+				bestOff, bestSize = off, size
+				if w == 32 {
+					break
+				}
+			}
+		}
+		if bestSize > 0 {
+			slice := embeddedIcon[bestOff : bestOff+bestSize]
+			ic, _, _ := procCreateIconFromResEx.Call(
+				uintptr(unsafe.Pointer(&slice[0])),
+				uintptr(bestSize),
+				1,
+				0x00030000,
+				32,
+				32,
+				0,
+			)
+			if ic != 0 {
+				return syscall.Handle(ic), true
+			}
+		}
+	}
+	// 3. Fallback: standard Win32 application icon (IDI_APPLICATION = 32512)
+	h, _, _ = procLoadIconW.Call(0, 32512)
+	return syscall.Handle(h), false
+}
+
+func showTrayContextMenu(hwnd syscall.Handle) {
+	menu, _, _ := procCreatePopupMenu.Call()
+	if menu == 0 {
+		return
+	}
+	defer procDestroyMenu.Call(menu)
+
+	procAppendMenuW.Call(menu, mfString, menuOpenPanel, uintptr(unsafe.Pointer(utf16Ptr("打开控制面板"))))
+	procAppendMenuW.Call(menu, mfString, menuOpenPlugins, uintptr(unsafe.Pointer(utf16Ptr("打开插件目录"))))
+	procAppendMenuW.Call(menu, mfSeparator, 0, 0)
+	procAppendMenuW.Call(menu, mfString, menuRestoreNet, uintptr(unsafe.Pointer(utf16Ptr("停止网关并还原网络"))))
+	procAppendMenuW.Call(menu, mfString, menuQuitApp, uintptr(unsafe.Pointer(utf16Ptr("退出 DJ Music Bridge"))))
+	procSetMenuDefaultItem.Call(menu, menuOpenPanel, 0)
+
+	var pt point
+	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+	procSetForegroundWindow.Call(uintptr(hwnd))
+	procTrackPopupMenu.Call(menu, tpmLeftAlign|tpmBottomAlign|tpmRightButton, uintptr(pt.x), uintptr(pt.y), 0, uintptr(hwnd), 0)
+	procPostMessageW.Call(uintptr(hwnd), 0, 0, 0)
+}
+
+func trayWndProc(hwnd syscall.Handle, message uint32, wParam, lParam uintptr) uintptr {
+	switch message {
+	case wmTrayCallback:
+		switch uint32(lParam) {
+		case wmLButtonUp, wmLButtonDblClk:
+			if activeTrayCB.onOpenPanel != nil {
+				go activeTrayCB.onOpenPanel()
+			}
+		case wmRButtonUp, wmContextMenu:
+			showTrayContextMenu(hwnd)
+		}
+		return 0
+	case wmCommand:
+		switch uint16(wParam & 0xffff) {
+		case menuOpenPanel:
+			if activeTrayCB.onOpenPanel != nil {
+				go activeTrayCB.onOpenPanel()
+			}
+		case menuOpenPlugins:
+			if activeTrayCB.onOpenPlugins != nil {
+				go activeTrayCB.onOpenPlugins()
+			}
+		case menuRestoreNet:
+			if activeTrayCB.onRestore != nil {
+				go activeTrayCB.onRestore()
+			}
+		case menuQuitApp:
+			if activeTrayCB.onQuit != nil {
+				activeTrayCB.onQuit()
+			}
+			procDestroyWindow.Call(uintptr(hwnd))
+		}
+		return 0
+	case wmQueryEndSess:
+		return 1
+	case wmEndSession:
+		if wParam != 0 && activeTrayCB.onQuit != nil {
+			activeTrayCB.onQuit()
+		}
+		return 0
+	case wmClose, wmQuitRequested:
+		if activeTrayCB.onQuit != nil {
+			activeTrayCB.onQuit()
+		}
+		procDestroyWindow.Call(uintptr(hwnd))
+		return 0
+	case wmDestroy:
+		procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&activeTrayNID)))
+		if ownsTrayIcon && activeTrayIcon != 0 {
+			procDestroyIcon.Call(uintptr(activeTrayIcon))
+			activeTrayIcon = 0
+		}
+		procPostQuitMessage.Call(0)
+		return 0
+	}
+	ret, _, _ := procDefWindowProcW.Call(uintptr(hwnd), uintptr(message), wParam, lParam)
+	return ret
+}
+
+func requestTrayQuit() {
+	if activeTrayHwnd != 0 {
+		procPostMessageW.Call(uintptr(activeTrayHwnd), wmQuitRequested, 0, 0)
+	}
+}
+
+func runTrayLoop(cb trayCallbacks) {
+	activeTrayCB = cb
+	hInstRaw, _, _ := procGetModuleHandleW.Call(0)
+	hInst := syscall.Handle(hInstRaw)
+
+	className := utf16Ptr("DJMusicBridgeTrayWindowClass")
+	icon, owned := loadTrayIcon(hInst)
+	activeTrayIcon = icon
+	ownsTrayIcon = owned
+
+	wc := wndClassExW{
+		cbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
+		lpfnWndProc:   syscall.NewCallback(trayWndProc),
+		hInstance:     hInst,
+		hIcon:         icon,
+		hIconSm:       icon,
+		lpszClassName: className,
+	}
+	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+
+	hwndRaw, _, _ := procCreateWindowExW.Call(
+		0,
+		uintptr(unsafe.Pointer(className)),
+		uintptr(unsafe.Pointer(utf16Ptr("DJ Music Bridge"))),
+		0, 0, 0, 0, 0,
+		0, 0, uintptr(hInst), 0,
+	)
+	activeTrayHwnd = syscall.Handle(hwndRaw)
+
+	activeTrayNID = notifyIconDataW{
+		cbSize:           uint32(unsafe.Sizeof(notifyIconDataW{})),
+		hWnd:             activeTrayHwnd,
+		uID:              1,
+		uFlags:           nifIcon | nifMessage | nifTip | nifInfo,
+		uCallbackMessage: wmTrayCallback,
+		hIcon:            icon,
+		dwInfoFlags:      niifInfo,
+	}
+	copyUTF16(activeTrayNID.szTip[:], "DJ Music Bridge - 运行中")
+	copyUTF16(activeTrayNID.szInfoTitle[:], "DJ Music Bridge 已启动")
+	copyUTF16(activeTrayNID.szInfo[:], "右键托盘图标可打开控制面板、插件目录或退出并还原网络。")
+	procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&activeTrayNID)))
+
+	var m msg
+	for {
+		ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
+		if int32(ret) <= 0 {
+			break
+		}
+		procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
+		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
+	}
+}

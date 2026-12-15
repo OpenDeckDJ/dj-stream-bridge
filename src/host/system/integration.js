@@ -1,0 +1,589 @@
+'use strict';
+
+const fs = require('node:fs');
+const fsp = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const tls = require('node:tls');
+const net = require('node:net');
+const crypto = require('node:crypto');
+const {execFile, execFileSync} = require('node:child_process');
+const {promisify} = require('node:util');
+const {generateLocalCA, generateServerCert} = require('./certificates');
+
+const execFileAsync = promisify(execFile);
+const LISTEN_PORTS = [17650, 443, 3000];
+const PROXY_PORT = 7890;
+const NO_DOMAINS = {status: 'skipped', code: 'NO_DOMAINS', message: '未配置需要接管的域名'};
+const DISPLAY_NAMES = {djay: 'djay Pro', serato: 'Serato DJ Pro', rekordbox: 'rekordbox', virtualdj: 'VirtualDJ', traktor: 'Traktor Pro'};
+
+const winPs = () => path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+const pluginFileName = () => (process.platform === 'win32' ? 'DJMusicBridge.dll' : 'DJMusicBridge.bundle');
+const pluginDir = () => (process.platform === 'win32'
+  ? path.join(os.homedir(), 'Documents', 'VirtualDJ', 'Plugins64', 'OnlineSources')
+  : path.join(os.homedir(), 'Library', 'Application Support', 'VirtualDJ', process.arch === 'arm64' ? 'PluginsMacArm' : 'PluginsMac', 'OnlineSources'));
+const inside = (file, root) => { const t = path.resolve(file), b = path.resolve(root); return t === b || t.startsWith(b + path.sep); };
+const fingerprintOf = (pem) => new crypto.X509Certificate(pem).fingerprint256;
+const bundleRootOf = (exe) => (/^(.+?\.app)\/Contents\/MacOS\//i.exec(String(exe || '')) || [])[1] || null;
+const isHelperBinary = (file) => /QtWebEngineProcess/i.test(String(file || ''));
+const certResult = (filesPresent, authorizationError = null, status = 'fail') => ({
+  status, filesPresent, chainTrusted: false, systemTrusted: false, fingerprint: null, authorizationError,
+});
+
+function hashTree(target) {
+  if (!fs.existsSync(target)) return null;
+  const hash = crypto.createHash('sha256');
+  const walk = (file) => {
+    hash.update(path.relative(target, file));
+    if (fs.statSync(file).isDirectory()) { for (const name of fs.readdirSync(file).sort()) walk(path.join(file, name)); return; }
+    hash.update(fs.readFileSync(file));
+  };
+  walk(target);
+  return hash.digest('hex');
+}
+
+function compareVersions(left, right) {
+  const a = String(left || '').split(/[^0-9]+/).filter(Boolean).map(Number);
+  const b = String(right || '').split(/[^0-9]+/).filter(Boolean).map(Number);
+  for (let i = 0; i < Math.max(a.length, b.length); i += 1) { const d = (b[i] || 0) - (a[i] || 0); if (d) return d; }
+  return 0;
+}
+
+function bundleVersion(target) {
+  const plist = path.join(target, 'Contents', 'Info.plist');
+  if (!fs.existsSync(plist)) return null;
+  const m = fs.readFileSync(plist, 'utf8').match(/CFBundleShortVersionString<\/key>\s*<string>([^<]*)<\/string>/);
+  return m ? m[1] : null;
+}
+
+function readAppVersion(executable) {
+  const appDir = bundleRootOf(executable);
+  if (!appDir) return null;
+  const fromXml = bundleVersion(appDir);
+  if (fromXml) return fromXml;
+  if (process.platform === 'darwin') {
+    const plist = path.join(appDir, 'Contents', 'Info.plist');
+    if (fs.existsSync(plist)) {
+      try {
+        return execFileSync('/usr/bin/plutil', ['-extract', 'CFBundleShortVersionString', 'raw', plist],
+          {encoding: 'utf8', timeout: 1500, stdio: ['ignore', 'pipe', 'ignore']}).trim() || null;
+      } catch { return null; }
+    }
+  }
+  return null;
+}
+
+async function inspectRuntimeApps(entries) {
+  if (process.platform === 'darwin') {
+    try { return {psOutput: (await execFileAsync('/bin/ps', ['-axo', 'comm='], {timeout: 2000})).stdout || '', versions: null, runningSet: null}; }
+    catch { return {psOutput: '', versions: null, runningSet: null}; }
+  }
+  if (process.platform === 'win32') {
+    const files = [...new Set((entries || []).map((i) => i?.file).filter(Boolean))];
+    if (!files.length) return {psOutput: '', versions: {}, runningSet: new Set()};
+    try {
+      const cmd = [
+        "$ErrorActionPreference='SilentlyContinue'", '[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)',
+        '$files=ConvertFrom-Json $env:DJ_APP_PATHS; $versions=@{}',
+        'foreach($p in $files){if(Test-Path -LiteralPath $p){$vi=(Get-Item -LiteralPath $p).VersionInfo; $v=if($vi.ProductVersion){$vi.ProductVersion.Trim()}elseif($vi.FileVersion){$vi.FileVersion.Trim()}else{$null}; if($v){$versions[$p]=$v}}}',
+        '$running=@(Get-Process|ForEach-Object{try{$_.Path}catch{}}|Where-Object{$_})',
+        'ConvertTo-Json -InputObject @{versions=$versions;running=$running} -Compress',
+      ].join('; ');
+      const {stdout} = await execFileAsync(winPs(), ['-NoProfile', '-NonInteractive', '-Command', cmd],
+        {env: {...process.env, DJ_APP_PATHS: JSON.stringify(files)}, windowsHide: true, timeout: 5000});
+      const parsed = JSON.parse(stdout || '{}');
+      return {psOutput: '', versions: parsed.versions || {}, runningSet: new Set((parsed.running || []).map((i) => String(i).toLowerCase()))};
+    } catch { return {psOutput: '', versions: {}, runningSet: new Set()}; }
+  }
+  return {psOutput: '', versions: null, runningSet: null};
+}
+
+const parseDomains = (list, envValue) => [...new Set([
+  ...(Array.isArray(list) ? list : []), ...String(envValue || '').split(/[,\s]+/),
+].map((i) => String(i || '').trim().toLowerCase()).filter((i) => /^[a-z0-9.-]+$/.test(i)))];
+
+async function replaceWindowsFile(staged, target) {
+  const script = "$ErrorActionPreference='Stop'; [IO.File]::Replace($env:DJ_STAGE,$env:DJ_TARGET,[System.Management.Automation.Language.NullString]::Value)";
+  try {
+    await execFileAsync(winPs(), ['-NoProfile', '-NonInteractive', '-Command', script],
+      {env: {...process.env, DJ_STAGE: staged, DJ_TARGET: target}, windowsHide: true, timeout: 15000});
+  } catch (e) {
+    if (!/EACCES|EPERM|Unauthorized|denied/i.test(String(e.code || '') + ' ' + String(e.message || ''))) throw e;
+    const escapedStaged = staged.replace(/'/g, "''");
+    const escapedTarget = target.replace(/'/g, "''");
+    const inner = `$ErrorActionPreference='Stop'; try { [IO.File]::Replace('${escapedStaged}','${escapedTarget}',[System.Management.Automation.Language.NullString]::Value) } catch { [IO.File]::Copy('${escapedStaged}','${escapedTarget}',$true) }; ipconfig /flushdns | Out-Null`;
+    const encoded = Buffer.from(inner, 'utf16le').toString('base64');
+    const elevate = `$p = Start-Process -FilePath '${winPs().replace(/'/g, "''")}' -Verb RunAs -PassThru -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','${encoded}'; if ($p.ExitCode -ne 0) { exit $p.ExitCode }`;
+    await execFileAsync(winPs(), ['-NoProfile', '-NonInteractive', '-Command', elevate], {windowsHide: true, timeout: 180000});
+  }
+}
+
+async function applyWindowsHosts(hostsFile, markerFile, domains) {
+  const session = crypto.randomUUID();
+  const lines = domains.flatMap((h) => [`127.0.0.1 ${h} # dj-music-bridge ${session}`, `::1 ${h} # dj-music-bridge ${session}`]);
+  const target = fs.realpathSync(hostsFile), original = await fsp.readFile(target);
+  const eol = original.includes(Buffer.from('\r\n')) ? '\r\n' : '\n';
+  const lead = original.length > 0 && original[original.length - 1] !== 0x0a ? eol : '';
+  const next = Buffer.concat([original, Buffer.from(lead + lines.join(eol) + eol, 'latin1')]);
+  await fsp.mkdir(path.dirname(markerFile), {recursive: true});
+  await fsp.writeFile(markerFile, [session, ...lines].join('\n') + '\n', {mode: 0o600});
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-hosts-')), staged = path.join(dir, 'hosts');
+  try {
+    await fsp.writeFile(staged, next, {mode: 0o600});
+    await replaceWindowsFile(staged, target);
+    await execFileAsync('ipconfig', ['/flushdns'], {windowsHide: true, timeout: 5000}).catch(() => {});
+    return session;
+  } catch (e) {
+    await fsp.rm(markerFile, {force: true}).catch(() => {});
+    if (/EACCES|EPERM|Unauthorized|denied|canceled|cancelled/i.test(String(e.code || '') + ' ' + String(e.message || ''))) {
+      throw Object.assign(new Error('需要管理员权限修改 hosts'), {code: 'ELEVATION_REQUIRED'});
+    }
+    throw e;
+  } finally { fs.rmSync(dir, {recursive: true, force: true}); }
+}
+
+const listenState = (port) => new Promise((resolve) => {
+  const sock = net.createConnection({host: '127.0.0.1', port});
+  let settled = false;
+  const done = (state) => {
+    if (settled) return;
+    settled = true;
+    sock.destroy();
+    resolve(state);
+  };
+  sock.setTimeout(350, () => done('unknown'));
+  sock.once('connect', () => done('listen'));
+  sock.once('error', (e) => done(e.code === 'ECONNREFUSED' ? 'closed' : e.code === 'EACCES' ? 'restricted' : 'unknown'));
+});
+
+function probeTls({cert, key, ca, servername = 'localhost'}) {
+  return new Promise((resolve) => {
+    const server = tls.createServer({cert, key}, (socket) => socket.end());
+    const finish = (r) => server.close(() => resolve(r));
+    server.once('error', (e) => resolve({authorized: false, authorizationError: e.message, fingerprint: null}));
+    server.listen(0, '127.0.0.1', () => {
+      const sock = tls.connect({host: '127.0.0.1', port: server.address().port, servername, ca, rejectUnauthorized: true}, () => {
+        const res = {authorized: sock.authorized === true, authorizationError: sock.authorizationError || null, fingerprint: sock.getPeerCertificate().fingerprint256 || null};
+        sock.end();
+        finish(res);
+      });
+      sock.setTimeout(4000, () => sock.destroy(new Error('TLS 验证超时')));
+      sock.once('error', (e) => finish({authorized: false, authorizationError: e.message, fingerprint: null}));
+    });
+  });
+}
+
+const runAdminOsascript = (shellPrefix, arg) => execFileAsync('/usr/bin/osascript', ['-e',
+  `on run argv\ndo shell script "${shellPrefix} " & quoted form of (item 1 of argv) with administrator privileges\nend run`, arg], {timeout: 180000});
+
+const runAdminFile = (scriptFile) => execFileAsync('/usr/bin/osascript', ['-e',
+  'on run argv\ndo shell script "/bin/bash " & quoted form of (item 1 of argv) with administrator privileges\nend run', scriptFile], {timeout: 180000});
+
+const shellQuote = (value) => "'" + String(value).replace(/'/g, "'\\''") + "'";
+
+function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve(__dirname, '..', '..', '..'), recovery, homeDir = os.homedir(), certDir, certDomains, hostsDomains, networkPlan} = {}) {
+  if (!stateDir || !rootDir || !recovery) throw new Error('平台集成缺少状态目录或恢复引擎');
+  const certificates = certDir || path.join(rootDir, 'certs');
+  const pickFile = (...candidates) => candidates.find((p) => fs.existsSync(p)) || candidates[0];
+  const paths = {
+    caCert: path.join(certificates, 'ca.pem'), caKey: path.join(certificates, 'ca.key'),
+    serverCert: path.join(certificates, 'server.pem'), serverKey: path.join(certificates, 'server.key'),
+    pluginDir: pluginDir(), pluginDest: path.join(pluginDir(), pluginFileName()),
+    pluginSource: pickFile(
+      path.join(rootDir, 'native', 'virtualdj', 'build', pluginFileName()),
+      path.join(installDir, 'native', 'virtualdj', 'build', pluginFileName()),
+    ),
+    hostsScript: pickFile(
+      path.join(rootDir, 'src', 'bridge', 'system', 'hosts.sh'),
+      path.join(installDir, 'src', 'bridge', 'system', 'hosts.sh'),
+    ),
+    hostsRollback: pickFile(
+      path.join(rootDir, 'src', 'bridge', 'system', 'rollback-hosts.js'),
+      path.join(installDir, 'src', 'bridge', 'system', 'rollback-hosts.js'),
+    ),
+    hostsFile: process.platform === 'win32' ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'drivers', 'etc', 'hosts') : '/etc/hosts',
+    hostsMarker: process.platform === 'win32' ? path.join(stateDir, 'hosts-session.txt') : '/etc/hosts.dj-music-bridge-session',
+  };
+
+  const isPluginOwned = (dest) => recovery.receipts().some((r) => r.resources.some((i) => i.kind === 'plugin' && i.resourceId === dest && i.ownership !== 'preexisting' && i.state === 'applied'));
+  function pluginStatus() {
+    const dest = paths.pluginDest;
+    if (!fs.existsSync(dest)) return {state: 'missing', version: null, fingerprint: null, protected: false};
+    const owned = isPluginOwned(dest);
+    return {state: owned ? 'installed' : 'protected', version: bundleVersion(dest), fingerprint: hashTree(dest), protected: !owned};
+  }
+
+  function summarizeClients(entries, runtimeInfo) {
+    const versionsMap = runtimeInfo && typeof runtimeInfo === 'object' ? runtimeInfo.versions : null;
+    const runningSet = runtimeInfo && typeof runtimeInfo === 'object' ? runtimeInfo.runningSet : null;
+    const psOutput = typeof runtimeInfo === 'string' ? runtimeInfo : (runtimeInfo?.psOutput || '');
+    const groups = new Map();
+    for (const entry of entries || []) {
+      if (!entry?.profile || isHelperBinary(entry.file)) continue;
+      if (!groups.has(entry.profile)) groups.set(entry.profile, []);
+      groups.get(entry.profile).push({
+        file: entry.file,
+        version: versionsMap ? (versionsMap[entry.file] || null) : readAppVersion(entry.file),
+        running: runningSet ? Boolean(entry.file && runningSet.has(entry.file.toLowerCase())) : Boolean(psOutput && entry.file && psOutput.includes(entry.file)),
+      });
+    }
+    return [...groups.entries()].map(([profile, list]) => {
+      list.sort((a, b) => compareVersions(a.version, b.version));
+      const primary = list[0];
+      return {
+        clientId: profile, installationId: primary.file, displayName: DISPLAY_NAMES[profile] || profile,
+        version: primary.version || null, versions: [...new Set(list.map((i) => i.version).filter(Boolean))],
+        installCount: list.length, architecture: process.arch, running: list.some((i) => i.running),
+        edition: profile === 'virtualdj' ? 'unknown' : null,
+        pluginState: profile === 'virtualdj' ? pluginStatus().state : 'not_tested',
+        availableModes: profile === 'virtualdj' ? ['native', 'managed'] : ['managed'],
+      };
+    });
+  }
+
+  async function systemCaPem() {
+    try {
+      if (process.platform === 'win32') {
+        const cmd = "$ErrorActionPreference='Stop'; $lines=foreach($c in @(Get-ChildItem -Path Cert:\\CurrentUser\\Root)){'-----BEGIN CERTIFICATE-----'; ([Convert]::ToBase64String($c.RawData,'InsertLineBreaks')); '-----END CERTIFICATE-----'}; $lines -join \"`n\"";
+        return (await execFileAsync(winPs(), ['-NoProfile', '-NonInteractive', '-Command', cmd], {windowsHide: true, timeout: 8000})).stdout;
+      }
+    } catch {}
+    return '';
+  }
+
+  async function verifyDarwinTrust(certPath, servername = 'localhost') {
+    try {
+      await execFileAsync('/usr/bin/security', ['verify-cert', '-L', '-p', 'ssl', '-s', servername, '-c', certPath, '-q'], {timeout: 8000});
+      return {trusted: true, error: null};
+    } catch (e) {
+      const out = String(e.stderr || e.stdout || e.message || '').trim();
+      const m = out.match(/Cert Verify Result:\s*(.+)/);
+      return {trusted: false, error: m ? m[1].trim() : (out.split(/\r?\n/).find(Boolean) || 'macOS 系统未信任此根证书')};
+    }
+  }
+
+  async function verifyMaterial(caPem) {
+    if (![paths.caCert, paths.caKey, paths.serverCert, paths.serverKey].every((f) => fs.existsSync(f))) return certResult(false, '证书文件不完整');
+    const ca = fs.readFileSync(paths.caCert), cert = fs.readFileSync(paths.serverCert), key = fs.readFileSync(paths.serverKey);
+    const fingerprint = fingerprintOf(ca);
+    const chain = await probeTls({cert, key, ca, servername: 'localhost'});
+    let systemTrusted = false, authorizationError = chain.authorizationError;
+    if (process.platform === 'darwin') {
+      const sys = await verifyDarwinTrust(paths.serverCert, 'localhost');
+      systemTrusted = chain.authorized === true && sys.trusted === true;
+      authorizationError = sys.trusted ? chain.authorizationError : (sys.error || 'CSSMERR_TP_NOT_TRUSTED');
+    } else if (caPem) {
+      const sys = await probeTls({cert, key, ca: caPem, servername: 'localhost'});
+      systemTrusted = sys.authorized === true && sys.fingerprint === fingerprintOf(cert);
+      authorizationError = sys.authorizationError;
+    }
+    return {status: chain.authorized && systemTrusted ? 'pass' : 'fail', filesPresent: true, chainTrusted: chain.authorized === true, systemTrusted, fingerprint, authorizationError};
+  }
+
+  async function readCa() {
+    if (!fs.existsSync(paths.caCert)) return {exists: false, installed: false, fingerprint: null, systemTrusted: false};
+    const fingerprint = fingerprintOf(fs.readFileSync(paths.caCert));
+    const v = await verifyMaterial(await systemCaPem());
+    return {exists: true, installed: v.systemTrusted === true, fingerprint, systemTrusted: v.systemTrusted === true};
+  }
+
+  async function readPlugin(resource) {
+    if (!inside(resource.resourceId, paths.pluginDir)) throw Object.assign(new Error('插件路径超出 VirtualDJ 插件目录'), {code: 'PATH_DENIED'});
+    return fs.existsSync(resource.resourceId)
+      ? {exists: true, fingerprint: hashTree(resource.resourceId), version: bundleVersion(resource.resourceId)}
+      : {exists: false, fingerprint: null, version: null};
+  }
+
+  async function readHosts() {
+    let session = null;
+    if (fs.existsSync(paths.hostsMarker)) {
+      try {
+        session = fs.readFileSync(paths.hostsMarker, 'utf8').split(/\r?\n/)[0] || null;
+      } catch (e) {
+        if (e.code !== 'EACCES' && e.code !== 'EPERM') throw e;
+        try {
+          const m = fs.readFileSync(paths.hostsFile, 'utf8').match(/# dj-music-bridge ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/i);
+          session = m ? m[1] : null;
+        } catch {}
+      }
+    }
+    let hostsHasSession = false;
+    if (session) { try { hostsHasSession = fs.readFileSync(paths.hostsFile, 'utf8').includes(session); } catch {} }
+    return {managed: Boolean(session && hostsHasSession), session, hostsHasSession};
+  }
+
+  async function trustCommand(certPath) {
+    if (process.platform === 'darwin') {
+      const loginKeychain = path.join(homeDir, 'Library', 'Keychains', 'login.keychain-db');
+      try {
+        if (typeof process.getuid === 'function' && process.getuid() === 0) {
+          return await execFileAsync('/usr/bin/security', ['add-trusted-cert', '-d', '-r', 'trustRoot', '-k', '/Library/Keychains/System.keychain', certPath], {timeout: 180000});
+        }
+        if (fs.existsSync(loginKeychain)) {
+          return await execFileAsync('/usr/bin/security', ['add-trusted-cert', '-r', 'trustRoot', '-k', loginKeychain, certPath], {timeout: 180000});
+        }
+        return await execFileAsync('/usr/bin/security', ['add-trusted-cert', '-r', 'trustRoot', certPath], {timeout: 180000});
+      } catch (e) {
+        const msg = String(e.stderr || e.message || '');
+        if (/canceled|cancelled|-128|user interaction/i.test(msg)) {
+          throw Object.assign(new Error('未完成系统证书信任授权（请在 macOS 系统弹窗中输入密码或使用触控 ID 确认）'), {status: 422, code: 'CERT_AUTH_DENIED'});
+        }
+        throw e;
+      }
+    }
+    if (process.platform === 'win32') return execFileAsync('certutil', ['-user', '-addstore', 'Root', certPath], {windowsHide: true, timeout: 180000});
+    throw Object.assign(new Error('当前系统不能安装本机信任'), {code: 'UNSUPPORTED'});
+  }
+
+  async function removeTrust(certPath) {
+    if (!fs.existsSync(certPath)) return;
+    if (process.platform === 'darwin') {
+      const loginKeychain = path.join(homeDir, 'Library', 'Keychains', 'login.keychain-db');
+      const sha1 = new crypto.X509Certificate(fs.readFileSync(certPath)).fingerprint.replace(/:/g, '');
+      await execFileAsync('/usr/bin/security', ['remove-trusted-cert', certPath], {timeout: 60000}).catch(() => {});
+      if (fs.existsSync(loginKeychain)) {
+        await execFileAsync('/usr/bin/security', ['delete-certificate', '-Z', sha1, loginKeychain], {timeout: 60000}).catch(() => {});
+      }
+      try {
+        const sysOut = (await execFileAsync('/usr/bin/security', ['find-certificate', '-a', '-Z', '/Library/Keychains/System.keychain'], {timeout: 8000})).stdout || '';
+        if (sysOut.toUpperCase().includes(sha1.toUpperCase())) {
+          await runAdminOsascript('security remove-trusted-cert -d', certPath).catch(() => {});
+          await runAdminOsascript('security delete-certificate -Z ' + sha1, '/Library/Keychains/System.keychain').catch(() => {});
+        }
+      } catch {}
+      return;
+    }
+    if (process.platform === 'win32') return execFileAsync('certutil', ['-user', '-delstore', 'Root', fingerprintOf(fs.readFileSync(certPath)).replace(/:/g, '')], {windowsHide: true, timeout: 180000});
+  }
+
+  recovery.register('ca', {
+    read: readCa,
+    async restore(resource) {
+      const current = await readCa();
+      if (resource.expected && current.fingerprint && current.fingerprint !== resource.expected.fingerprint) throw Object.assign(new Error('证书指纹与回执不一致'), {code: 'CA_MISMATCH'});
+      if (current.systemTrusted) await removeTrust(paths.caCert);
+      if (resource.ownership === 'created') {
+        for (const f of [paths.caCert, paths.caKey, paths.serverCert, paths.serverKey]) if (inside(f, certificates)) await fsp.rm(f, {force: true});
+      }
+    },
+  });
+
+  recovery.register('plugin', {
+    read: readPlugin,
+    async restore(resource) {
+      if (!inside(resource.resourceId, paths.pluginDir)) throw Object.assign(new Error('插件路径超出 VirtualDJ 插件目录'), {code: 'PATH_DENIED'});
+      if (resource.ownership === 'preexisting') return;
+      if (!resource.before || resource.before.exists === false) return fsp.rm(resource.resourceId, {recursive: true, force: true});
+      if (resource.backupPath && inside(resource.backupPath, stateDir)) {
+        await fsp.rm(resource.resourceId, {recursive: true, force: true});
+        await fsp.cp(resource.backupPath, resource.resourceId, {recursive: true});
+      }
+    },
+  });
+
+  recovery.register('hosts', {
+    read: readHosts,
+    async restore(resource) {
+      if (!fs.existsSync(paths.hostsRollback) || !fs.existsSync(paths.hostsMarker)) return;
+      const current = await readHosts();
+      if (!resource.expected || !current.session || resource.expected.session !== current.session) throw Object.assign(new Error('hosts 记录与回执不一致'), {code: 'HOSTS_MISMATCH'});
+      if (process.platform === 'darwin' && typeof process.getuid === 'function' && process.getuid() !== 0 && fs.existsSync(paths.hostsScript)) {
+        const tmp = path.join(stateDir, '.hosts-off-' + process.pid + '-' + Date.now() + '.sh');
+        await fsp.mkdir(stateDir, {recursive: true});
+        await fsp.writeFile(tmp, '#!/bin/bash\nset -euo pipefail\nexport PATH=' + shellQuote(path.dirname(process.execPath) + ':/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin')
+          + '\n/bin/bash ' + shellQuote(paths.hostsScript) + ' off\n', {mode: 0o700});
+        try { await runAdminFile(tmp); } finally { await fsp.rm(tmp, {force: true}).catch(() => {}); }
+        return;
+      }
+      if (process.platform === 'win32') {
+        const {rollbackContents} = require(paths.hostsRollback);
+        const target = fs.realpathSync(paths.hostsFile);
+        const result = rollbackContents(await fsp.readFile(target), await fsp.readFile(paths.hostsMarker));
+        if (result.removed) {
+          const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-hosts-rb-')), staged = path.join(dir, 'hosts');
+          try {
+            await fsp.writeFile(staged, result.contents, {mode: 0o600});
+            await replaceWindowsFile(staged, target);
+          } finally { fs.rmSync(dir, {recursive: true, force: true}); }
+        }
+        await fsp.rm(paths.hostsMarker, {force: true});
+        await execFileAsync('ipconfig', ['/flushdns'], {windowsHide: true, timeout: 5000}).catch(() => {});
+        return;
+      }
+      require(paths.hostsRollback).rollback(paths.hostsFile, paths.hostsMarker);
+      await fsp.rm(paths.hostsMarker, {force: true});
+    },
+  });
+
+  async function verifyCert() {
+    try { return await verifyMaterial(await systemCaPem()); }
+    catch (e) { return certResult(fs.existsSync(paths.caCert), e.message); }
+  }
+
+  async function inspect() {
+    let clients = [], discoveryError = null;
+    try {
+      const raw = require('./installed-clients').installedClients();
+      clients = summarizeClients(raw, await inspectRuntimeApps(raw));
+    } catch (e) { discoveryError = e.message; }
+    const ports = {};
+    for (const port of LISTEN_PORTS) ports[port] = await listenState(port);
+    const proxyListening = await listenState(PROXY_PORT);
+    return {
+      clients, discoveryError, ports,
+      externalProxy: {port: PROXY_PORT, listening: proxyListening === 'listen', mutated: false},
+      certificate: fs.existsSync(paths.caCert) ? await verifyCert() : certResult(false, null, 'not_tested'),
+      plugin: pluginStatus(),
+      mode: clients.some((i) => i.clientId === 'virtualdj') ? 'native' : 'managed',
+    };
+  }
+
+  function targets(domains, configured, envValue) {
+    const planned = networkPlan?.().interceptDomains;
+    if (!planned) return parseDomains(domains ?? configured);
+    const permitted = parseDomains(configured, envValue);
+    const requested = parseDomains(domains ?? planned).filter((n) => planned.includes(n));
+    if (requested.some((n) => !permitted.includes(n))) throw Object.assign(new Error('当前绑定的域名超出本机已配置范围'), {status: 409, code: 'DOMAIN_SCOPE'});
+    return requested;
+  }
+
+  async function ensureMaterials({domains} = {}) {
+    const extra = targets(domains, certDomains, process.env.BRIDGE_CERT_DOMAINS);
+    const dnsNames = [...new Set(['localhost', ...extra])].sort();
+    await fsp.mkdir(certificates, {recursive: true, mode: 0o700});
+    const newCA = !fs.existsSync(paths.caCert) || !fs.existsSync(paths.caKey);
+    if (newCA) {
+      const ca = generateLocalCA();
+      await fsp.writeFile(paths.caCert, ca.certPem, {mode: 0o644});
+      await fsp.writeFile(paths.caKey, ca.keyPem, {mode: 0o600});
+    }
+    const existing = !newCA && fs.existsSync(paths.serverCert) && fs.existsSync(paths.serverKey)
+      ? new crypto.X509Certificate(await fsp.readFile(paths.serverCert)).subjectAltName : '';
+    const names = existing.split(', ').filter((n) => n.startsWith('DNS:')).sort();
+    if (names.join(',') !== dnsNames.map((n) => 'DNS:' + n).join(',')) {
+      const srv = generateServerCert({
+        caCertPem: await fsp.readFile(paths.caCert, 'utf8'), caKeyPem: await fsp.readFile(paths.caKey, 'utf8'),
+        dnsNames, ipAddrs: ['127.0.0.1', '::1'],
+      });
+      await fsp.writeFile(paths.serverCert, srv.certPem, {mode: 0o644});
+      await fsp.writeFile(paths.serverKey, srv.keyPem, {mode: 0o600});
+    }
+    return extra.length ? {status: 'pass'} : NO_DOMAINS;
+  }
+
+  async function installCert(options) {
+    const existed = fs.existsSync(paths.caCert);
+    const materials = await ensureMaterials(options);
+    if (materials.status === 'skipped') return materials;
+    const fingerprint = fingerprintOf(fs.readFileSync(paths.caCert));
+    const current = await readCa();
+    if (current.systemTrusted && current.fingerprint === fingerprint) return {...await verifyCert(), already: true};
+    const applied = await recovery.apply({
+      kind: 'ca', scope: 'installation', ownership: existed ? 'preexisting' : 'created', resourceId: 'local-ca',
+      before: {exists: existed, installed: false, fingerprint: existed ? fingerprint : null, systemTrusted: false}, backupPath: null,
+    }, async () => {
+      await trustCommand(paths.caCert);
+      const v = await verifyCert();
+      if (!v.systemTrusted) throw Object.assign(new Error('系统信任验证未通过'), {status: 422, code: 'TLS_NOT_TRUSTED', result: v});
+      return {expected: {exists: true, installed: true, fingerprint, systemTrusted: true}};
+    });
+    if (applied.status === 409) return applied;
+    const verified = await verifyCert();
+    return {...verified, status: applied.ok && verified.systemTrusted ? 'pass' : 'fail', receipt: applied.receipt?.sessionId};
+  }
+
+  async function installVirtualDJPlugin() {
+    if (!fs.existsSync(paths.pluginSource)) return {status: 'fail', code: 'PLUGIN_BUILD_MISSING', message: '请先构建 VirtualDJ 插件'};
+    const dest = paths.pluginDest;
+    const before = fs.existsSync(dest) ? {exists: true, fingerprint: hashTree(dest), version: bundleVersion(dest)} : {exists: false, fingerprint: null, version: null};
+    if (before.exists && !isPluginOwned(dest)) return {status: 'skipped', code: 'PLUGIN_PROTECTED', message: '已有同名插件，已保留不覆盖'};
+    await fsp.mkdir(paths.pluginDir, {recursive: true});
+    const backup = before.exists ? path.join(stateDir, 'plugin-backup') : null;
+    const applied = await recovery.apply({
+      kind: 'plugin', scope: 'installation', ownership: before.exists ? 'modified' : 'created', resourceId: dest, before, backupPath: backup,
+      expected: {exists: true, fingerprint: hashTree(paths.pluginSource), version: bundleVersion(paths.pluginSource)},
+    }, async () => {
+      if (backup) { await fsp.rm(backup, {recursive: true, force: true}); await fsp.cp(dest, backup, {recursive: true}); }
+      await fsp.cp(paths.pluginSource, dest, {recursive: true, force: true});
+    });
+    return {status: applied.ok ? 'pass' : 'fail', plugin: pluginStatus(), receipt: applied.receipt?.sessionId};
+  }
+
+  async function uninstallVirtualDJPlugin() {
+    const report = await recovery.restore(null, {kinds: ['plugin']});
+    return {status: report.conflicts.length || report.failed.length ? 'fail' : 'pass', report, plugin: pluginStatus()};
+  }
+
+  async function startManagedHosts(domains) {
+    const targetDomains = targets(domains, hostsDomains, process.env.BRIDGE_HOSTS_DOMAINS);
+    if (!targetDomains.length) return NO_DOMAINS;
+    const isDarwin = process.platform === 'darwin' && fs.existsSync(paths.hostsScript), isWin = process.platform === 'win32';
+    if (!isDarwin && !isWin) return {status: 'unsupported', code: 'UNSUPPORTED'};
+    const current = await readHosts();
+    if (current.managed) return {status: 'pass', already: true, session: current.session};
+    const applied = await recovery.apply({
+      kind: 'hosts', scope: 'session', ownership: 'created', resourceId: 'managed-hosts',
+      before: {managed: false, session: null, hostsHasSession: false}, backupPath: paths.hostsMarker,
+    }, async () => {
+      if (isDarwin) {
+        if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+          const tmp = path.join(stateDir, '.hosts-on-' + process.pid + '-' + Date.now() + '.sh');
+          await fsp.mkdir(stateDir, {recursive: true});
+          await fsp.writeFile(tmp, '#!/bin/bash\nset -euo pipefail\nexport PATH=' + shellQuote(path.dirname(process.execPath) + ':/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin')
+            + '\nexport BRIDGE_HOSTS_DOMAINS=' + shellQuote(targetDomains.join(','))
+            + '\n/bin/bash ' + shellQuote(paths.hostsScript) + ' on\n', {mode: 0o700});
+          try { await runAdminFile(tmp); } finally { await fsp.rm(tmp, {force: true}).catch(() => {}); }
+        } else {
+          await execFileAsync('/bin/bash', [paths.hostsScript, 'on'], {timeout: 60000, env: {...process.env, BRIDGE_HOSTS_DOMAINS: targetDomains.join(',')}});
+        }
+      } else {
+        await applyWindowsHosts(paths.hostsFile, paths.hostsMarker, targetDomains);
+      }
+      const next = await readHosts();
+      if (!next.managed) throw Object.assign(new Error('hosts 未生效'), {code: 'HOSTS_INACTIVE'});
+      return {expected: {managed: true, session: next.session, hostsHasSession: true}};
+    });
+    return {status: applied.ok ? 'pass' : 'fail', session: applied.resource?.expected?.session};
+  }
+
+  async function stopManagedHosts() {
+    const report = await recovery.restore(null, {kinds: ['hosts'], scope: 'session'});
+    return {status: report.failed.length ? 'fail' : 'pass', report};
+  }
+
+  async function health(options = {}) {
+    const status = await inspect();
+    const selected = Array.isArray(options.selectedClients) ? options.selectedClients : null;
+    const network = options.networkPlan || networkPlan?.();
+    const wantsVdj = !selected || !selected.length || selected.includes('virtualdj');
+    return {
+      checks: [
+        {id: 'catalog', status: status.ports[17650] === 'listen' ? 'pass' : 'fail', reason: status.ports[17650] === 'listen' ? null : '本机曲库服务尚未监听 17650'},
+        network?.needsHosts === false ? {id: 'entry', status: 'skipped', reason: '当前绑定无需入口服务'}
+          : status.ports[443] === 'listen' ? {id: 'entry', status: 'pass'} : {id: 'entry', status: 'pending', reason: '仅在启动 443 证书通道时监听'},
+        status.ports[3000] === 'listen' ? {id: 'directory', status: 'pass'}
+          : options.needsDirectoryApi === true ? {id: 'directory', status: 'fail', reason: '已绑定依赖外部目录 API 的插件，请先启动本机 3000 端口服务'}
+            : {id: 'directory', status: 'skipped', reason: '当前未启用依赖 3000 端口外部 API 的插件'},
+        {id: 'certificate', status: network?.needsCert === false ? 'skipped' : status.certificate.filesPresent ? status.certificate.status : 'not_tested', authorizationError: status.certificate.authorizationError},
+        status.plugin.state === 'installed' ? {id: 'plugin', status: 'pass'}
+          : status.plugin.state === 'protected' ? {id: 'plugin', status: 'skipped', reason: '已有同名插件，已保留不覆盖'}
+            : !wantsVdj ? {id: 'plugin', status: 'skipped', reason: '未勾选 VirtualDJ，已跳过'}
+              : {id: 'plugin', status: 'fail', reason: '尚未安装到 VirtualDJ 插件目录'},
+        {id: 'proxy', status: 'pass', listening: status.externalProxy.listening, mutated: false},
+        {id: 'recovery', status: 'pass'},
+      ],
+    };
+  }
+
+  const isPortListening = async (port) => (await listenState(port)) === 'listen';
+  return {
+    inspect, ensureMaterials, verifyCert, installCert, installVirtualDJPlugin, uninstallVirtualDJPlugin,
+    startManagedHosts, stopManagedHosts, readHosts, isPortListening, health,
+    paths: {
+      caCert: paths.caCert, serverCert: paths.serverCert, serverKey: paths.serverKey,
+      hostsScript: paths.hostsScript, hostsFile: paths.hostsFile, hostsMarker: paths.hostsMarker,
+    },
+  };
+}
+
+module.exports = {createPlatformIntegration};

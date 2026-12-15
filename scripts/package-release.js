@@ -1,0 +1,441 @@
+#!/usr/bin/env node
+'use strict';
+
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const {execFileSync} = require('node:child_process');
+const {peerBinary} = require('../native/routepeer/location');
+const {writeIcons} = require('../native/launcher/icon');
+
+const NODE_LTS_VERSION = 'v22.14.0';
+const root = path.resolve(__dirname, '..');
+const args = process.argv.slice(2);
+const noBuild = args.includes('--no-build');
+const outIdx = args.indexOf('--out');
+const outDir = path.resolve(outIdx >= 0 && args[outIdx + 1] ? args[outIdx + 1] : path.join(root, 'dist'));
+
+const isMac = process.platform === 'darwin';
+const isWin = process.platform === 'win32';
+const osLabel = isMac ? 'macOS' : isWin ? 'Windows' : process.platform;
+const archLabel = process.arch;
+const bundleName = `DJ-Music-Bridge-${osLabel}-${archLabel}`;
+const stageDir = path.join(outDir, bundleName);
+const vdjArtifact = isWin ? 'DJMusicBridge.dll' : 'DJMusicBridge.bundle';
+const vdjSource = path.join(root, 'native', 'virtualdj', 'build', vdjArtifact);
+const routePeerPath = peerBinary();
+const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+
+function run(bin, binArgs, opts = {}) {
+  return execFileSync(bin, binArgs, {cwd: root, stdio: 'inherit', ...opts});
+}
+
+function copyFile(src, dest, mode) {
+  fs.mkdirSync(path.dirname(dest), {recursive: true});
+  fs.copyFileSync(src, dest);
+  if (mode !== undefined && !isWin) fs.chmodSync(dest, mode);
+}
+
+function copyTree(src, dest) {
+  fs.mkdirSync(path.dirname(dest), {recursive: true});
+  fs.cpSync(src, dest, {recursive: true, force: true});
+}
+
+function gitShortSha() {
+  try { return execFileSync('git', ['rev-parse', '--short', 'HEAD'], {cwd: root, encoding: 'utf8'}).trim(); }
+  catch { return 'unknown'; }
+}
+
+function sha256File(file) {
+  return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+}
+
+function isStandaloneMacNode(bin) {
+  try {
+    const out = execFileSync('otool', ['-L', bin], {encoding: 'utf8'});
+    const lines = out.split('\n').slice(1).map((l) => l.trim()).filter(Boolean);
+    return lines.every((l) => l.startsWith('/System/Library/') || l.startsWith('/usr/lib/'));
+  } catch { return false; }
+}
+
+function ensureMacStandaloneNode() {
+  if (isStandaloneMacNode(process.execPath)) {
+    console.log('复用本机独立 Node 运行时：' + process.execPath);
+    return process.execPath;
+  }
+  const cacheDir = path.join(root, '.cache', 'node-runtime');
+  const cachedBin = path.join(cacheDir, `node-${NODE_LTS_VERSION}-darwin-${archLabel}`);
+  if (fs.existsSync(cachedBin) && isStandaloneMacNode(cachedBin)) {
+    console.log('复用已缓存官方独立 Node 运行时：' + cachedBin);
+    return cachedBin;
+  }
+
+  fs.mkdirSync(cacheDir, {recursive: true});
+  const tarName = `node-${NODE_LTS_VERSION}-darwin-${archLabel}.tar.gz`;
+  const tarPath = path.join(cacheDir, tarName);
+  const shaPath = path.join(cacheDir, `SHASUMS256-${NODE_LTS_VERSION}.txt`);
+  const baseUrl = `https://nodejs.org/dist/${NODE_LTS_VERSION}`;
+
+  console.log('当前 Node 依赖外部动态库，正在下载官方独立 Node 运行时：' + tarName);
+  run('curl', ['-fSL', '--retry', '3', `${baseUrl}/SHASUMS256.txt`, '-o', shaPath]);
+  run('curl', ['-fSL', '--retry', '3', `${baseUrl}/${tarName}`, '-o', tarPath]);
+
+  const expectedLine = fs.readFileSync(shaPath, 'utf8').split(/\r?\n/).find((l) => l.endsWith('  ' + tarName));
+  if (!expectedLine) throw new Error('无法在官方 SHASUMS256.txt 中找到 ' + tarName);
+  const expectedSha = expectedLine.trim().split(/\s+/)[0].toLowerCase();
+  const actualSha = sha256File(tarPath).toLowerCase();
+  if (actualSha !== expectedSha) {
+    fs.rmSync(tarPath, {force: true});
+    throw new Error(`Node 运行时校验失败：期望 ${expectedSha}，实际 ${actualSha}`);
+  }
+
+  const extractDir = path.join(cacheDir, 'extract-' + process.pid);
+  fs.rmSync(extractDir, {recursive: true, force: true});
+  fs.mkdirSync(extractDir, {recursive: true});
+  try {
+    run('tar', ['-xzf', tarPath, '-C', extractDir, `node-${NODE_LTS_VERSION}-darwin-${archLabel}/bin/node`]);
+    const extracted = path.join(extractDir, `node-${NODE_LTS_VERSION}-darwin-${archLabel}`, 'bin', 'node');
+    if (!isStandaloneMacNode(extracted)) throw new Error('下载的 Node 二进制未通过独立性检查');
+    copyFile(extracted, cachedBin, 0o755);
+  } finally {
+    fs.rmSync(extractDir, {recursive: true, force: true});
+    fs.rmSync(tarPath, {force: true});
+  }
+  console.log('已就绪官方独立 Node 运行时：' + cachedBin);
+  return cachedBin;
+}
+
+function stageAppRuntime(appDir) {
+  fs.mkdirSync(appDir, {recursive: true});
+  copyFile(path.join(root, 'cli.js'), path.join(appDir, 'cli.js'));
+  const releasePkg = {
+    name: pkg.name,
+    version: pkg.version,
+    private: true,
+    type: pkg.type,
+    engines: pkg.engines,
+    scripts: {
+      start: 'node cli.js',
+      panel: 'node cli.js panel',
+      host: 'node cli.js host',
+      restore: 'node cli.js --restore',
+      uninstall: 'node cli.js --uninstall',
+    },
+  };
+  fs.writeFileSync(path.join(appDir, 'package.json'), JSON.stringify(releasePkg, null, 2) + '\n');
+  copyTree(path.join(root, 'src'), path.join(appDir, 'src'));
+  if (!isWin) {
+    const hostsSh = path.join(appDir, 'src', 'bridge', 'system', 'hosts.sh');
+    if (fs.existsSync(hostsSh)) fs.chmodSync(hostsSh, 0o755);
+  }
+
+  copyFile(path.join(root, 'native', 'routepeer', 'location.js'), path.join(appDir, 'native', 'routepeer', 'location.js'));
+  const relPeer = path.relative(root, routePeerPath);
+  copyFile(routePeerPath, path.join(appDir, relPeer), 0o755);
+  copyTree(vdjSource, path.join(appDir, 'native', 'virtualdj', 'build', vdjArtifact));
+
+  const manifest = {
+    name: pkg.name,
+    version: pkg.version,
+    platform: process.platform,
+    os: osLabel,
+    arch: archLabel,
+    commit: gitShortSha(),
+    builtAt: new Date().toISOString(),
+    packaging: isMac ? 'macos-app' : 'windows-single-exe',
+    nativeArtifacts: {
+      routepeer: relPeer.replaceAll('\\', '/'),
+      virtualdj: `native/virtualdj/build/${vdjArtifact}`,
+    },
+  };
+  fs.writeFileSync(path.join(appDir, 'release-manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+}
+
+function writeMacEmergencyRestore(dest) {
+  const script = `#!/usr/bin/env bash
+# DJ Music Bridge 独立紧急还原脚本（不依赖 App 或 Node.js，应用异常时也可安全还原系统网络）
+set -euo pipefail
+
+echo "=================================================="
+echo "  DJ Music Bridge - 紧急还原系统网络"
+echo "=================================================="
+echo ""
+echo "[1/3] 正在停止可能残留的桥接/网关进程..."
+pkill -f "DJ Music Bridge" 2>/dev/null || true
+pkill -f "cli.js host" 2>/dev/null || true
+pkill -f "cli.js panel" 2>/dev/null || true
+
+echo "[2/3] 正在请求管理员权限清理 /etc/hosts 中的桥接条目并刷新 DNS..."
+TMP_CLEAN="$(mktemp /tmp/dj-bridge-restore.XXXXXX.sh)"
+trap 'rm -f "$TMP_CLEAN"' EXIT
+cat <<'EOF' > "$TMP_CLEAN"
+#!/usr/bin/env bash
+set -euo pipefail
+HOSTS="/etc/hosts"
+RECEIPT="/etc/hosts.dj-music-bridge-session"
+if grep -q "# dj-music-bridge" "$HOSTS" 2>/dev/null; then
+  TMP_HOSTS="$(mktemp /etc/hosts.dj-restore.XXXXXX)"
+  awk 'index($0, "# dj-music-bridge") == 0 { print }' "$HOSTS" > "$TMP_HOSTS"
+  chmod 644 "$TMP_HOSTS"
+  mv "$TMP_HOSTS" "$HOSTS"
+  echo "已清除 /etc/hosts 中的 DJ Music Bridge 接管条目。"
+else
+  echo "/etc/hosts 已干净，无需修改。"
+fi
+rm -f "$RECEIPT"
+dscacheutil -flushcache || true
+killall -HUP mDNSResponder 2>/dev/null || true
+EOF
+chmod 700 "$TMP_CLEAN"
+/usr/bin/osascript -e 'on run argv
+  do shell script "/bin/bash " & quoted form of (item 1 of argv) with administrator privileges
+end run' "$TMP_CLEAN"
+
+echo "[3/3] 系统 hosts 与 DNS 缓存已恢复正常！"
+echo ""
+read -r -p "是否同时移除本机生成的根证书（完全卸载时选 y，仅临时恢复直接回车）[y/N]：" REMOVE_CA
+if [[ "\${REMOVE_CA:-}" =~ ^[Yy]$ ]]; then
+  CA_PEM="$HOME/Library/Application Support/DJ Music Bridge/certs/ca.pem"
+  if [[ -f "$CA_PEM" ]]; then
+    /usr/bin/security remove-trusted-cert "$CA_PEM" 2>/dev/null || true
+    /usr/bin/security delete-certificate -c "dj-music-bridge-local-ca" "$HOME/Library/Keychains/login.keychain-db" 2>/dev/null || true
+    /usr/bin/osascript -e 'on run argv
+      do shell script "security remove-trusted-cert -d " & quoted form of (item 1 of argv) with administrator privileges
+    end run' "$CA_PEM" 2>/dev/null || true
+    echo "已从钥匙串移除本机根证书。"
+  else
+    echo "未找到本机根证书文件，跳过。"
+  fi
+fi
+
+echo ""
+read -r -p "全部完成，按回车键关闭窗口..."
+`;
+  fs.writeFileSync(dest, script, {mode: 0o755});
+}
+
+function writeWinEmergencyRestore(dest) {
+  // Pure Batch + PowerShell (no UTF-8 BOM so cmd.exe parses @echo off cleanly; zero Node/exe dependency!)
+  const lines = [
+    '@echo off',
+    'chcp 65001 >nul',
+    'title DJ Music Bridge - 紧急还原系统网络',
+    'net session >nul 2>nul',
+    'if errorlevel 1 (',
+    '  echo 正在请求管理员权限以还原系统 hosts 与网络设置...',
+    '  powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath \'%~f0\' -Verb RunAs"',
+    '  exit /b',
+    ')',
+    'echo ==================================================',
+    'echo   DJ Music Bridge - 紧急还原系统网络',
+    'echo ==================================================',
+    'echo.',
+    'echo [1/3] 正在停止可能残留的桥接进程...',
+    'taskkill /F /IM "DJ Music Bridge.exe" >nul 2>nul',
+    'taskkill /F /IM "routepeer.exe" >nul 2>nul',
+    'powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq \'node.exe\' -and $_.CommandLine -like \'*DJ Music Bridge*\' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"',
+    'echo [2/3] 正在清理系统 hosts 中的桥接条目并刷新 DNS...',
+    'powershell -NoProfile -ExecutionPolicy Bypass -Command "$hosts = Join-Path $env:SystemRoot \'System32\\drivers\\etc\\hosts\'; $raw = [IO.File]::ReadAllText($hosts, [Text.Encoding]::Default); $crlf = [string][char]13 + [string][char]10; $eol = if ($raw.Contains($crlf)) { $crlf } else { [string][char]10 }; $lines = $raw -split [regex]::Escape($crlf) + \'|\' + [regex]::Escape([string][char]10); $kept = @($lines | Where-Object { $_ -notmatch \'# dj-music-bridge\' }); $removed = $lines.Count - $kept.Count; if ($removed -gt 0) { [IO.File]::WriteAllText($hosts, ($kept -join $eol), [Text.Encoding]::Default); Write-Host (\'已清理 \' + $removed + \' 条 DJ Music Bridge 接管条目。\') } else { Write-Host \'系统 hosts 已干净，无需修改。\' }; $marker = Join-Path $env:LOCALAPPDATA \'DJ Music Bridge\\.state\\recovery\\hosts-session.txt\'; if (Test-Path $marker) { Remove-Item -Force $marker -ErrorAction SilentlyContinue }"',
+    'ipconfig /flushdns >nul 2>nul',
+    'echo [3/3] 系统 hosts 与 DNS 缓存已恢复正常！',
+    'echo.',
+    'set /p REMOVE_CA=是否同时移除本机根证书（完全卸载输入 y，仅还原网络直接回车）[y/N]：',
+    'if /I "%REMOVE_CA%"=="y" (',
+    '  powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-ChildItem Cert:\\CurrentUser\\Root | Where-Object { $_.Subject -like \'*dj-music-bridge-local-ca*\' } | ForEach-Object { Remove-Item $_.PSPath -Force; Write-Host (\'已移除本机根证书：\' + $_.Thumbprint) }"',
+    ')',
+    'echo.',
+    'echo 全部完成！',
+    'pause',
+  ];
+  fs.writeFileSync(dest, lines.join('\r\n') + '\r\n');
+}
+
+function writeGuide(dest) {
+  const lines = isMac ? [
+    `DJ Music Bridge（macOS ${archLabel} 独立应用版 v${pkg.version}）`,
+    '',
+    '无需安装 Node.js，开箱即用：',
+    '1. 将「DJ Music Bridge.app」拖入「应用程序（Applications）」或任意文件夹，双击运行。',
+    '   （首次若提示“无法验证开发者”，请右键点击 App → 选择“打开”即可。）',
+    '2. 启动后会自动在浏览器打开控制面板，顶部菜单栏会出现「DJ Bridge」图标。',
+    '3. 点击控制面板或菜单栏中的「打开插件目录」，将你的单文件音乐平台插件（*.js）放入后刷新即可绑定。',
+    '4. 退出应用（菜单栏 → 退出 或 Cmd+Q）会自动停止 443 网关并恢复系统 hosts。',
+    '5. 若软件异常崩溃或无法启动，双击同目录的「紧急还原系统网络.command」即可一键把系统网络恢复原状。',
+    '',
+  ] : [
+    `DJ Music Bridge（Windows ${archLabel} 单文件版 v${pkg.version}）`,
+    '',
+    '无需安装 Node.js，单文件开箱即用：',
+    '1. 直接双击「DJ Music Bridge.exe」运行（首次启动会自动静默解压内置环境，约 1–2 秒）。',
+    '2. 启动后会自动在浏览器打开控制面板，桌面右下角托盘会出现「DJ Music Bridge」图标。',
+    '3. 点击控制面板或右键托盘菜单中的「打开插件目录」，将你的单文件音乐平台插件（*.js）放入后刷新即可绑定。',
+    '   （提示：若在 DJ Music Bridge.exe 同目录手动新建 plugins 文件夹，程序会自动启用便携模式。）',
+    '4. 右键托盘选择「退出 DJ Music Bridge」会自动停止 443 网关并恢复系统 hosts。',
+    '5. 若软件异常崩溃或无法启动，双击同目录的「紧急还原系统网络.bat」即可一键把系统 hosts 与网络恢复原状。',
+    '',
+  ];
+  fs.writeFileSync(dest, isWin ? ('\uFEFF' + lines.join('\r\n') + '\r\n') : (lines.join('\n') + '\n'));
+}
+
+function compileWinResourceSyso(buildDir) {
+  // Prefer windres (MSYS2/MinGW/Strawberry) or MSVC rc.exe + cvtres.exe
+  const windresCandidates = [
+    'windres',
+    'C:\\msys64\\mingw64\\bin\\windres.exe',
+    'C:\\msys64\\ucrt64\\bin\\windres.exe',
+    'C:\\Strawberry\\c\\bin\\windres.exe',
+  ];
+  for (const bin of windresCandidates) {
+    try {
+      execFileSync(bin, ['-O', 'coff', '-F', 'pe-x86-64', 'app.rc', 'rsrc_windows_amd64.syso'], {cwd: buildDir, stdio: 'pipe'});
+      console.log('已嵌入 Windows 应用图标与版本信息（windres）');
+      return true;
+    } catch {}
+  }
+
+  // Fallback: MSVC Windows SDK rc.exe + cvtres.exe
+  try {
+    const ps = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const findScript = [
+      "$rc = Get-ChildItem 'C:\\Program Files (x86)\\Windows Kits\\10\\bin\\*\\x64\\rc.exe' -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName",
+      "$cvt = Get-ChildItem 'C:\\Program Files\\Microsoft Visual Studio\\*\\*\\VC\\Tools\\MSVC\\*\\bin\\Hostx64\\x64\\cvtres.exe' -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName",
+      'Write-Output "$rc|$cvt"',
+    ].join('; ');
+    const found = execFileSync(ps, ['-NoProfile', '-NonInteractive', '-Command', findScript], {encoding: 'utf8'}).trim();
+    const [rcBin, cvtBin] = found.split('|').map((s) => s.trim());
+    if (rcBin && cvtBin && fs.existsSync(rcBin) && fs.existsSync(cvtBin)) {
+      execFileSync(rcBin, ['/nologo', '/fo', 'app.res', 'app.rc'], {cwd: buildDir, stdio: 'pipe'});
+      execFileSync(cvtBin, ['/NOLOGO', '/MACHINE:X64', '/OUT:rsrc_windows_amd64.syso', 'app.res'], {cwd: buildDir, stdio: 'pipe'});
+      fs.rmSync(path.join(buildDir, 'app.res'), {force: true});
+      console.log('已嵌入 Windows 应用图标与版本信息（rc.exe + cvtres.exe）');
+      return true;
+    }
+  } catch {}
+  console.log('提示：未检测到 windres/rc.exe，将使用 Go 内嵌托盘图标继续编译');
+  return false;
+}
+
+function buildMacBundle() {
+  const standaloneNode = ensureMacStandaloneNode();
+  const appBundle = path.join(stageDir, 'DJ Music Bridge.app');
+  const contents = path.join(appBundle, 'Contents');
+  const macOSDir = path.join(contents, 'MacOS');
+  const resourcesDir = path.join(contents, 'Resources');
+  const runtimeDir = path.join(contents, 'Runtime');
+  const appDir = path.join(resourcesDir, 'app');
+
+  fs.mkdirSync(macOSDir, {recursive: true});
+  fs.mkdirSync(resourcesDir, {recursive: true});
+  fs.mkdirSync(runtimeDir, {recursive: true});
+
+  // 1. Info.plist & AppIcon.icns
+  const plist = fs.readFileSync(path.join(root, 'native', 'launcher', 'macos', 'Info.plist.in'), 'utf8')
+    .replaceAll('@VERSION@', pkg.version);
+  fs.writeFileSync(path.join(contents, 'Info.plist'), plist);
+  writeIcons({icnsPath: path.join(resourcesDir, 'AppIcon.icns')});
+
+  // 2. Compile native Cocoa menu bar + Dock launcher binary
+  run('clang', [
+    '-fobjc-arc', '-O2', '-Wall', '-Wextra', '-Wno-unused-parameter',
+    '-framework', 'Cocoa',
+    path.join(root, 'native', 'launcher', 'macos', 'main.m'),
+    '-o', path.join(macOSDir, 'DJ Music Bridge'),
+  ]);
+
+  // 3. Embed standalone official Node 22 binary & app runtime
+  copyFile(standaloneNode, path.join(runtimeDir, 'node'), 0o755);
+  stageAppRuntime(appDir);
+
+  // 4. Ad-hoc sign bundle so Apple Silicon runs cleanly without SIGKILL
+  run('codesign', ['--force', '--deep', '--sign', '-', appBundle]);
+
+  // 5. Standalone emergency restore script & quick guide beside .app
+  writeMacEmergencyRestore(path.join(stageDir, '紧急还原系统网络.command'));
+  writeGuide(path.join(stageDir, '使用说明.txt'));
+
+  // 6. Archive as clean macOS .zip (preserves .app permissions & signature)
+  const archiveFile = path.join(outDir, `${bundleName}.zip`);
+  fs.rmSync(archiveFile, {force: true});
+  run('ditto', ['-c', '-k', '--sequesterRsrc', '--keepParent', stageDir, archiveFile]);
+  return archiveFile;
+}
+
+function buildWinBundle() {
+  const payloadStage = path.join(outDir, '.win-payload-stage');
+  const launcherBuild = path.join(outDir, '.win-launcher-build');
+  fs.rmSync(payloadStage, {recursive: true, force: true});
+  fs.rmSync(launcherBuild, {recursive: true, force: true});
+
+  try {
+    // 1. Stage self-contained runtime payload (node.exe + app + routepeer.exe + DJMusicBridge.dll)
+    copyFile(process.execPath, path.join(payloadStage, 'node.exe'));
+    stageAppRuntime(payloadStage);
+
+    // 2. Copy Go launcher source & generate app.ico + payload.zip
+    copyTree(path.join(root, 'native', 'launcher', 'windows'), launcherBuild);
+    writeIcons({icoPath: path.join(launcherBuild, 'app.ico')});
+
+    const payloadZip = path.join(launcherBuild, 'payload.zip');
+    const ps = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const zipCmd = "Add-Type -AssemblyName System.IO.Compression.FileSystem; [IO.Compression.ZipFile]::CreateFromDirectory($env:DJ_SRC, $env:DJ_DST, [IO.Compression.CompressionLevel]::Optimal, $false)";
+    execFileSync(ps, ['-NoProfile', '-NonInteractive', '-Command', zipCmd], {
+      env: {...process.env, DJ_SRC: payloadStage, DJ_DST: payloadZip},
+      stdio: 'inherit',
+    });
+
+    const payloadHash = sha256File(payloadZip);
+    fs.writeFileSync(path.join(launcherBuild, 'payload.sha256'), payloadHash + '\n');
+
+    // 3. Compile Windows icon + VersionInfo resource (.syso) if rc/windres available
+    compileWinResourceSyso(launcherBuild);
+
+    // 4. Build single-file GUI Win32 exe with embedded payload.zip
+    const exeOut = path.join(stageDir, 'DJ Music Bridge.exe');
+    execFileSync('go', [
+      'build',
+      '-tags', 'embedpayload',
+      '-ldflags', '-s -w -H=windowsgui',
+      '-o', exeOut,
+      '.',
+    ], {
+      cwd: launcherBuild,
+      env: {...process.env, CGO_ENABLED: '0', GOOS: 'windows', GOARCH: archLabel === 'arm64' ? 'arm64' : 'amd64'},
+      stdio: 'inherit',
+    });
+
+    // 5. Write standalone emergency restore script & quick guide beside .exe
+    writeWinEmergencyRestore(path.join(stageDir, '紧急还原系统网络.bat'));
+    writeGuide(path.join(stageDir, '使用说明.txt'));
+
+    // 6. Archive final release zip (with top-level folder so extraction stays tidy)
+    const archiveFile = path.join(outDir, `${bundleName}.zip`);
+    fs.rmSync(archiveFile, {force: true});
+    const releaseZipCmd = "Add-Type -AssemblyName System.IO.Compression.FileSystem; [IO.Compression.ZipFile]::CreateFromDirectory($env:DJ_SRC, $env:DJ_DST, [IO.Compression.CompressionLevel]::Optimal, $true)";
+    execFileSync(ps, ['-NoProfile', '-NonInteractive', '-Command', releaseZipCmd], {
+      env: {...process.env, DJ_SRC: stageDir, DJ_DST: archiveFile},
+      stdio: 'inherit',
+    });
+    return archiveFile;
+  } finally {
+    fs.rmSync(payloadStage, {recursive: true, force: true});
+    fs.rmSync(launcherBuild, {recursive: true, force: true});
+  }
+}
+
+if (!noBuild) {
+  if (!fs.existsSync(routePeerPath)) run(process.execPath, [path.join(root, 'native/routepeer/build.js')]);
+  if (!fs.existsSync(vdjSource)) run(process.execPath, [path.join(root, 'native/virtualdj/build.js')]);
+}
+
+if (!fs.existsSync(routePeerPath)) throw new Error('缺少已构建的 routepeer：' + routePeerPath);
+if (!fs.existsSync(vdjSource)) throw new Error('缺少已构建的 VirtualDJ 插件：' + vdjSource);
+
+fs.rmSync(stageDir, {recursive: true, force: true});
+fs.mkdirSync(stageDir, {recursive: true});
+
+let archiveFile;
+if (isMac) archiveFile = buildMacBundle();
+else if (isWin) archiveFile = buildWinBundle();
+else throw new Error('当前打包脚本仅支持 macOS（.app）与 Windows（单文件 .exe）');
+
+console.log('已打包成品：' + archiveFile);

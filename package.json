@@ -1,0 +1,22 @@
+{
+  "name": "dj-music-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "node cli.js",
+    "panel": "node cli.js panel",
+    "restore": "node cli.js --restore",
+    "build:router": "node native/routepeer/build.js",
+    "build:virtualdj": "node native/virtualdj/build.js",
+    "package:release": "node scripts/package-release.js",
+    "validate:plugin": "node scripts/validate-plugin.js",
+    "test": "npm run build:router && node --test --test-timeout=60000 test/host/*.test.js test/bridge/*.test.js",
+    "test:host": "npm run build:router && node --test --test-timeout=60000 test/host/*.test.js",
+    "test:bridge": "npm run build:router && node --test --test-timeout=60000 test/bridge/*.test.js",
+    "test:virtualdj": "node --test --test-timeout=60000 test/host/virtualdj-plugin.test.js"
+  }
+}
