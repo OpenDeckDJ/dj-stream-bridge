@@ -3,10 +3,10 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const {randomUUID} = require('node:crypto');
-const {execFile} = require('node:child_process');
+const {execFile, spawn} = require('node:child_process');
 const {discoverEntryModules} = require('../entries');
 const {startPluginHost} = require('../index');
-const {installedPlugins, loadPlugin} = require('../plugins');
+const {installedPlugins, loadPlugin, resolvePluginFile, installPluginBuffer} = require('../plugins');
 const {createTransport, stateRoot} = require('../transport');
 const {createAudioSettingsStore} = require('../catalog/audio-settings');
 const {createSlotAccountsStore} = require('../accounts/slot-accounts');
@@ -44,8 +44,19 @@ function openPanel(url) {
 
 function openFolder(dir) {
   fs.mkdirSync(dir, {recursive: true});
-  const cmd = process.platform === 'darwin' ? '/usr/bin/open' : process.platform === 'win32' ? 'explorer.exe' : 'xdg-open';
-  execFile(cmd, [dir], {windowsHide: true}, () => {}).on('error', () => {});
+  if (process.platform === 'win32') {
+    const winDir = path.win32.resolve(dir);
+    const explorer = path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'explorer.exe');
+    const cmd = fs.existsSync(explorer) ? explorer : 'explorer.exe';
+    const child = spawn(cmd, [winDir], {detached: true, stdio: 'ignore', windowsHide: false});
+    child.on('error', () => {});
+    child.unref();
+    return;
+  }
+  const cmd = process.platform === 'darwin' ? '/usr/bin/open' : 'xdg-open';
+  const child = spawn(cmd, [dir], {detached: true, stdio: 'ignore'});
+  child.on('error', () => {});
+  child.unref();
 }
 
 function resolveSharedDir(root) {
@@ -129,8 +140,8 @@ function accountApi(root, store, services) {
   }
 
   function loadAuthAdapter(providerId) {
-    const file = path.join(pluginsDir, providerId + '.js');
-    if (!fs.existsSync(file)) throw Object.assign(new Error('未找到对应的曲库插件'), {status: 404, code: 'PLUGIN_MISSING'});
+    const file = resolvePluginFile(pluginsDir, providerId);
+    if (!file) throw Object.assign(new Error('未找到对应的曲库插件'), {status: 404, code: 'PLUGIN_MISSING'});
     const plugin = loadPlugin(file);
     if (typeof plugin.createAuth !== 'function') {
       throw Object.assign(new Error('该插件不支持扫码登录，请使用 Cookie 导入'), {status: 501, code: 'QR_UNSUPPORTED'});
@@ -401,11 +412,31 @@ async function runMaintenance(argv) {
   const pluginsDir = path.join(root, 'plugins');
   try { fs.mkdirSync(pluginsDir, {recursive: true}); } catch {}
 
+  async function installPlugin(payload) {
+    const saved = installPluginBuffer(pluginsDir, payload);
+    let hostReloaded = false;
+    let gatewayReloaded = false;
+    let needsGatewayRestart = false;
+    if (typeof host?.reloadPlugin === 'function') {
+      try { hostReloaded = await host.reloadPlugin(saved.id); }
+      catch (err) { console.error('[plugin-reload] ' + saved.id + '：' + err.message); }
+    }
+    const gwState = await gateway.status().catch(() => null);
+    if (gwState?.running) {
+      if (typeof gateway.reloadInProcess === 'function') {
+        try { gatewayReloaded = await gateway.reloadInProcess(); } catch {}
+      }
+      if (!gatewayReloaded) needsGatewayRestart = true;
+    }
+    return {...saved, hostReloaded, gatewayReloaded, needsGatewayRestart};
+  }
+
   let closing = false;
   const panel = await createPanelServer({
     port: options.port, stateDir, recovery, integration, registry, networkPlan, gateway, slotAccounts,
     bindings: bindingApi(host?.bindings, root), accounts: accountsManager, audioSettings, cacheRoot: path.join(root, '.state', 'cache'),
     pluginsDir, onOpenPluginsDir: () => openFolder(pluginsDir),
+    onInstallPlugin: installPlugin,
     onShutdown: async () => shutdown(),
   });
   accountsManager.verify?.().catch((e) => console.error('[verify] 启动自检失败：' + e.message));

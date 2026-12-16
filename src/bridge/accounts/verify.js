@@ -3,6 +3,7 @@
 // 启动自检：校验共享存储里全部平台/多账号 Cookie；失效时先尝试上游自动刷新，仍失效才标记为 expired。
 // 校验逻辑由单文件插件自身导出的 verifyCookie / refreshCookie 或通用会话 API（/login/status + /login/refresh）驱动。
 const path = require('node:path');
+const {loadPlugin, resolvePluginFile} = require('../../host/plugins');
 const REPO_PLUGINS = path.resolve(__dirname, '..', '..', '..', 'plugins');
 const defaultPluginsDir = () => (process.env.BRIDGE_STATE_DIR ? path.join(path.resolve(process.env.BRIDGE_STATE_DIR), 'plugins') : REPO_PLUGINS);
 
@@ -73,7 +74,9 @@ function loadPluginVerifier(provider, {verifier = null, pluginsDir = defaultPlug
   if (verifier && (typeof verifier.verifyCookie === 'function' || typeof verifier.refreshCookie === 'function')) return verifier;
   if (!PROVIDER_RE.test(String(provider || ''))) return null;
   try {
-    const mod = require(path.join(pluginsDir || defaultPluginsDir(), provider + '.js'));
+    const file = resolvePluginFile(pluginsDir || defaultPluginsDir(), provider);
+    if (!file) return null;
+    const mod = loadPlugin(file);
     if (mod && (typeof mod.verifyCookie === 'function' || typeof mod.refreshCookie === 'function')) return mod;
   } catch {}
   return null;

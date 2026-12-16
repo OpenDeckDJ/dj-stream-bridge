@@ -8,7 +8,7 @@ const tabs = [
   ['maintain', '诊断与退出恢复'],
 ];
 
-const state = {tab: 'wizard', csrf: '', log: '', clients: null, notice: null, qrCleanup: null};
+const state = {tab: 'wizard', csrf: '', platform: '', log: '', clients: null, notice: null, qrCleanup: null};
 
 function el(tag, attrs, children) {
   const node = document.createElement(tag);
@@ -238,14 +238,34 @@ function renderGatewayCard(gw) {
         ? ('已准备好接管 ' + (gw.domains || []).length + ' 个域名。djay / Serato / rekordbox 需开启此网关；VirtualDJ 原生插件无需开启。')
         : '尚未为支持证书通道的 DJ 软件绑定槽位；请先在下方为对应软件选择曲库插件并保存。';
   const buttons = [];
+  let preStartHint = null;
   if (gw.supported) {
     if (!gw.running) {
+      if (gw.needsGateway) {
+        preStartHint = el('div', {class: 'notice warn'}, [
+          el('span', {}, [
+            state.platform === 'win32'
+              ? '启动前提示：接管网关需要写入系统 hosts 并监听本机 443 端口，可能会触发 UAC 提权以及杀毒/安全软件（如 Windows Defender、火绒、360 等）的拦截弹窗，请在弹窗中手动选择「允许 / 放行」（退出程序时会自动还原 hosts）。'
+              : '启动前提示：接管网关需要修改系统 hosts 并监听本机 443 端口，如弹出系统权限或安全软件提示，请手动确认放行（退出程序时会自动还原 hosts）。',
+          ]),
+        ]);
+      }
       buttons.push(el('button', {
         type: 'button',
         class: 'primary',
         disabled: !gw.needsGateway,
         onclick: safeAction(async () => {
-          setNotice('warn', '正在准备证书、接管 hosts 并启动 443 替换网关（如弹出系统权限框请确认）…');
+          if (state.platform === 'win32') {
+            const ok = window.confirm(
+              '启动接管网关将修改本机 hosts 并监听 443 端口。\n\n'
+              + '接下来可能会触发：\n'
+              + '1. 系统管理员权限（UAC）确认框\n'
+              + '2. 杀毒 / 安全软件（如 Windows Defender、火绒、360 等）的“修改 hosts”或“防火墙”拦截弹窗\n\n'
+              + '请在弹窗中手动选择「允许 / 放行」（停止网关或退出程序时会自动还原 hosts）。\n\n确认继续启动吗？',
+            );
+            if (!ok) return;
+          }
+          setNotice('warn', '正在准备证书、接管 hosts 并启动 443 替换网关（如弹出权限或安全软件拦截框，请点击允许/放行）…');
           const res = await api('/panel/v1/gateway/start', {method: 'POST', body: {}});
           if (res.status === 'skipped') setNotice('warn', res.message || '尚未绑定需要接管的软件槽位');
           else setNotice('good', '443 替换网关已启动，hosts 已接管，现在可以打开 DJ 软件使用。');
@@ -280,6 +300,7 @@ function renderGatewayCard(gw) {
       ]),
       statusPill,
     ]),
+    ...(preStartHint ? [preStartHint] : []),
     buttons.length ? el('div', {class: 'actions'}, buttons) : null,
   ]);
 }
@@ -526,30 +547,90 @@ async function renderSlots() {
   });
   const banner = noticeBanner();
   const gatewayCard = renderGatewayCard(gw);
-  const pluginDirCard = data.pluginsDir ? el('section', {class: 'card'}, [
-    el('div', {class: 'card-head'}, [
-      el('div', {class: 'slot-info'}, [
-        el('h2', {}, ['曲库插件目录']),
-        el('small', {class: 'muted'}, [
-          providerOptions.length
-            ? '已识别 ' + providerOptions.length + ' 个曲库插件（' + providerOptions.map((p) => p.displayName).join('、') + '）。目录：' + data.pluginsDir
-            : '尚未放入曲库插件。请将你的单文件插件（*.js）放入此目录后点击刷新：' + data.pluginsDir,
+  const installedPlugins = Array.isArray(data.installedPlugins) ? data.installedPlugins : [];
+  let pluginDirCard = null;
+  if (data.pluginsDir) {
+    const fileInput = el('input', {type: 'file', accept: '.js,text/javascript,application/javascript', multiple: true, hidden: true});
+    const dropStatus = el('small', {class: 'muted'}, ['支持拖拽一个或多个 .js 插件文件（任意文件名均可，按内部标识自动安装/覆盖替换）']);
+
+    async function uploadFiles(fileList) {
+      const files = [...(fileList || [])];
+      if (!files.length) return;
+      const payloads = [];
+      for (const f of files) {
+        if (!/\.js$/i.test(f.name || '')) throw new Error('仅支持明文 .js 插件文件：' + (f.name || '未知文件'));
+        if (f.size > 512 * 1024) throw new Error('插件文件超过 512 KiB 上限：' + f.name);
+        const content = await f.text();
+        payloads.push({fileName: f.name, content});
+      }
+      dropStatus.textContent = '正在校验并安装 ' + payloads.length + ' 个插件…';
+      const res = await api('/panel/v1/plugins/install', {method: 'POST', body: {files: payloads}});
+      const items = res.installed || [];
+      const summary = items.map((i) => (i.displayName || i.id) + '（' + (i.replaced ? '已更新替换' : '已安装') + ' → ' + i.fileName + '）').join('、');
+      const needRestart = items.some((i) => i.needsGatewayRestart);
+      const reloaded = items.some((i) => i.gatewayReloaded);
+      setNotice(
+        needRestart ? 'warn' : 'good',
+        summary + (reloaded ? '，替换网关已自动热重载生效！' : needRestart ? '。请点击下方「停止并重启替换网关」让 443 网关加载新版本。' : '。'),
+      );
+      await render();
+    }
+
+    fileInput.onchange = safeAction(async () => {
+      const list = fileInput.files;
+      try { await uploadFiles(list); }
+      finally { fileInput.value = ''; }
+    });
+
+    const dropZone = el('div', {class: 'drop-zone', role: 'button', tabindex: '0'}, [
+      el('strong', {}, ['拖拽插件文件（*.js）到这里，或点击选择文件']),
+      dropStatus,
+    ]);
+    dropZone.onclick = () => fileInput.click();
+    dropZone.onkeydown = (ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); fileInput.click(); } };
+    dropZone.ondragenter = (ev) => { ev.preventDefault(); dropZone.classList.add('drag-over'); };
+    dropZone.ondragover = (ev) => { ev.preventDefault(); if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy'; dropZone.classList.add('drag-over'); };
+    dropZone.ondragleave = (ev) => { if (!dropZone.contains(ev.relatedTarget)) dropZone.classList.remove('drag-over'); };
+    dropZone.ondrop = (ev) => {
+      ev.preventDefault();
+      dropZone.classList.remove('drag-over');
+      safeAction(async () => { await uploadFiles(ev.dataTransfer?.files); })();
+    };
+
+    const pluginPills = installedPlugins.length
+      ? el('div', {class: 'b2b-chips'}, installedPlugins.map((p) => el('span', {class: 'pill live'}, [
+        (p.displayName && p.displayName !== p.id ? p.displayName + ' · ' : '') + p.fileName + '（' + Math.max(1, Math.round((p.size || 0) / 1024)) + ' KB）',
+      ])))
+      : null;
+
+    pluginDirCard = el('section', {class: 'card'}, [
+      el('div', {class: 'card-head'}, [
+        el('div', {class: 'slot-info'}, [
+          el('h2', {}, ['曲库插件管理']),
+          el('small', {class: 'muted'}, [
+            providerOptions.length
+              ? '已识别 ' + providerOptions.length + ' 个曲库插件。目录：' + data.pluginsDir
+              : '尚未放入曲库插件。拖入单文件插件（*.js）或放入目录：' + data.pluginsDir,
+          ]),
         ]),
+        el('span', {class: 'pill ' + (providerOptions.length ? 'live' : 'warn-pill')}, [providerOptions.length ? '已就绪' : '待放入插件']),
       ]),
-      el('span', {class: 'pill ' + (providerOptions.length ? 'live' : 'warn-pill')}, [providerOptions.length ? '已就绪' : '待放入插件']),
-    ]),
-    el('div', {class: 'actions'}, [
-      el('button', {type: 'button', onclick: safeAction(async () => {
-        await api('/panel/v1/plugins/open-dir', {method: 'POST', body: {}});
-        setNotice('good', '已打开插件目录：' + data.pluginsDir);
-        render();
-      })}, ['打开插件目录']),
-      el('button', {type: 'button', onclick: safeAction(async () => {
-        setNotice('good', '已重新扫描插件目录。');
-        await render();
-      })}, ['刷新插件列表']),
-    ]),
-  ]) : null;
+      ...(pluginPills ? [pluginPills] : []),
+      dropZone,
+      fileInput,
+      el('div', {class: 'actions'}, [
+        el('button', {type: 'button', onclick: safeAction(async () => {
+          await api('/panel/v1/plugins/open-dir', {method: 'POST', body: {}});
+          setNotice('good', '已打开插件目录：' + data.pluginsDir);
+          render();
+        })}, ['打开插件目录']),
+        el('button', {type: 'button', onclick: safeAction(async () => {
+          setNotice('good', '已重新扫描插件目录。');
+          await render();
+        })}, ['刷新插件列表']),
+      ]),
+    ]);
+  }
   view.replaceChildren(
     ...(banner ? [banner] : []),
     ...(pluginDirCard ? [pluginDirCard] : []),
@@ -978,6 +1059,7 @@ async function render() {
 async function main() {
   const boot = await api('/panel/v1/bootstrap');
   state.csrf = boot.csrfToken;
+  state.platform = (boot.environment && boot.environment.platform) || '';
   const source = new EventSource('/panel/v1/events');
   source.onmessage = (event) => {
     state.log += event.data + '\n';

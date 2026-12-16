@@ -395,3 +395,131 @@ test('B2B slot account routing: VIP playback delegation, merged multi-account pl
   assert.equal(scTracks.body.collection.length, 1);
   assert.equal(calls.tracks.at(-1).cookie, 'uin=202; key=friend');
 });
+
+test('external browser /__login/* QR flow never passes through on TIDAL/SoundCloud (cookie, Referer, slot fallback, handoff)', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-entry-login-'));
+  const upstreamHits = [];
+  const upstream = http.createServer((req, res) => {
+    upstreamHits.push(req.headers.host + ' ' + req.url);
+    res.writeHead(404, {'Content-Type': 'text/html'});
+    res.end('<html>upstream 404</html>');
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  const upstreamUrl = 'http://127.0.0.1:' + upstream.address().port;
+
+  const signedIn = {alpha: false, beta: false};
+  const mkAuthProvider = (name) => ({
+    ...dummyProvider(name),
+    createAuth() {
+      return {
+        hasAccount: () => signedIn[name],
+        page: ({next, formAction}) => `<html data-p="${name}" data-next="${next}" data-action="${formAction}">QR</html>`,
+        handle(req, res, url) {
+          if (url.pathname === '/__login/qr' || url.pathname === '/__login/' + name + '/qr') {
+            const payload = JSON.stringify({provider: name, key: 'k-' + name, image: 'data:image/png;base64,QQ=='});
+            res.writeHead(200, {'Content-Type': 'application/json'});
+            res.end(payload);
+            return true;
+          }
+          if (url.pathname === '/__login/status') {
+            const payload = JSON.stringify({provider: name, status: signedIn[name] ? 'ok' : 'waiting'});
+            res.writeHead(200, {'Content-Type': 'application/json'});
+            res.end(payload);
+            return true;
+          }
+          return false;
+        },
+      };
+    },
+  });
+
+  const services = createServices('generic', {
+    stateDir: path.join(dir, 'state'),
+    sharedDir: path.join(dir, 'shared'),
+    providers: {alpha: mkAuthProvider('alpha'), beta: mkAuthProvider('beta')},
+  });
+  const liveSnapshot = {
+    hasClient: (c) => c === 'djay',
+    get: (c, slot) => (c === 'djay' ? ({one: {provider: 'alpha'}, two: {provider: 'beta'}}[slot] || null) : null),
+  };
+  const server = http.createServer(createEntryHandler({
+    services,
+    audioDir: path.join(dir, 'audio'),
+    resolveClient: () => null, // external Chrome/Edge on Windows
+    bindingStore: {current: () => liveSnapshot},
+    tidalUpstream: upstreamUrl,
+    soundcloudUpstream: upstreamUrl,
+  }));
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(async () => {
+    await new Promise((r) => { server.close(r); server.closeAllConnections?.(); });
+    await new Promise((r) => { upstream.close(r); upstream.closeAllConnections?.(); });
+    services.close();
+    fs.rmSync(dir, {recursive: true, force: true});
+  });
+  const port = server.address().port;
+  const edgeUa = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0';
+
+  // 1. TIDAL /authorize from Windows Edge -> serves alpha QR HTML and sets __dj_bridge_login cookie
+  const authTd = await sendReq(port, {
+    host: 'login.tidal.com',
+    url: '/authorize?redirect_uri=djay-win://tidal-oauth-callback&state=s1',
+    headers: {'user-agent': edgeUa, accept: 'text/html'},
+  });
+  assert.equal(authTd.status, 200);
+  assert.match(authTd.text, /data-p="alpha"/);
+  const tdCookie = String(authTd.headers['set-cookie'] || '').split(';')[0];
+  assert.equal(tdCookie, '__dj_bridge_login=alpha');
+
+  // 2. Subsequent /__login/qr works via cookie, Referer-only, OR bare fallback (zero upstream passthrough)
+  const qrByCookie = await sendReq(port, {host: 'login.tidal.com', url: '/__login/qr', headers: {'user-agent': edgeUa, cookie: tdCookie}});
+  assert.equal(qrByCookie.status, 200);
+  assert.equal(qrByCookie.body.provider, 'alpha');
+
+  const qrByReferer = await sendReq(port, {
+    host: 'login.tidal.com', url: '/__login/qr',
+    headers: {'user-agent': edgeUa, referer: 'https://login.tidal.com/authorize?redirect_uri=djay-win://tidal-oauth-callback'},
+  });
+  assert.equal(qrByReferer.status, 200);
+  assert.equal(qrByReferer.body.provider, 'alpha');
+
+  const qrBare = await sendReq(port, {host: 'login.tidal.com', url: '/__login/qr', headers: {'user-agent': edgeUa}});
+  assert.equal(qrBare.status, 200);
+  assert.equal(qrBare.body.provider, 'alpha');
+
+  // 3. SoundCloud /authorize from Windows Edge -> serves beta QR HTML, routes /__login/beta/qr, and returns browser handoffPage once signed in
+  const authSc = await sendReq(port, {
+    host: 'secure.soundcloud.com',
+    url: '/authorize?redirect_uri=djay-win://soundcloud-oauth-callback&state=s2',
+    headers: {'user-agent': edgeUa, accept: 'text/html'},
+  });
+  assert.equal(authSc.status, 200);
+  assert.match(authSc.text, /data-p="beta"/);
+  const scCookie = String(authSc.headers['set-cookie'] || '').split(';')[0];
+  assert.equal(scCookie, '__dj_bridge_login=beta');
+
+  const scQr = await sendReq(port, {host: 'secure.soundcloud.com', url: '/__login/beta/qr?method=wx', headers: {'user-agent': edgeUa, cookie: scCookie}});
+  assert.equal(scQr.status, 200);
+  assert.equal(scQr.body.provider, 'beta');
+
+  signedIn.beta = true;
+  const scDone = await sendReq(port, {
+    host: 'secure.soundcloud.com',
+    url: '/authorize?redirect_uri=djay-win://soundcloud-oauth-callback&state=s2',
+    headers: {'user-agent': edgeUa, accept: 'text/html'},
+  });
+  assert.equal(scDone.status, 200);
+  assert.match(scDone.text, /djay Pro/);
+  assert.match(scDone.text, /djay-win:\/\/soundcloud-oauth-callback\?code=dj-music-bridge-soundcloud\.djay&amp;state=s2/);
+
+  // 4. Loopback OAuth with unseen Windows client_id still resolves when slot has a unique provider
+  const loopbackAuth = await sendReq(port, {
+    host: 'login.tidal.com',
+    url: '/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A54321%2Fcb&client_id=unseen_win_cid',
+    headers: {'user-agent': edgeUa, accept: 'text/html'},
+  });
+  assert.equal(loopbackAuth.status, 200);
+  assert.match(loopbackAuth.text, /data-p="alpha"/);
+
+  assert.deepEqual(upstreamHits, []);
+});

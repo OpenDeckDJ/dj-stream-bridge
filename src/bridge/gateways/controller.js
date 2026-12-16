@@ -204,7 +204,38 @@ function createGatewayController({root, stateDir, sharedDir, cliPath, host, serv
     }
   }
 
-  return {status, start: startGateway, stop};
+  async function reloadInProcess() {
+    if (!inProcess) return false;
+    const current = inProcess;
+    const savedDomains = [...current.domains];
+    inProcess = null;
+    await new Promise((r) => current.entry.close(r));
+    if (current.v6) await new Promise((r) => current.v6.close(r));
+    current.peer?.close?.();
+    const peer = createPeerClientResolver(clientFromExecPath);
+    const entry = createEntryServer({
+      services, bindingStore: host.bindings,
+      cert: integration.paths.serverCert, key: integration.paths.serverKey,
+      log: logFile, resolveClient: peer.resolveClient,
+    });
+    let v6 = null;
+    try {
+      await new Promise((resolve, reject) => {
+        entry.once('error', reject);
+        entry.listen(current.port, '127.0.0.1', () => { entry.removeListener('error', reject); resolve(); });
+      });
+      v6 = await attachIpv6(entry, integration.paths.serverKey, integration.paths.serverCert);
+      inProcess = {entry, v6, peer, port: entry.address().port, domains: savedDomains};
+      return true;
+    } catch (error) {
+      try { entry.close(); } catch {}
+      try { v6?.close(); } catch {}
+      peer.close?.();
+      throw error;
+    }
+  }
+
+  return {status, start: startGateway, stop, reloadInProcess};
 }
 
 module.exports = {createGatewayController};

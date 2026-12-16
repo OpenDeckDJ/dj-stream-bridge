@@ -708,3 +708,73 @@ test('面板账号扫码登录接口支持发起、轮询完成与取消，且 C
   assert.equal(del.status, 200);
   assert.equal(cancelled, true);
 });
+
+test('改名后的插件可按导出 name 正常识别加载，面板拖拽上传可安装、覆盖替换并拒绝坏文件', async (t) => {
+  const {installedPluginsInDir, resolvePluginFile} = require('../../src/host/plugins');
+  const {createPluginLoader} = require('../../src/host');
+  const root = tempDir();
+  const pluginsDir = path.join(root, 'plugins');
+  fs.mkdirSync(pluginsDir, {recursive: true});
+
+  const makePlugin = (version, id = 'amber', display = '琥珀曲库') => [
+    "'use strict';",
+    `const NAME = ${JSON.stringify(id)};`,
+    'module.exports = {',
+    '  name: NAME,',
+    `  displayName: ${JSON.stringify(display)},`,
+    `  createProvider() { return {version: ${JSON.stringify(version)}, searchTracks: () => ({items: [], total: 0})}; },`,
+    '};',
+    '',
+  ].join('\n');
+
+  // 1. Renamed file in pluginsDir is discovered statically by exported name and loaded by createPluginLoader
+  const renamedFile = path.join(pluginsDir, '我的曲库插件_v1.js');
+  fs.writeFileSync(renamedFile, makePlugin('v1'));
+  const found = installedPluginsInDir(pluginsDir);
+  assert.equal(found.length, 1);
+  assert.equal(found[0].id, 'amber');
+  assert.equal(found[0].fileName, '我的曲库插件_v1.js');
+  assert.equal(resolvePluginFile(pluginsDir, 'amber'), renamedFile);
+
+  const loader = createPluginLoader({dir: pluginsDir});
+  const prep = await loader.prepare({rows: [{client: 'djay', slots: {one: 'amber'}}], paths: new Map(), phase: 'start'});
+  prep.commit();
+  assert.equal(loader.plugins.current.get('amber').provider.version, 'v1');
+
+  // 2. Drag-and-drop install replaces the renamed duplicate cleanly and reloads live plugin
+  const panel = await createPanelServer({
+    stateDir: path.join(root, 'state'),
+    pluginsDir,
+    onInstallPlugin: async (item) => {
+      const {installPluginBuffer} = require('../../src/host/plugins');
+      const saved = installPluginBuffer(pluginsDir, item);
+      const hostReloaded = await loader.reloadPlugin(saved.id);
+      return {...saved, hostReloaded};
+    },
+  });
+  t.after(() => panel.close());
+  const session = await sessionFor(panel);
+
+  const up = await request(panel.port, {
+    method: 'POST', path: '/panel/v1/plugins/install',
+    headers: writeHeaders(panel, session),
+    body: JSON.stringify({files: [{fileName: '随便改的名(最新版).js', content: makePlugin('v2')}]}),
+  });
+  assert.equal(up.status, 200);
+  assert.equal(up.json.data.installed[0].id, 'amber');
+  assert.equal(up.json.data.installed[0].fileName, 'amber.js');
+  assert.equal(up.json.data.installed[0].replaced, true);
+  assert.equal(up.json.data.installed[0].hostReloaded, true);
+  assert.equal(fs.existsSync(renamedFile), false);
+  assert.equal(fs.existsSync(path.join(pluginsDir, 'amber.js')), true);
+  assert.equal(loader.plugins.current.get('amber').provider.version, 'v2');
+
+  // 3. Invalid JS is rejected with 422 and leaves existing plugin intact
+  const bad = await request(panel.port, {
+    method: 'POST', path: '/panel/v1/plugins/install',
+    headers: writeHeaders(panel, session),
+    body: JSON.stringify({files: [{fileName: 'broken.js', content: 'module.exports = {name: "amber"};'}]}),
+  });
+  assert.equal(bad.status, 422);
+  assert.equal(loader.plugins.current.get('amber').provider.version, 'v2');
+});

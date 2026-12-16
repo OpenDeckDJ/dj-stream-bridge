@@ -18,7 +18,7 @@ const shared = require('./shared');
 const {sendJson: json, coverUrl, proxyCover, serveLocalFile, assertBitrate, resolveFfmpeg,
   detectAacEncoder, requestSignal, readJsonBody, normalizeBridgeClient, clientFromOAuth,
   trackMeta, copyPlaylistMeta, resolvePrimaryProvider, createFileLogger,
-  createLoginGate, maybeServeLoginGatePage, isTrackUnavailable, createGatewayHelpers} = shared;
+  createLoginGate, maybeServeLoginGatePage, appLabelForRedirect, handoffPage, isTrackUnavailable, createGatewayHelpers} = shared;
 
 const LOCAL_TOKEN = 'dj-music-bridge-soundcloud';
 const PARTNER_HOST = 'https://api-partners.soundcloud.com';
@@ -628,7 +628,14 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       const redirect = q.get('redirect_uri') || q.get('redirect') || 'djay-app://soundcloud-oauth-callback';
       const state = q.get('state') || '', client = normalizeBridgeClient(req._bridgeClient);
       const code = client ? LOCAL_TOKEN + '.' + client : LOCAL_TOKEN;
-      res.writeHead(302, {Location: redirect + (redirect.includes('?') ? '&' : '?') + 'code=' + code + (state ? '&state=' + encodeURIComponent(state) : ''), 'Cache-Control': 'no-store'});
+      const target = redirect + (redirect.includes('?') ? '&' : '?') + 'code=' + code + (state ? '&state=' + encodeURIComponent(state) : '');
+      const ua = String(req.headers['user-agent'] || '');
+      const isLoopback = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(\/|$)/i.test(redirect);
+      if (/text\/html/.test(req.headers.accept || '') && !/djay/i.test(ua) && !isLoopback) {
+        res.writeHead(200, {'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store'});
+        return res.end(handoffPage(target, appLabelForRedirect(redirect)));
+      }
+      res.writeHead(302, {Location: target, 'Cache-Control': 'no-store'});
       return res.end();
     }
     if (/\/oauth2?\/token$/.test(path)) {

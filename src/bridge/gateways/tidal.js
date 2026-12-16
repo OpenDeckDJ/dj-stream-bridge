@@ -19,7 +19,7 @@ const shared = require('./shared');
 const {pageOf: page, emptyPage, assertBitrate, resolveFfmpeg, detectAacEncoder, pruneAudioCache,
   isAudioCacheReady, serveLocalFile, requestSignal, readJsonBody, normalizeBridgeClient,
   clientFromOAuth, proxyCover, trackMeta, copyPlaylistMeta, resolvePrimaryProvider,
-  createFileLogger, createLoginGate, maybeServeLoginGatePage, isTrackUnavailable, createGatewayHelpers} = shared;
+  createFileLogger, createLoginGate, maybeServeLoginGatePage, appLabelForRedirect, handoffPage, isTrackUnavailable, createGatewayHelpers} = shared;
 
 const DEFAULT_AUDIO_DIR = path.join(os.tmpdir(), 'dj-bridge-gateway');
 const LOCAL_TOKEN = 'dj-music-bridge-local';
@@ -96,33 +96,6 @@ function playlistBody(row) {
     url: 'https://listen.tidal.com/playlist/' + uuid,
     creator: {id: safeInt31(creator.id, 1), name: creator.name || 'bridge', type: 'USER'},
   }, row);
-}
-
-function appLabelForRedirect(redirect) {
-  if (/^rekordboxdj:/i.test(redirect)) return 'rekordbox';
-  if (/^seratodjpro:/i.test(redirect)) return 'Serato DJ Pro';
-  if (/^djay(-app)?:/i.test(redirect)) return 'djay Pro';
-  if (/^virtualdj:/i.test(redirect)) return 'VirtualDJ';
-  return 'DJ 软件';
-}
-
-function handoffPage(target, appName = 'DJ 软件') {
-  const esc = target.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
-  const safeApp = String(appName).replace(/&/g, '&amp;').replace(/</g, '&lt;');
-  return '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>正在返回 ' + safeApp + '</title>'
-    + '<meta name="viewport" content="width=device-width,initial-scale=1"><style>'
-    + 'body{background:#111;color:#eee;font:16px/1.7 -apple-system,system-ui,sans-serif;min-height:100vh;margin:0;display:flex;align-items:center;justify-content:center;cursor:pointer}'
-    + 'div{max-width:680px;text-align:center;padding:24px}button{margin-top:18px;padding:14px 26px;background:#1db954;color:#111;border:0;border-radius:10px;font-size:17px;font-weight:700;cursor:pointer}'
-    + 'ol{text-align:left;display:inline-block;margin:16px 0 0;color:#bbb;font-size:14px}code{color:#8ab4f8;word-break:break-all;font-size:12px}</style></head><body><div>'
-    + '<h2>授权已就绪</h2><button id="go">点这里返回 DJ 软件</button>'
-    + '<ol><li>点上面的按钮（或点页面任意位置）</li><li>浏览器会弹出“要打开 ' + safeApp + ' 吗？”→ 点 <b>打开</b></li></ol>'
-    + '<p style="opacity:.6;font-size:13px;margin-top:18px">若还是没反应：把下面这行复制到地址栏回车</p><p><code id="u">' + esc + '</code></p>'
-    + '<button id="copy" style="background:#333;color:#eee;padding:8px 14px;font-size:13px">复制链接</button>'
-    + '</div><script>var t=' + JSON.stringify(target) + ';var fired=false;'
-    + 'function go(){if(fired)return;fired=true;var b=document.getElementById("go");if(b){b.textContent="已交回 ' + safeApp + '";b.disabled=true;}location.href=t;}'
-    + 'document.getElementById("go").onclick=go;document.body.onclick=function(e){if(e.target.id==="copy")return;go();};'
-    + 'document.getElementById("copy").onclick=function(e){e.stopPropagation();navigator.clipboard&&navigator.clipboard.writeText(t);};'
-    + 'setTimeout(go,600);</script></body></html>';
 }
 
 const sourceExt = (s) => (/flac/i.test(s.mimeType || '') || s.format === 'flac' ? 'flac'

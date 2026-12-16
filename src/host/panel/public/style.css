@@ -259,6 +259,27 @@ label { display: flex; gap: 10px; align-items: center; }
 
 .qr { width: 180px; height: 180px; background: white; border-radius: 12px; }
 
+.drop-zone {
+  display: grid;
+  gap: 6px;
+  justify-items: center;
+  text-align: center;
+  padding: 18px 16px;
+  border-radius: 14px;
+  border: 1.5px dashed var(--line);
+  background: rgba(255, 255, 255, 0.02);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.drop-zone:hover,
+.drop-zone:focus-visible,
+.drop-zone.drag-over {
+  border-color: var(--amber);
+  background: rgba(226, 163, 74, 0.08);
+  outline: none;
+}
+
 @media (max-width: 800px) {
   .top, main { padding-left: 16px; padding-right: 16px; }
   .top { display: block; }

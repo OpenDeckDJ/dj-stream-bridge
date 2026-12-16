@@ -336,7 +336,11 @@ func main() {
 		onOpenPanel: func() { sendCmd("open") },
 		onOpenPlugins: func() {
 			_ = os.MkdirAll(pluginsDir, 0o755)
-			_ = exec.Command("explorer.exe", pluginsDir).Start()
+			explorer := "explorer.exe"
+			if sr := os.Getenv("SystemRoot"); sr != "" {
+				explorer = filepath.Join(sr, "explorer.exe")
+			}
+			_ = exec.Command(explorer, filepath.Clean(pluginsDir)).Start()
 		},
 		onRestore: func() { sendCmd("restore") },
 		onQuit:    shutdownBackend,

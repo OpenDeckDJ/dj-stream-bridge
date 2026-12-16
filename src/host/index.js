@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {listenCatalogRouter, profiles} = require('./router');
 const {createBindingStore, readBindings} = require('./bindings');
-const {loadPlugin, buildRegistry} = require('./plugins');
+const {loadPlugin, buildRegistry, installedPluginsInDir, resolvePluginFile} = require('./plugins');
 const {createTransport} = require('./transport');
 const {slotHandler} = require('./slots');
 const {createPlaybackTable} = require('./catalog/playback');
@@ -13,14 +13,10 @@ const {createCatalogCache} = require('./catalog/cache');
 const {createCatalogWriter} = require('./catalog/write');
 const {createAudioSettingsStore} = require('./catalog/audio-settings');
 
-const PLUGIN_FILE = /^[a-z0-9][a-z0-9-]{1,31}\.js$/;
 const closeServer = (server) => (typeof server?.close === 'function' ? new Promise((r) => { server.close(r); server.closeAllConnections?.(); }) : Promise.resolve());
 
 function installedNames(dir) {
-  let files = [];
-  try { files = fs.readdirSync(dir, {withFileTypes: true}); }
-  catch (e) { if (e.code !== 'ENOENT') throw e; }
-  return new Set(files.filter((e) => e.isFile() && PLUGIN_FILE.test(e.name)).map((e) => e.name.slice(0, -3)));
+  return new Set(installedPluginsInDir(dir).map((item) => item.id));
 }
 
 async function ensureCatalogApi(base) {
@@ -37,9 +33,11 @@ function createPluginLoader({dir, catalogBase, transport, pluginOptions, service
   const apiFor = (name) => (typeof transport === 'function' ? transport(name) : transport || (anonymous ||= createTransport({base: catalogBase})));
   const optionsFor = (name) => (typeof pluginOptions === 'function' ? (pluginOptions(name) || {}) : (pluginOptions || {}));
 
-  function openPlugin(name, track) {
-    const loaded = loadPlugin(path.join(dir, name + '.js'));
-    if (loaded.name !== name) throw Object.assign(new Error('插件名与文件名不一致'), {code: 'PLUGIN_INVALID'});
+  function openPlugin(name, track, {fresh = false} = {}) {
+    const pluginFile = resolvePluginFile(dir, name);
+    if (!pluginFile) throw Object.assign(new Error('找不到插件文件：' + name), {code: 'PLUGIN_MISSING'});
+    const loaded = loadPlugin(pluginFile, {fresh});
+    if (loaded.name !== name) throw Object.assign(new Error('插件声明的 name 与目标标识不一致'), {code: 'PLUGIN_INVALID'});
     let provider, resource;
     try {
       provider = buildRegistry([loaded], apiFor(name), optionsFor(name))[loaded.name];
@@ -49,6 +47,23 @@ function createPluginLoader({dir, catalogBase, transport, pluginOptions, service
       if (typeof provider.searchTracks !== 'function') throw Object.assign(new Error('缺少 searchTracks'), {code: 'PLUGIN_INVALID'});
     } catch (e) { if (resource) e.resource = resource; throw e; }
     return {entry: {name, provider, chartId: loaded.chartPlaylistId, localApi: loaded.localApi === true}, resource};
+  }
+
+  async function reloadPlugin(name) {
+    if (!plugins.current.has(name)) return false;
+    const p = openPlugin(name, null, {fresh: true});
+    const prevResource = managed.get(name);
+    const next = new Map(plugins.current);
+    next.set(name, p.entry);
+    plugins.current = next;
+    managed.set(name, p.resource);
+    if (typeof services?.adoptProvider === 'function') {
+      services.adoptProvider(name, p.entry.provider);
+      adopted.add(name);
+    }
+    services?.catalogCache?.invalidateProvider?.(name, {reason: 'plugin_updated'});
+    try { await prevResource?.close?.(); } catch {}
+    return true;
   }
 
   async function prepare({rows, paths, phase, track}) {
@@ -131,7 +146,7 @@ function createPluginLoader({dir, catalogBase, transport, pluginOptions, service
     }
   }
 
-  return {plugins, prepare, closePlugins, materialize};
+  return {plugins, prepare, closePlugins, materialize, reloadPlugin};
 }
 
 async function startPluginHost({
@@ -208,7 +223,7 @@ async function startPluginHost({
     store.watch();
   } catch (e) { await close(); throw e; }
   if (!quiet) console.log('曲库路由 http://127.0.0.1:' + server.address().port + '/v1/slots');
-  return {server, services, bindings: store, close};
+  return {server, services, bindings: store, close, reloadPlugin: loader.reloadPlugin};
 }
 
 module.exports = {startPluginHost, createPluginLoader};

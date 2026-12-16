@@ -17,6 +17,8 @@ const SOUNDCLOUD_HOSTS = /(^|\.)soundcloud\.com$/i;
 const KUVO_HOSTS = /^cloud\.kuvo\.com$/i;
 const SERATO_HOSTS = /(^|\.)(serato\.com|sera\.to)$/i;
 const TOKEN_EXCHANGE_PATH = /^\/(?:v\d+\/)?(?:oauth2?|auth)\/token\/?$/i;
+const OAUTH_AUTHORIZE_PATH = /\/(?:(?:v\d+\/)?(?:oauth2?\/)?(?:authorize|connect)|signup|login\/tidal\/return)\/?$/i;
+const LOOPBACK_REDIRECT = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(\/|$)/i;
 const KNOWN_APPS = ['rekordbox', 'serato', 'djay', 'virtualdj', 'traktor'];
 const LOCAL_HOST = /^(localhost|127\.0\.0\.1|\[::1\])$/i;
 const defaultRegistry = discoverEntryModules();
@@ -28,12 +30,26 @@ function clientFromOAuthParams(redirect, clientId) {
   const redir = String(redirect || '');
   if (/^rekordboxdj:/i.test(redir)) return 'rekordbox';
   if (/^seratodjpro:/i.test(redir)) return 'serato';
-  if (/^djay([-a-z0-9]*)?:/i.test(redir)) return 'djay';
+  if (/^(?:algoriddim[-a-z0-9]*|djay[-a-z0-9]*):/i.test(redir)) return 'djay';
   if (/^virtualdj:/i.test(redir)) return 'virtualdj';
   const cid = String(clientId || '');
   if (cid === '0HFiQe7aBoPqOzTxVedh8TAX2c84Pmmn') return 'serato';
   if (cid === 'deGNU9GBMB2wuCz049XUmLXbG0sc2uvY' || cid === 'nnLgaNMrZEK4o7kR') return 'djay';
   return null;
+}
+
+function clientFromUrl(rawUrl) {
+  if (!rawUrl) return null;
+  try {
+    const u = new URL(rawUrl, 'https://bridge.local');
+    return clientFromOAuthParams(u.searchParams.get('redirect_uri') || u.searchParams.get('redirect'), u.searchParams.get('client_id'));
+  } catch { return null; }
+}
+
+function readCookieParam(cookieHeader, name) {
+  const m = new RegExp('(?:^|;\\s*)' + name + '=([^;]*)').exec(String(cookieHeader || ''));
+  if (!m) return null;
+  try { return decodeURIComponent(m[1].trim()) || null; } catch { return null; }
 }
 
 function detectClientFromRequest(req, {allowEmptyUa = true} = {}) {
@@ -43,7 +59,7 @@ function detectClientFromRequest(req, {allowEmptyUa = true} = {}) {
   const host = String(headers.host || '').split(':')[0];
   try {
     const q = new URL(req.url || '/', 'https://' + (host || 'api.tidal.com')).searchParams;
-    const hit = clientFromOAuthParams(q.get('redirect_uri'), q.get('client_id'))
+    const hit = clientFromOAuthParams(q.get('redirect_uri') || q.get('redirect'), q.get('client_id'))
       || extractClientFromToken(q.get('code'))
       || extractClientFromToken(q.get('refresh_token'));
     if (hit) return hit;
@@ -160,6 +176,76 @@ function createEntryHandler({
   const runInSlot = (client, slotName, fn) => (typeof services?.withSlotContext === 'function'
     ? services.withSlotContext({client: client || 'default', slot: slotName}, fn) : fn());
 
+  function firstSlotBinding(live, flatMap, defaultName, slotName) {
+    if (live) {
+      for (const app of KNOWN_APPS) {
+        const p = live.hasClient(app) ? live.get(app, slotName)?.provider : null;
+        if (p) return {client: app, provider: p};
+      }
+      return null;
+    }
+    for (const [app, p] of Object.entries(flatMap || {})) {
+      if (p) return {client: app, provider: p};
+    }
+    return defaultName ? {client: null, provider: defaultName} : null;
+  }
+
+  function uniqueSlotClient(live, flatMap, slotName) {
+    const entries = [];
+    if (live) {
+      for (const app of KNOWN_APPS) {
+        const p = live.hasClient(app) ? live.get(app, slotName)?.provider : null;
+        if (p) entries.push({client: app, provider: p});
+      }
+    } else {
+      for (const [app, p] of Object.entries(flatMap || {})) {
+        if (p) entries.push({client: app, provider: p});
+      }
+    }
+    if (!entries.length) return null;
+    const providers = new Set(entries.map((e) => e.provider));
+    return providers.size === 1 ? entries[0].client : null;
+  }
+
+  function dispatchLogin(req, res, {host, live, detected, slotName, tag, flatMap, defaultName, gatewayFor}) {
+    const u = new URL(req.url || '/', 'https://' + (host || 'api.tidal.com'));
+    const validProvider = (name) => Boolean(
+      name
+      && Array.isArray(services?.providerNames)
+      && services.providerNames.includes(name)
+      && (!live || liveHasSlotProvider(live, slotName, name)),
+    );
+    const providerOfClient = (client) => {
+      if (!client) return null;
+      if (live) return live.hasClient(client) ? (live.get(client, slotName)?.provider || null) : null;
+      if (Object.hasOwn(flatMap, client)) return flatMap[client];
+      return defaultName || null;
+    };
+    const explicit = u.searchParams.get('__p');
+    const inferredClient = detected || clientFromUrl(req.headers.referer) || clientFromUrl(u.searchParams.get('next'));
+    const cookieProvider = readCookieParam(req.headers.cookie, '__dj_bridge_login');
+
+    let target = null;
+    if (explicit && validProvider(explicit)) {
+      target = {client: inferredClient, provider: explicit};
+    } else if (inferredClient) {
+      const p = providerOfClient(inferredClient);
+      if (validProvider(p)) target = {client: inferredClient, provider: p};
+    }
+    if (!target && cookieProvider && validProvider(cookieProvider)) {
+      target = {client: inferredClient, provider: cookieProvider};
+    }
+    if (!target) {
+      const fallback = firstSlotBinding(live, flatMap, defaultName, slotName);
+      if (fallback && validProvider(fallback.provider)) target = fallback;
+    }
+    if (!target) {
+      appendLog('[' + tag + '-login-unbound] ' + u.pathname);
+      return sendJson(res, 404, {error: '未找到对应的音乐平台登录入口'});
+    }
+    return runInSlot(target.client, slotName, () => gatewayFor(target.provider)(req, res));
+  }
+
   function dispatchExplicit(req, res, {host, live, detected, slotName, explicit, tag, gatewayFor, passthrough}) {
     if (!Array.isArray(services?.providerNames) || !services.providerNames.includes(explicit)) {
       appendLog('[' + tag + '-provider] unknown ' + explicit);
@@ -219,7 +305,25 @@ function createEntryHandler({
     let detected = (typeof resolveClient === 'function' ? await resolveClient(req) : null) || detectClientFromRequest(req, {allowEmptyUa: false});
     if (!detected && req.method === 'POST' && TOKEN_EXCHANGE_PATH.test(pathname)) detected = await detectClientFromTokenBody(req);
     if (!detected) detected = detectClientFromRequest(req, {allowEmptyUa: true});
+    if (!detected && OAUTH_AUTHORIZE_PATH.test(pathname)) {
+      try {
+        const u = new URL(req.url || '/', 'https://' + (host || 'api.tidal.com'));
+        const redir = u.searchParams.get('redirect_uri') || u.searchParams.get('redirect') || '';
+        if (LOOPBACK_REDIRECT.test(redir)) {
+          detected = uniqueSlotClient(live, slot === 'two' ? scBindings : bindings, slot === 'two' ? 'two' : 'one');
+        }
+      } catch {}
+    }
     req._bridgeClient = detected || null;
+
+    if (pathname.startsWith('/__login')) {
+      const isTwo = slot === 'two';
+      return dispatchLogin(req, res, {
+        host, live, detected, slotName: isTwo ? 'two' : 'one', tag: isTwo ? 'sc' : 'tidal',
+        flatMap: isTwo ? scBindings : bindings, defaultName: isTwo ? soundcloudProvider : tidalProvider,
+        gatewayFor: isTwo ? soundcloudFor : tidalFor,
+      });
+    }
 
     if (slot === 'two') {
       let explicit = null;

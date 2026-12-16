@@ -121,7 +121,7 @@ function createSlotLoginBroker({adoptLogin, confirmLogin, validateLogin} = {}) {
     const img = started && (started.qrimg || started.image) || null;
     const task = {
       token: value, provider, auth, deadline, signal, qrimg: img, status: 'waiting', done: false, cancelled: false,
-      flow: {key: started?.key, image: img, qrimg: img, deadline, signal, provider},
+      flow: {...(started && typeof started === 'object' ? started : {}), key: started?.key, image: img, qrimg: img, deadline, signal, provider},
     };
     tasks.set(value, task);
     signal?.addEventListener('abort', () => { task.cancelled = true; finish(task, 'cancelled'); }, {once: true});

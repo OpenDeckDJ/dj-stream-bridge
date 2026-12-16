@@ -5,10 +5,12 @@ const http = require('node:http');
 const path = require('node:path');
 const {randomBytes, randomUUID} = require('node:crypto');
 const {discoverEntryModules} = require('../entries');
+const {installedPluginsInDir, installPluginBuffer} = require('../plugins');
 const {createAudioSettingsStore} = require('../catalog/audio-settings');
 const {createSlotAccountsStore} = require('../accounts/slot-accounts');
 
 const BODY_LIMIT = 64 * 1024;
+const PLUGIN_UPLOAD_LIMIT = 2 * 1024 * 1024;
 const STATIC_TYPES = {'index.html': 'text/html; charset=utf-8', 'style.css': 'text/css; charset=utf-8', 'app.js': 'text/javascript; charset=utf-8'};
 const SENSITIVE_KEY = /cookie|token|password|secret|authorization|credential|private.?key|set-cookie/i;
 const CLIENT_NAME = /^[a-z0-9][a-z0-9-]{0,31}$/;
@@ -163,13 +165,13 @@ function createPanelServer(options = {}) {
   const fail = (res, status, code, message, retryable = false) => send(res, status, {ok: false, error: {code, message, retryable}, requestId: randomUUID()});
   const expectedHost = () => '127.0.0.1:' + boundPort;
 
-  async function jsonBody(req) {
-    if (Number(req.headers['content-length'] || 0) > BODY_LIMIT) throw Object.assign(new Error('请求正文过大'), {status: 413, code: 'BODY_TOO_LARGE'});
+  async function jsonBody(req, limit = BODY_LIMIT) {
+    if (Number(req.headers['content-length'] || 0) > limit) throw Object.assign(new Error('请求正文过大'), {status: 413, code: 'BODY_TOO_LARGE'});
     const raw = await new Promise((resolve, reject) => {
       const chunks = [];
       let size = 0;
       req.on('data', (c) => {
-        if ((size += c.length) > BODY_LIMIT) { reject(Object.assign(new Error('请求正文过大'), {status: 413, code: 'BODY_TOO_LARGE'})); req.destroy(); }
+        if ((size += c.length) > limit) { reject(Object.assign(new Error('请求正文过大'), {status: 413, code: 'BODY_TOO_LARGE'})); req.destroy(); }
         else chunks.push(c);
       });
       req.on('end', () => resolve(Buffer.concat(chunks)));
@@ -222,10 +224,17 @@ function createPanelServer(options = {}) {
     for (const acc of accounts.list() || []) {
       if (acc?.providerId && !providerMap.has(acc.providerId)) providerMap.set(acc.providerId, acc.displayName || acc.providerId);
     }
+    const installed = options.pluginsDir
+      ? installedPluginsInDir(options.pluginsDir).map(({id, displayName, fileName, size, updatedAt}) => ({id, displayName, fileName, size, updatedAt}))
+      : [];
+    for (const item of installed) {
+      if (!providerMap.has(item.id)) providerMap.set(item.id, item.displayName || item.id);
+    }
     return {
       revision: base.revision || 0, clients: [...byClient.values()],
       providers: [...providerMap.keys()],
       providerOptions: [...providerMap.entries()].map(([id, displayName]) => ({id, displayName})),
+      installedPlugins: installed,
       slotAccounts: slotAccounts.getAll(),
       pluginsDir: options.pluginsDir || null,
     };
@@ -310,6 +319,37 @@ function createPanelServer(options = {}) {
       }
       await options.onOpenPluginsDir();
       return ok(res, {opened: true, path: options.pluginsDir});
+    }
+    if (m === 'POST' && r === '/panel/v1/plugins/install') {
+      if (!options.pluginsDir && typeof options.onInstallPlugin !== 'function') {
+        return fail(res, 501, 'UNSUPPORTED', '当前运行模式不支持直接上传插件');
+      }
+      const body = await jsonBody(req, PLUGIN_UPLOAD_LIMIT);
+      const list = Array.isArray(body.files)
+        ? body.files
+        : (typeof body.content === 'string' ? [{fileName: body.fileName || 'plugin.js', content: body.content}] : []);
+      if (!list.length) return fail(res, 422, 'BAD_PLUGIN', '请选择或拖入至少一个 .js 插件文件');
+      if (list.length > 10) return fail(res, 422, 'BAD_PLUGIN', '单次最多上传 10 个插件文件');
+      const installer = typeof options.onInstallPlugin === 'function'
+        ? options.onInstallPlugin
+        : (item) => installPluginBuffer(options.pluginsDir, item);
+      const installed = [];
+      for (const item of list) {
+        if (!item || typeof item.content !== 'string') return fail(res, 422, 'BAD_PLUGIN', '插件文件内容无效');
+        try {
+          const saved = await installer({fileName: typeof item.fileName === 'string' ? item.fileName : 'plugin.js', content: item.content});
+          installed.push({
+            id: saved.id, displayName: saved.displayName, fileName: saved.fileName,
+            replaced: Boolean(saved.replaced), previousFileName: saved.previousFileName || null,
+            size: saved.size || 0, hostReloaded: Boolean(saved.hostReloaded),
+            gatewayReloaded: Boolean(saved.gatewayReloaded), needsGatewayRestart: Boolean(saved.needsGatewayRestart),
+          });
+          note({kind: 'plugin_install', id: saved.id, replaced: Boolean(saved.replaced)});
+        } catch (err) {
+          return fail(res, 422, err.code || 'PLUGIN_INVALID', (item.fileName ? item.fileName + '：' : '') + (err.message || '插件校验失败'));
+        }
+      }
+      return ok(res, {installed, bindings: bindingsView()});
     }
     if (m === 'GET' && r === '/panel/v1/audio') return ok(res, audioSettings.get());
     if (m === 'PUT' && r === '/panel/v1/audio') {
