@@ -227,7 +227,14 @@ test('SoundCloud artwork proxy handles -large/-t500x500 rewriting and 500-track 
 test('SoundCloud numeric IDs persist in sharedDir across gateway restarts without audioDir', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-sc-persist-'));
   const stateDir = path.join(dir, 'state');
-  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  let srv1 = null, srv2 = null, s1 = null, s2 = null;
+  t.after(async () => {
+    if (srv1) await new Promise((r) => { srv1.close(r); srv1.closeAllConnections?.(); });
+    if (srv2) await new Promise((r) => { srv2.close(r); srv2.closeAllConnections?.(); });
+    s1?.close();
+    s2?.close();
+    fs.rmSync(dir, {recursive: true, force: true});
+  });
 
   const makeProvider = () => ({
     searchTracks: () => ({items: [{id: 'track-raw-99', title: 'Persist Me', artists: [{id: 'ar1', name: 'DJ'}], durationMs: 180000}], total: 1}),
@@ -238,23 +245,21 @@ test('SoundCloud numeric IDs persist in sharedDir across gateway restarts withou
     resolvePlayback: () => ({url: 'http://127.0.0.1:1/unused.mp3', mimeType: 'audio/mpeg', format: 'mp3', bitrate: 320000}),
   });
 
-  const s1 = createServices('serato', {stateDir, providers: {amber: makeProvider()}});
-  const srv1 = http.createServer(createSoundCloudGateway({services: s1, providerName: 'amber'}));
+  s1 = createServices('serato', {stateDir, providers: {amber: makeProvider()}});
+  srv1 = http.createServer(createSoundCloudGateway({services: s1, providerName: 'amber'}));
   await new Promise((r) => srv1.listen(0, '127.0.0.1', r));
   const search = await req('http://127.0.0.1:' + srv1.address().port + '/v2/search/tracks?q=p');
   const numericId = search.body.collection[0].id;
   await new Promise((r) => setTimeout(r, 220));
   await new Promise((r) => { srv1.close(r); srv1.closeAllConnections?.(); });
+  srv1 = null;
   s1.close();
-  assert.equal(fs.existsSync(path.join(s1.sharedDir, 'sc-ids-amber.json')), true);
+  s1 = null;
+  assert.equal(fs.existsSync(path.join(dir, 'state', 'shared', 'sc-ids-amber.json')), true);
 
-  const s2 = createServices('serato', {stateDir, providers: {amber: makeProvider()}});
-  const srv2 = http.createServer(createSoundCloudGateway({services: s2, providerName: 'amber'}));
+  s2 = createServices('serato', {stateDir, providers: {amber: makeProvider()}});
+  srv2 = http.createServer(createSoundCloudGateway({services: s2, providerName: 'amber'}));
   await new Promise((r) => srv2.listen(0, '127.0.0.1', r));
-  t.after(async () => {
-    await new Promise((r) => { srv2.close(r); srv2.closeAllConnections?.(); });
-    s2.close();
-  });
   const play = await req('http://127.0.0.1:' + srv2.address().port + '/tracks/soundcloud:tracks:' + numericId + '/play', {headers: {'User-Agent': 'djay Pro/6.0'}});
   assert.equal(play.status, 200);
   assert.equal(play.body.track.id, numericId);

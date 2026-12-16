@@ -327,7 +327,14 @@ test('editorial UUID playlists map uniquely to curatedPlaylistIds and return 404
 test('TIDAL startup shapes (wrapped playlistsAndFavoritePlaylists, favorites/ids, v2 folders, 31-bit IDs) & generic SQLite persistence', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-tidal-gen-'));
   const stateDir = path.join(dir, 'state'), sharedDir = path.join(dir, 'shared');
-  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  let srv1 = null, srv2 = null, s1 = null, s2 = null;
+  t.after(async () => {
+    if (srv1) await new Promise((r) => { srv1.close(r); srv1.closeAllConnections?.(); });
+    if (srv2) await new Promise((r) => { srv2.close(r); srv2.closeAllConnections?.(); });
+    s1?.close();
+    s2?.close();
+    fs.rmSync(dir, {recursive: true, force: true});
+  });
   const makeProv = (ids) => ({
     searchTracks: () => ({items: ids.map((id) => makeTrack(id, {album: {id: '3000000000', title: 'Big', cover: 'https://img.example/a.jpg'}})), total: ids.length}),
     searchPlaylists: () => ({items: [{provider: 'amber', id: 'pl-s', title: 'Search PL', trackCount: 1, creator: {id: '3999999999', name: 'BigC'}}], total: 1}),
@@ -337,9 +344,9 @@ test('TIDAL startup shapes (wrapped playlistsAndFavoritePlaylists, favorites/ids
   });
 
   // 1) generic host persists SQLite track IDs across restarts even when load order flips
-  const s1 = createServices('generic', {stateDir, sharedDir, providers: {amber: makeProv(['186016', '9001'])}});
+  s1 = createServices('generic', {stateDir, sharedDir, providers: {amber: makeProv(['186016', '9001'])}});
   s1.accounts.saveProvider('amber', {uid: '42', cookie: 'session=ok'});
-  const srv1 = http.createServer(createTidalGateway({services: s1, providerName: 'amber', audioDir: path.join(dir, 'a1')}));
+  srv1 = http.createServer(createTidalGateway({services: s1, providerName: 'amber', audioDir: path.join(dir, 'a1')}));
   await new Promise((r) => srv1.listen(0, '127.0.0.1', r));
   const base1 = 'http://127.0.0.1:' + srv1.address().port;
   const firstSearch = await req(base1 + '/v1/search/tracks?query=x');
@@ -368,13 +375,14 @@ test('TIDAL startup shapes (wrapped playlistsAndFavoritePlaylists, favorites/ids
   assert.equal(plSearch.body.items[0].creator.type, 'USER');
 
   await new Promise((r) => { srv1.close(r); srv1.closeAllConnections?.(); });
+  srv1 = null;
   s1.close();
+  s1 = null;
 
   // 2) Restart with reversed order -> id186 still maps to 186016, never 9001
-  const s2 = createServices('generic', {stateDir, sharedDir, providers: {amber: makeProv(['9001', '186016'])}});
-  const srv2 = http.createServer(createTidalGateway({services: s2, providerName: 'amber', audioDir: path.join(dir, 'a2')}));
+  s2 = createServices('generic', {stateDir, sharedDir, providers: {amber: makeProv(['9001', '186016'])}});
+  srv2 = http.createServer(createTidalGateway({services: s2, providerName: 'amber', audioDir: path.join(dir, 'a2')}));
   await new Promise((r) => srv2.listen(0, '127.0.0.1', r));
-  t.after(async () => { await new Promise((r) => { srv2.close(r); srv2.closeAllConnections?.(); }); s2.close(); });
   const secondSearch = await req('http://127.0.0.1:' + srv2.address().port + '/v1/search/tracks?query=x');
   assert.equal(secondSearch.body.items.find((x) => x.title === 'Song 186016').id, id186);
 });
