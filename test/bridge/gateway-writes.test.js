@@ -118,10 +118,25 @@ test('TIDAL gateway playlist CRUD, permission 403, unauthenticated 401, and owne
   assert.equal((await req(base + '/v1/playlists/' + id + '/items/0', {method: 'DELETE'})).status, 200);
   assert.equal((await req(base + '/v1/playlists/' + id, {method: 'DELETE'})).status, 200);
 
-  // Track like & favoritePlaylist unsupported 501
+  // Track like (path + form body) & favoritePlaylist unsupported 501
   assert.equal((await req(base + '/v1/favorites/tracks/' + track.id, {method: 'POST'})).status, 200);
   assert.equal(lib.likes.get('t1'), true);
+  assert.equal((await req(base + '/v1/users/1/favorites/tracks', {
+    method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: 'trackIds=' + track.id,
+  })).status, 200);
   assert.equal((await req(base + '/v1/favorites/playlists/pl_amber:p1', {method: 'POST'})).status, 501);
+
+  // TIDAL v2 create-playlist via query params + form comma-separated trackIds + multi-index delete
+  const v2Pl = await req(base + '/v2/my-collection/playlists/folders/create-playlist?name=V2%20Set', {method: 'POST'});
+  assert.equal(v2Pl.status, 200);
+  assert.equal(v2Pl.body.itemType, 'PLAYLIST');
+  const v2Uuid = v2Pl.body.data.uuid;
+  const addCsv = await req(base + '/v1/playlists/' + v2Uuid + '/items', {
+    method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: 'trackIds=' + track.id + ',' + track.id,
+  });
+  assert.equal(addCsv.status, 200);
+  const delMulti = await req(base + '/v1/playlists/' + v2Uuid + '/items/0', {method: 'DELETE'});
+  assert.equal(delMulti.status, 200);
 });
 
 test('SoundCloud gateway playlist CRUD, likes, and malformed upstream write guards', async (t) => {
@@ -143,11 +158,30 @@ test('SoundCloud gateway playlist CRUD, likes, and malformed upstream write guar
 
   const created = await req(base + '/v2/playlists', {method: 'POST', body: JSON.stringify({title: 'SC Set'})});
   assert.equal(created.status, 201);
+  assert.equal(created.body.kind, 'playlist');
+  assert.match(created.body.urn, /^soundcloud:playlists:\d+$/);
   const trackNum = (await req(base + '/v2/search/tracks?q=x')).body.collection[0].id;
   assert.equal((await req(base + '/v2/playlists/' + created.body.id + '/tracks', {method: 'POST', body: JSON.stringify({track_ids: [trackNum]})})).status, 200);
   assert.equal((await req(base + '/v2/playlists/' + created.body.id + '/tracks/' + trackNum, {method: 'DELETE'})).status, 200);
   assert.equal((await req(base + '/v2/likes/tracks/' + trackNum, {method: 'PUT'})).status, 200);
+
+  // djay Pro nested SoundCloud CRUD: POST {playlist: {title, tracks}} + PUT {playlist: {title, tracks}} diff sync
+  const nested = await req(base + '/playlists', {
+    method: 'POST',
+    body: JSON.stringify({playlist: {title: 'djay Set', tracks: [{urn: 'soundcloud:tracks:' + trackNum}]}}),
+  });
+  assert.equal(nested.status, 201);
+  assert.equal(nested.body.tracks.length, 1);
+  const updated = await req(base + '/playlists/' + nested.body.urn, {
+    method: 'PUT',
+    body: JSON.stringify({playlist: {title: 'djay Set Renamed', tracks: []}}),
+  });
+  assert.equal(updated.status, 200);
+  assert.equal(updated.body.title, 'djay Set Renamed');
+  assert.equal(updated.body.tracks.length, 0);
+
   assert.equal((await req(base + '/v2/playlists/' + created.body.id, {method: 'DELETE'})).status, 200);
+  assert.equal((await req(base + '/v2/playlists/' + nested.body.id, {method: 'DELETE'})).status, 200);
 });
 
 test('capabilitiesOf accurately reports write methods', () => {

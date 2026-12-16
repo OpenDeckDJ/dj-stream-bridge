@@ -478,18 +478,21 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
     res.end();
   }
 
-  async function dispatchWrite(req, res, p) {
+  async function dispatchWrite(req, res, p, q) {
     const createRoute = /^\/users\/[^/]+\/playlists$/.exec(p);
+    const v2CreateRoute = p === '/my-collection/playlists/folders/create-playlist';
     const playlistRoute = /^\/playlists\/([^/]+)$/.exec(p);
     const itemsRoute = /^\/playlists\/([^/]+)\/items$/.exec(p);
     const itemRoute = /^\/playlists\/([^/]+)\/items\/([^/]+)$/.exec(p);
-    const favoriteTrack = /^\/(?:favorites\/tracks|users\/[^/]+\/favorites\/tracks)\/([^/]+)$/.exec(p);
+    const favoriteTrack = /^\/(?:favorites\/tracks|users\/[^/]+\/favorites\/tracks)(?:\/([^/]+))?$/.exec(p);
     const favoritePlaylist = /^\/(?:favorites\/playlists|users\/[^/]+\/favorites\/playlists)\/([^/]+)$/.exec(p);
-    if (!createRoute && !playlistRoute && !itemsRoute && !itemRoute && !favoriteTrack && !favoritePlaylist) return false;
+    if (!createRoute && !v2CreateRoute && !playlistRoute && !itemsRoute && !itemRoute && !favoriteTrack && !favoritePlaylist) return false;
     try {
       await gw.requireWriter();
       const body = await readJsonBody(req, {formFallback: true});
-      const title = body.title || body.name;
+      const title = body.title || body.name || q?.get('name') || q?.get('title');
+      const parseTrackIds = (raw) => (Array.isArray(raw) ? raw.map((v) => String(v).trim()).filter(Boolean)
+        : (typeof raw === 'string' && raw.trim() ? raw.split(',').map((s) => s.trim()).filter(Boolean) : []));
       const base = {
         provider, cache: libraryCache, catalog, providerName: primary,
         accountRevision: gw.accountRevision(), resolveTrackId: (v) => catalog.resolveTrackId(v), log,
@@ -498,12 +501,23 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
       const rawPid = (id) => (id.startsWith(primary + ':') ? id.slice(primary.length + 1) : id);
       if (favoritePlaylist) { await run(() => commitCatalogWrite({...base, op: 'favoritePlaylist'})); return json(res, 200, {status: 'ok'}), true; }
       if (favoriteTrack) {
-        await run(() => commitCatalogWrite({...base, op: 'like', trackId: decodeURIComponent(favoriteTrack[1]), liked: req.method !== 'DELETE'}));
+        const list = favoriteTrack[1]
+          ? [decodeURIComponent(favoriteTrack[1])]
+          : parseTrackIds(body.trackIds ?? body.trackId ?? q?.get('trackIds') ?? q?.get('trackId'));
+        if (!list.length) return json(res, 400, {error: '缺少曲目 ID', code: 'invalid_argument'}), true;
+        for (const tid of list) {
+          await run(() => commitCatalogWrite({...base, op: 'like', trackId: tid, liked: req.method !== 'DELETE'}));
+        }
         return json(res, 200, {status: 'ok'}), true;
       }
-      if (createRoute && req.method === 'POST') {
+      if ((createRoute || v2CreateRoute) && (req.method === 'POST' || req.method === 'PUT')) {
         const created = await run(() => commitCatalogWrite({...base, op: 'create', name: title}));
-        return json(res, 201, playlistBody(await readCreatedPlaylist(created.id))), true;
+        const pl = playlistBody(await readCreatedPlaylist(created.id));
+        if (v2CreateRoute) {
+          const ts = '2024-01-01T00:00:00.000Z';
+          return json(res, 200, {id: pl.uuid, itemType: 'PLAYLIST', addedAt: ts, lastModifiedAt: ts, name: pl.title, parent: null, data: pl}), true;
+        }
+        return json(res, 201, pl), true;
       }
       if (playlistRoute) {
         const id = stripPlaylistPrefix(decodeURIComponent(playlistRoute[1])), pid = rawPid(id);
@@ -518,14 +532,28 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
       }
       if (itemsRoute && req.method === 'POST') {
         const id = stripPlaylistPrefix(decodeURIComponent(itemsRoute[1]));
-        const trackIds = Array.isArray(body.trackIds) ? body.trackIds : (body.trackId ? [body.trackId] : []);
+        const trackIds = parseTrackIds(body.trackIds ?? body.trackId ?? q?.get('trackIds') ?? q?.get('trackId'));
         const r = await run(() => commitCatalogWrite({...base, op: 'add', playlistId: rawPid(id), catalogPlaylistId: id, trackIds}));
         return json(res, 200, {version: Date.now(), itemIds: [], totalNumberOfItems: Number.isFinite(r.count) ? r.count : null, changed: Number.isFinite(r.added) ? r.added : null}), true;
       }
       if (itemRoute && req.method === 'DELETE') {
         const id = stripPlaylistPrefix(decodeURIComponent(itemRoute[1])), ref = decodeURIComponent(itemRoute[2]);
-        const r = await run(() => commitCatalogWrite({...base, op: 'remove', playlistId: rawPid(id), catalogPlaylistId: id, ...(/^\d+$/.test(ref) ? {position: Number(ref)} : {trackId: ref})}));
-        return json(res, 200, {totalNumberOfItems: Number.isFinite(r.count) ? r.count : null, changed: Number.isFinite(r.removed) ? r.removed : null}), true;
+        const parts = ref.split(',').map((s) => s.trim()).filter(Boolean);
+        const allPositions = parts.length > 0 && parts.every((s) => /^\d+$/.test(s));
+        let last = null, totalRemoved = 0;
+        if (allPositions) {
+          const sorted = [...new Set(parts.map(Number))].sort((a, b) => b - a);
+          for (const position of sorted) {
+            last = await run(() => commitCatalogWrite({...base, op: 'remove', playlistId: rawPid(id), catalogPlaylistId: id, position}));
+            if (Number.isFinite(last?.removed)) totalRemoved += last.removed;
+          }
+        } else {
+          for (const trackId of parts) {
+            last = await run(() => commitCatalogWrite({...base, op: 'remove', playlistId: rawPid(id), catalogPlaylistId: id, trackId}));
+            if (Number.isFinite(last?.removed)) totalRemoved += last.removed;
+          }
+        }
+        return json(res, 200, {totalNumberOfItems: Number.isFinite(last?.count) ? last.count : null, changed: totalRemoved || (Number.isFinite(last?.removed) ? last.removed : null)}), true;
       }
       return json(res, 405, {error: '不支持该请求方法', code: 'method_not_allowed'}), true;
     } catch (error) {
@@ -637,7 +665,10 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
     }
 
     if (p === '/favorites/tracks' || /^\/users\/[^/]+\/favorites\/tracks$/.test(p)) {
-      if (!readOnly) return json(res, 501, {error: '当前曲库不支持该功能', code: 'unsupported'});
+      if (!readOnly) {
+        if (await dispatchWrite(req, res, p, q)) return;
+        return json(res, 501, {error: '当前曲库不支持该功能', code: 'unsupported'});
+      }
       const uid = gw.accountUid();
       if (!uid) return json(res, 401, {error: '未登录', code: 'login_required'});
       if (typeof catalog.likedTracks !== 'function') return json(res, 501, {error: '当前曲库不支持该功能', code: 'unsupported'});
@@ -651,7 +682,10 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
       return json(res, 200, {TRACK: [], ALBUM: [], ARTIST: [], PLAYLIST: [], VIDEO: [], MIX: []});
     }
     if (/^\/my-collection\/playlists\/folders(?:\/|$)/.test(p)) {
-      if (!readOnly) return json(res, 501, {error: '当前曲库不支持该功能', code: 'unsupported'});
+      if (!readOnly) {
+        if (await dispatchWrite(req, res, p, q)) return;
+        return json(res, 501, {error: '当前曲库不支持该功能', code: 'unsupported'});
+      }
       try {
         const uid = gw.accountUid();
         if (!uid) throw Object.assign(new Error('未登录'), {code: 'LOGIN_REQUIRED'});
@@ -703,7 +737,7 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
       return json(res, 200, result);
     }
 
-    if (!readOnly && await dispatchWrite(req, res, p)) return;
+    if (!readOnly && await dispatchWrite(req, res, p, q)) return;
 
     if (/^\/users\/[^/]+\/playlistsAndFavoritePlaylists$/.test(p)) {
       if (!readOnly) return json(res, 501, {error: '当前曲库不支持该功能', code: 'unsupported'});

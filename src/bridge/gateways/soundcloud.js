@@ -499,6 +499,22 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     return sendAudio(source, req, res, source.mimeType ? {contentType: source.mimeType} : {});
   }
 
+  function extractTrackRefs(value) {
+    if (typeof value === 'string') return value.split(',').map((s) => s.trim()).filter(Boolean);
+    if (!Array.isArray(value)) return [];
+    const out = [];
+    for (const item of value) {
+      if (item == null) continue;
+      if (typeof item === 'object') {
+        const ref = item.urn ?? item.id ?? item.track_id ?? item.trackId;
+        if (ref != null && String(ref).trim()) out.push(String(ref).trim());
+      } else if (String(item).trim()) {
+        out.push(String(item).trim());
+      }
+    }
+    return out;
+  }
+
   async function dispatchLibraryWrite(req, res, p) {
     if (req.method === 'GET' || req.method === 'HEAD') return false;
     const createPath = p === '/playlists' || p === '/me/playlists' || p === '/users/me/playlists' || /^\/users\/[^/]+\/playlists$/.test(p);
@@ -510,7 +526,8 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     if (!createPath && !playlistOne && !playlistTracks && !likeTrack && !likePlaylist && !library) return false;
     try {
       await gw.requireWriter();
-      const body = await readJsonBody(req);
+      const body = await readJsonBody(req, {formFallback: true});
+      const plBody = body.playlist && typeof body.playlist === 'object' ? body.playlist : body;
       const base = {
         provider, cache: libraryCache, catalog, providerName: primary,
         accountRevision: gw.accountRevision(), resolveTrackId: resolveClientTrack, log,
@@ -519,13 +536,58 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       if (likePlaylist || (library && !createPath)) { await run(() => commitCatalogWrite({...base, op: 'favoritePlaylist'})); return json(res, 200, {status: 'ok'}), true; }
       if (likeTrack) { await run(() => commitCatalogWrite({...base, op: 'like', trackId: decodeURIComponent(likeTrack[1]), liked: req.method !== 'DELETE'})); return json(res, 200, {status: 'ok'}), true; }
       if (createPath && req.method === 'POST') {
-        const created = await run(() => commitCatalogWrite({...base, op: 'create', name: body.title || body.name}));
-        return json(res, 201, {id: created.id, title: created.title, track_count: created.trackCount != null ? created.trackCount : null}), true;
+        const title = plBody.title || plBody.name || body.title || body.name;
+        const created = await run(() => commitCatalogWrite({...base, op: 'create', name: title}));
+        const initialRefs = extractTrackRefs(plBody.tracks ?? body.track_ids ?? body.trackIds);
+        if (initialRefs.length) {
+          await run(() => commitCatalogWrite({...base, op: 'add', playlistId: String(created.id), trackIds: initialRefs}));
+        }
+        let tracks = [];
+        try { tracks = (await run(() => catalog.playlistTracks(String(created.id), {limit: 500, offset: 0})))?.items || []; } catch {}
+        return json(res, 201, playlistBody({...created, trackCount: tracks.length || created.trackCount || 0}, tracks)), true;
       }
       if (playlistOne && (req.method === 'PUT' || req.method === 'PATCH')) {
         const id = rawId(parseRef(playlistOne[1]).id, 'playlist');
-        const updated = await run(() => commitCatalogWrite({...base, op: 'update', playlistId: id, name: body.title || body.name}));
-        return json(res, 200, {id, title: updated?.title || updated?.name || body.title || body.name}), true;
+        const newTitle = plBody.title ?? plBody.name ?? body.title ?? body.name;
+        const rawTracksField = plBody.tracks !== undefined ? plBody.tracks : body.tracks;
+        const hasTracks = Array.isArray(rawTracksField);
+        let updated = null;
+        if (newTitle != null && String(newTitle).trim()) {
+          updated = await run(() => commitCatalogWrite({...base, op: 'update', playlistId: id, name: String(newTitle)}));
+        }
+        if (hasTracks) {
+          const curPage = await run(() => catalog.playlistTracks(id, {limit: 500, offset: 0}));
+          const curRaw = (curPage?.items || []).map((t) => String(t.id));
+          const curSet = new Set(curRaw);
+          const wantedRefs = extractTrackRefs(rawTracksField);
+          const wantedRaw = [];
+          const wantedSet = new Set();
+          for (const ref of wantedRefs) {
+            const r = resolveClientTrack(ref);
+            if (!wantedSet.has(r)) { wantedSet.add(r); wantedRaw.push(r); }
+          }
+          const toAdd = wantedRaw.filter((r) => !curSet.has(r));
+          const toRemove = curRaw.filter((r) => !wantedSet.has(r));
+          if (toAdd.length) {
+            await run(() => commitCatalogWrite({...base, op: 'add', playlistId: id, trackIds: toAdd.map((r) => String(numericId(r, 'track')))}));
+          }
+          for (const r of toRemove) {
+            await run(() => commitCatalogWrite({...base, op: 'remove', playlistId: id, trackId: String(numericId(r, 'track'))}));
+          }
+        }
+        if (!updated && !hasTracks) {
+          updated = await run(() => commitCatalogWrite({...base, op: 'update', playlistId: id, name: newTitle}));
+        }
+        let meta = updated || {id, title: newTitle || ''}, items = [];
+        try {
+          const [m, pg] = await Promise.all([
+            run(() => catalog.playlist(id)),
+            run(() => catalog.playlistTracks(id, {limit: 500, offset: 0})),
+          ]);
+          if (m) meta = m;
+          items = pg?.items || [];
+        } catch {}
+        return json(res, 200, playlistBody(meta, items)), true;
       }
       if (playlistOne && req.method === 'DELETE') {
         const id = rawId(parseRef(playlistOne[1]).id, 'playlist');
@@ -534,8 +596,8 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       }
       if (playlistTracks && req.method === 'POST') {
         const id = rawId(parseRef(playlistTracks[1]).id, 'playlist');
-        const list = Array.isArray(body.track_ids) ? body.track_ids : (Array.isArray(body.trackIds) ? body.trackIds : []);
-        const r = await run(() => commitCatalogWrite({...base, op: 'add', playlistId: id, trackIds: list.map(String)}));
+        const list = extractTrackRefs(body.track_ids ?? body.trackIds ?? plBody.tracks);
+        const r = await run(() => commitCatalogWrite({...base, op: 'add', playlistId: id, trackIds: list}));
         return json(res, 200, {id, changed: Number.isFinite(r.added) ? r.added : null}), true;
       }
       if (playlistTracks && req.method === 'DELETE' && playlistTracks[2]) {
@@ -713,7 +775,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
         }
         const [row, page] = await Promise.all([
           gw.cachedRead('playlist', raw, 1, 0, 'meta', () => gw.runWithPlaylistOwner(raw, () => catalog.playlist(raw)), sig),
-          gw.cachedPlaylistWindow(raw, 100, 0, sig, {withAccount: true}),
+          gw.cachedPlaylistWindow(raw, 500, 0, sig, {withAccount: true}),
         ]);
         return json(res, 200, playlistBody(row, page.items));
       } catch (error) {
