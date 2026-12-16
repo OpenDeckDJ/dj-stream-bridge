@@ -29,6 +29,28 @@ function rollback(hosts, receipt) {
   const original = fs.readFileSync(target);
   const result = rollbackContents(original, fs.readFileSync(receipt));
   if (!result.removed) return 0;
+  if (process.platform === 'win32') {
+    if (!original.equals(fs.readFileSync(target))) throw new Error('hosts 已被其他程序修改，请重新执行关闭操作');
+    try {
+      fs.writeFileSync(target, result.contents);
+      return result.removed;
+    } catch {}
+    const os = require('node:os');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-hosts-rb-'));
+    const staged = path.join(dir, 'hosts');
+    try {
+      fs.writeFileSync(staged, result.contents, {mode: 0o644});
+      const ps = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+      const sEsc = staged.replace(/'/g, "''"), tEsc = target.replace(/'/g, "''");
+      const cmd = `$ErrorActionPreference='Stop'; $it=Get-Item -LiteralPath '${tEsc}' -Force -ErrorAction SilentlyContinue; if($it -and $it.IsReadOnly){$it.IsReadOnly=$false}; [IO.File]::WriteAllBytes('${tEsc}',[IO.File]::ReadAllBytes('${sEsc}'))`;
+      const encoded = Buffer.from(cmd, 'utf16le').toString('base64');
+      const elevate = `$p = Start-Process -FilePath '${ps.replace(/'/g, "''")}' -Verb RunAs -PassThru -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','${encoded}'; if ($p.ExitCode -ne 0) { exit $p.ExitCode }`;
+      execFileSync(ps, ['-NoProfile', '-NonInteractive', '-Command', elevate], {windowsHide: true});
+      return result.removed;
+    } finally {
+      fs.rmSync(dir, {recursive: true, force: true});
+    }
+  }
   const dir = fs.mkdtempSync(path.join(path.dirname(target), '.dj-hosts-'));
   const staged = path.join(dir, 'hosts');
   try {
@@ -37,11 +59,6 @@ function rollback(hosts, receipt) {
     if (!original.equals(fs.readFileSync(target))) throw new Error('hosts 已被其他程序修改，请重新执行关闭操作');
     if (process.platform === 'darwin') {
       fs.renameSync(staged, target);
-    } else if (process.platform === 'win32') {
-      const ps = path.join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe');
-      execFileSync(ps, ['-NoProfile', '-NonInteractive', '-Command',
-        "$ErrorActionPreference='Stop'; [IO.File]::Replace($env:DJ_STAGE,$env:DJ_TARGET,[System.Management.Automation.Language.NullString]::Value)"],
-      {env: {...process.env, DJ_STAGE: staged, DJ_TARGET: target}, windowsHide: true});
     } else {
       throw new Error('hosts 回滚支持 macOS 和 Windows');
     }

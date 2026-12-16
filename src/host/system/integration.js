@@ -103,40 +103,48 @@ const parseDomains = (list, envValue) => [...new Set([
 ].map((i) => String(i || '').trim().toLowerCase()).filter((i) => /^[a-z0-9.-]+$/.test(i)))];
 
 async function replaceWindowsFile(staged, target) {
-  const script = "$ErrorActionPreference='Stop'; [IO.File]::Replace($env:DJ_STAGE,$env:DJ_TARGET,[System.Management.Automation.Language.NullString]::Value)";
+  const bytes = await fsp.readFile(staged);
   try {
-    await execFileAsync(winPs(), ['-NoProfile', '-NonInteractive', '-Command', script],
-      {env: {...process.env, DJ_STAGE: staged, DJ_TARGET: target}, windowsHide: true, timeout: 15000});
-  } catch (e) {
-    if (!/EACCES|EPERM|Unauthorized|denied/i.test(String(e.code || '') + ' ' + String(e.message || ''))) throw e;
-    const escapedStaged = staged.replace(/'/g, "''");
-    const escapedTarget = target.replace(/'/g, "''");
-    const inner = `$ErrorActionPreference='Stop'; try { [IO.File]::Replace('${escapedStaged}','${escapedTarget}',[System.Management.Automation.Language.NullString]::Value) } catch { [IO.File]::Copy('${escapedStaged}','${escapedTarget}',$true) }; ipconfig /flushdns | Out-Null`;
-    const encoded = Buffer.from(inner, 'utf16le').toString('base64');
-    const elevate = `$p = Start-Process -FilePath '${winPs().replace(/'/g, "''")}' -Verb RunAs -PassThru -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','${encoded}'; if ($p.ExitCode -ne 0) { exit $p.ExitCode }`;
-    await execFileAsync(winPs(), ['-NoProfile', '-NonInteractive', '-Command', elevate], {windowsHide: true, timeout: 180000});
-  }
+    await fsp.mkdir(path.dirname(target), {recursive: true});
+    await fsp.writeFile(target, bytes);
+    return;
+  } catch {}
+  const escapedStaged = staged.replace(/'/g, "''");
+  const escapedTarget = target.replace(/'/g, "''");
+  const writeCmd = [
+    "$ErrorActionPreference='Stop'",
+    `$s='${escapedStaged}'; $t='${escapedTarget}'`,
+    '$dir=[IO.Path]::GetDirectoryName($t); if($dir -and -not (Test-Path -LiteralPath $dir)){[IO.Directory]::CreateDirectory($dir)|Out-Null}',
+    '$it=Get-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue; if($it -and $it.IsReadOnly){$it.IsReadOnly=$false}',
+    '[IO.File]::WriteAllBytes($t,[IO.File]::ReadAllBytes($s))',
+    'ipconfig /flushdns | Out-Null',
+  ].join('; ');
+  const encoded = Buffer.from(writeCmd, 'utf16le').toString('base64');
+  const elevate = `$p = Start-Process -FilePath '${winPs().replace(/'/g, "''")}' -Verb RunAs -PassThru -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','${encoded}'; if ($p.ExitCode -ne 0) { exit $p.ExitCode }`;
+  await execFileAsync(winPs(), ['-NoProfile', '-NonInteractive', '-Command', elevate], {windowsHide: true, timeout: 180000});
 }
 
 async function applyWindowsHosts(hostsFile, markerFile, domains) {
   const session = crypto.randomUUID();
   const lines = domains.flatMap((h) => [`127.0.0.1 ${h} # dj-music-bridge ${session}`, `::1 ${h} # dj-music-bridge ${session}`]);
-  const target = fs.realpathSync(hostsFile), original = await fsp.readFile(target);
-  const eol = original.includes(Buffer.from('\r\n')) ? '\r\n' : '\n';
+  const target = fs.existsSync(hostsFile) ? fs.realpathSync(hostsFile) : hostsFile;
+  const original = fs.existsSync(target) ? await fsp.readFile(target) : Buffer.alloc(0);
+  const eol = original.includes(Buffer.from('\r\n')) || original.length === 0 ? '\r\n' : '\n';
   const lead = original.length > 0 && original[original.length - 1] !== 0x0a ? eol : '';
   const next = Buffer.concat([original, Buffer.from(lead + lines.join(eol) + eol, 'latin1')]);
   await fsp.mkdir(path.dirname(markerFile), {recursive: true});
   await fsp.writeFile(markerFile, [session, ...lines].join('\n') + '\n', {mode: 0o600});
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-hosts-')), staged = path.join(dir, 'hosts');
   try {
-    await fsp.writeFile(staged, next, {mode: 0o600});
+    await fsp.writeFile(staged, next, {mode: 0o644});
     await replaceWindowsFile(staged, target);
     await execFileAsync('ipconfig', ['/flushdns'], {windowsHide: true, timeout: 5000}).catch(() => {});
     return session;
   } catch (e) {
     await fsp.rm(markerFile, {force: true}).catch(() => {});
-    if (/EACCES|EPERM|Unauthorized|denied|canceled|cancelled/i.test(String(e.code || '') + ' ' + String(e.message || ''))) {
-      throw Object.assign(new Error('需要管理员权限修改 hosts'), {code: 'ELEVATION_REQUIRED'});
+    const msg = String(e.code || '') + ' ' + String(e.stderr || '') + ' ' + String(e.message || '');
+    if (/EACCES|EPERM|Unauthorized|denied|canceled|cancelled|1223|取消|拒绝/i.test(msg)) {
+      throw Object.assign(new Error('需要管理员权限修改 hosts（请在 Windows UAC 弹窗中点击「是」）'), {code: 'ELEVATION_REQUIRED'});
     }
     throw e;
   } finally { fs.rmSync(dir, {recursive: true, force: true}); }
@@ -244,7 +252,7 @@ function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve
   async function systemCaPem() {
     try {
       if (process.platform === 'win32') {
-        const cmd = "$ErrorActionPreference='Stop'; $lines=foreach($c in @(Get-ChildItem -Path Cert:\\CurrentUser\\Root)){'-----BEGIN CERTIFICATE-----'; ([Convert]::ToBase64String($c.RawData,'InsertLineBreaks')); '-----END CERTIFICATE-----'}; $lines -join \"`n\"";
+        const cmd = "$ErrorActionPreference='SilentlyContinue'; $certs=@(Get-ChildItem -Path Cert:\\CurrentUser\\Root) + @(Get-ChildItem -Path Cert:\\LocalMachine\\Root); $lines=foreach($c in $certs){'-----BEGIN CERTIFICATE-----'; ([Convert]::ToBase64String($c.RawData,'InsertLineBreaks')); '-----END CERTIFICATE-----'}; $lines -join \"`n\"";
         return (await execFileAsync(winPs(), ['-NoProfile', '-NonInteractive', '-Command', cmd], {windowsHide: true, timeout: 8000})).stdout;
       }
     } catch {}
@@ -262,6 +270,21 @@ function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve
     }
   }
 
+  async function verifyWinTrust(caBuf) {
+    try {
+      const tp = new crypto.X509Certificate(caBuf).fingerprint.replace(/:/g, '').toUpperCase();
+      const cmd = "$ErrorActionPreference='SilentlyContinue'; $tp=$env:DJ_CA_TP; "
+        + "$hit=@(Get-ChildItem Cert:\\CurrentUser\\Root,Cert:\\LocalMachine\\Root | Where-Object { $_.Thumbprint -eq $tp }); "
+        + "if($hit.Count -gt 0){'TRUSTED'}else{'UNTRUSTED'}";
+      const {stdout} = await execFileAsync(winPs(), ['-NoProfile', '-NonInteractive', '-Command', cmd],
+        {env: {...process.env, DJ_CA_TP: tp}, windowsHide: true, timeout: 8000});
+      const ok = String(stdout || '').trim() === 'TRUSTED';
+      return {trusted: ok, error: ok ? null : 'Windows 根证书存储中未找到此证书'};
+    } catch (e) {
+      return {trusted: false, error: e.message || 'Windows 证书信任验证失败'};
+    }
+  }
+
   async function verifyMaterial(caPem) {
     if (![paths.caCert, paths.caKey, paths.serverCert, paths.serverKey].every((f) => fs.existsSync(f))) return certResult(false, '证书文件不完整');
     const ca = fs.readFileSync(paths.caCert), cert = fs.readFileSync(paths.serverCert), key = fs.readFileSync(paths.serverKey);
@@ -272,6 +295,10 @@ function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve
       const sys = await verifyDarwinTrust(paths.serverCert, 'localhost');
       systemTrusted = chain.authorized === true && sys.trusted === true;
       authorizationError = sys.trusted ? chain.authorizationError : (sys.error || 'CSSMERR_TP_NOT_TRUSTED');
+    } else if (process.platform === 'win32') {
+      const sys = await verifyWinTrust(ca);
+      systemTrusted = chain.authorized === true && sys.trusted === true;
+      authorizationError = sys.trusted ? chain.authorizationError : (sys.error || 'WINDOWS_ROOT_NOT_TRUSTED');
     } else if (caPem) {
       const sys = await probeTls({cert, key, ca: caPem, servername: 'localhost'});
       systemTrusted = sys.authorized === true && sys.fingerprint === fingerprintOf(cert);
@@ -353,7 +380,10 @@ function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve
       } catch {}
       return;
     }
-    if (process.platform === 'win32') return execFileAsync('certutil', ['-user', '-delstore', 'Root', fingerprintOf(fs.readFileSync(certPath)).replace(/:/g, '')], {windowsHide: true, timeout: 180000});
+    if (process.platform === 'win32') {
+      const sha1 = new crypto.X509Certificate(fs.readFileSync(certPath)).fingerprint.replace(/:/g, '');
+      return execFileAsync('certutil', ['-user', '-delstore', 'Root', sha1], {windowsHide: true, timeout: 180000});
+    }
   }
 
   recovery.register('ca', {
@@ -402,7 +432,7 @@ function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve
         if (result.removed) {
           const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-hosts-rb-')), staged = path.join(dir, 'hosts');
           try {
-            await fsp.writeFile(staged, result.contents, {mode: 0o600});
+            await fsp.writeFile(staged, result.contents, {mode: 0o644});
             await replaceWindowsFile(staged, target);
           } finally { fs.rmSync(dir, {recursive: true, force: true}); }
         }
