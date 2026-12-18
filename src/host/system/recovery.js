@@ -107,7 +107,9 @@ function createRecoveryEngine({stateDir, handlers = {}, pid = process.pid, start
     catch { return {schemaVersion: 0, state: 'recovery_required', resources: [], file, corrupt: true}; }
   }
 
-  const listReceipts = () => fs.readdirSync(dir).filter((n) => n.endsWith('.json')).map((n) => readFile(path.join(dir, n))).filter(Boolean);
+  const listReceipts = () => fs.readdirSync(dir).filter((n) => n.endsWith('.json'))
+    .map((n) => readFile(path.join(dir, n))).filter(Boolean)
+    .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
   const view = (r) => { if (!r) return null; const c = {...r, resources: r.resources.map((i) => ({...i}))}; delete c.file; delete c.corrupt; return c; };
 
   async function persist(receipt) {

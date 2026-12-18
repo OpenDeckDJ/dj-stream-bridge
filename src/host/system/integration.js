@@ -528,12 +528,13 @@ function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve
     const before = fs.existsSync(dest) ? {exists: true, fingerprint: hashTree(dest), version: bundleVersion(dest)} : {exists: false, fingerprint: null, version: null};
     if (before.exists && !isPluginOwned(dest)) return {status: 'skipped', code: 'PLUGIN_PROTECTED', message: '已有同名插件，已保留不覆盖'};
     await fsp.mkdir(paths.pluginDir, {recursive: true});
-    const backup = before.exists ? path.join(stateDir, 'plugin-backup') : null;
+    const operationId = crypto.randomUUID();
+    const backup = before.exists ? path.join(stateDir, 'plugin-backup-' + operationId) : null;
     const applied = await recovery.apply({
-      kind: 'plugin', scope: 'installation', ownership: before.exists ? 'modified' : 'created', resourceId: dest, before, backupPath: backup,
+      operationId, kind: 'plugin', scope: 'installation', ownership: before.exists ? 'modified' : 'created', resourceId: dest, before, backupPath: backup,
       expected: {exists: true, fingerprint: hashTree(paths.pluginSource), version: bundleVersion(paths.pluginSource)},
     }, async () => {
-      if (backup) { await fsp.rm(backup, {recursive: true, force: true}); await fsp.cp(dest, backup, {recursive: true}); }
+      if (backup) await fsp.cp(dest, backup, {recursive: true});
       await fsp.cp(paths.pluginSource, dest, {recursive: true, force: true});
     });
     return {status: applied.ok ? 'pass' : 'fail', plugin: pluginStatus(), receipt: applied.receipt?.sessionId};

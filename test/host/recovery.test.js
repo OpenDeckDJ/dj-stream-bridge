@@ -6,6 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const {test} = require('node:test');
 const {createRecoveryEngine} = require('../../src/host/system/recovery');
+const {createPlatformIntegration} = require('../../src/host/system/integration');
 
 function tempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'dj-recovery-'));
@@ -62,6 +63,31 @@ test('原子回执可在临时文件损坏后读取，并按相反顺序恢复',
   assert.equal(fs.existsSync(path.join(dir, 'first')), false);
   assert.equal(fs.existsSync(path.join(dir, 'second')), false);
   assert.equal(engine.receipts()[0].state, 'restored');
+});
+
+test('VirtualDJ 跨启动连续升级保留各版备份，卸载时从最新版本逐级还原', async (t) => {
+  const rootDir = tempDir(), stateDir = path.join(rootDir, 'recovery');
+  t.after(() => fs.rmSync(rootDir, {recursive: true, force: true}));
+  t.mock.method(os, 'homedir', () => rootDir);
+  const base = path.join(rootDir, 'native', 'virtualdj', 'build');
+  const file = process.platform === 'win32' ? path.join(base, 'DJMusicBridge.dll')
+    : path.join(base, 'DJMusicBridge.bundle', 'Contents', 'MacOS', 'DJMusicBridge');
+  fs.mkdirSync(path.dirname(file), {recursive: true});
+  const start = () => createPlatformIntegration({rootDir, stateDir, recovery: createRecoveryEngine({stateDir})});
+  for (const version of ['1.0.0', '1.0.1', '1.0.2']) {
+    fs.writeFileSync(file, version);
+    const installed = await start().installVirtualDJPlugin();
+    assert.equal(installed.status, 'pass');
+    const dir = path.join(stateDir, 'receipts');
+    // 强制文件名按从旧到新排列，避免随机文件名掩盖还原顺序问题。
+    fs.renameSync(path.join(dir, installed.receipt + '.json'), path.join(dir, version + '.json'));
+  }
+  const steps = createRecoveryEngine({stateDir}).receipts().flatMap((r) => r.resources);
+  assert.equal(new Set(steps.filter((s) => s.backupPath).map((s) => s.backupPath)).size, 2);
+  const result = await start().uninstallVirtualDJPlugin();
+  assert.equal(result.status, 'pass');
+  assert.equal(result.report.restored.length, 3);
+  assert.equal(result.plugin.state, 'missing');
 });
 
 test('预存资源和回执之外的文件在恢复时保持原样', async () => {
