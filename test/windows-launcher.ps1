@@ -14,7 +14,11 @@ $start.Environment['LOCALAPPDATA'] = $work
 $start.Environment['BRIDGE_STATE_DIR'] = $work
 [void][IO.Directory]::CreateDirectory("$work/shared")
 $tray = [Test.BridgeTray]::GetShellWindow() -ne [IntPtr]::Zero
-if (!$tray) {
+if ($tray) {
+    # Keep the default browser from creating a profile in the isolated LOCALAPPDATA.
+    Set-Content -LiteralPath "$work/no-open.cjs" -Value "if (process.argv[2] === 'panel') process.argv.push('--no-open');"
+    $start.Environment['NODE_OPTIONS'] = '--require="' + $work + '\no-open.cjs"'
+} else {
     # A service session has no notification area. Drive the same shutdown pipe.
     $start.Arguments = 'panel --no-open'
     $start.Environment['BRIDGE_APP_MODE'] = '1'
