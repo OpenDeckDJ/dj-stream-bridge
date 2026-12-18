@@ -20,3 +20,6 @@ if (process.env.VDJ_SDK_DIR) {
 }
 run('cmake', configureArgs);
 run('cmake', ['--build', 'native/virtualdj/build', '--config', 'Release']);
+if (process.platform === 'darwin') {
+  run('/usr/bin/codesign', ['--force', '--sign', '-', 'native/virtualdj/build/DJMusicBridge.bundle']);
+}

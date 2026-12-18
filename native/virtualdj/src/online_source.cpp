@@ -246,7 +246,7 @@ class BridgeOnlineSource final : public IVdjPluginOnlineSource {
     info->PluginName = "DJ Music Bridge";
     info->Author = "DJ Stream Bridge";
     info->Description = "Local catalog bridge for VirtualDJ";
-    info->Version = "1.0.0";
+    info->Version = "1.0.1";
     info->Bitmap = nullptr;
     info->Flags = 0;
     return S_OK;

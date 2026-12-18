@@ -196,6 +196,21 @@ TrackPage parseTrackPage(const Value& value) {
   return page;
 }
 
+std::vector<Track> readTrackPages(const HttpClient& http, const std::string& path, CancelToken* cancel) {
+  std::vector<Track> all;
+  int offset = 0;
+  for (int page = 0; page < 500; ++page) {
+    const std::string target = path + "&limit=200&offset=" + std::to_string(offset);
+    const Value body = parseBody(checked(http, "GET", target, cancel));
+    TrackPage parsed = parseTrackPage(body);
+    all.insert(all.end(), parsed.items.begin(), parsed.items.end());
+    if (!parsed.nextOffset) return all;
+    if (*parsed.nextOffset <= offset) throw CatalogError(502, "upstream_error", "曲库或音频暂时不可用");
+    offset = *parsed.nextOffset;
+  }
+  throw CatalogError(502, "upstream_error", "曲库或音频暂时不可用");
+}
+
 }  // namespace
 
 std::optional<std::string> slotFromPrefixedId(std::string_view value) {
@@ -298,26 +313,12 @@ std::vector<Folder> CatalogClient::listFolders(const std::string& slot, CancelTo
 
 std::vector<Track> CatalogClient::getFolderItems(const std::string& slot, const std::string& folderPath, CancelToken* cancel) const {
   requireSlot(slot);
-  std::vector<Track> all;
-  int offset = 0;
-  const std::string encoded = urlEncode(folderPath);
-  for (int page = 0; page < 500; ++page) {
-    const std::string target = "/v1/slots/" + slot + "/folders/items?path=" + encoded + "&limit=200&offset=" + std::to_string(offset);
-    const Value body = parseBody(checked(http_, "GET", target, cancel));
-    TrackPage parsed = parseTrackPage(body);
-    all.insert(all.end(), parsed.items.begin(), parsed.items.end());
-    if (!parsed.nextOffset) return all;
-    if (*parsed.nextOffset <= offset) throw CatalogError(502, "upstream_error", "曲库或音频暂时不可用");
-    offset = *parsed.nextOffset;
-  }
-  throw CatalogError(502, "upstream_error", "曲库或音频暂时不可用");
+  return readTrackPages(http_, "/v1/slots/" + slot + "/folders/items?path=" + urlEncode(folderPath), cancel);
 }
 
 std::vector<Track> CatalogClient::searchTracks(const std::string& slot, const std::string& query, CancelToken* cancel) const {
   requireSlot(slot);
-  const std::string target = "/v1/slots/" + slot + "/search/tracks?view=source&q=" + urlEncode(query) + "&limit=50&offset=0";
-  const Value body = parseBody(checked(http_, "GET", target, cancel));
-  return parseTrackPage(body).items;
+  return readTrackPages(http_, "/v1/slots/" + slot + "/search/tracks?view=source&q=" + urlEncode(query), cancel);
 }
 
 StreamResult CatalogClient::getStreamUrl(const std::string& slot, const std::string& uniqueId, CancelToken* cancel) const {

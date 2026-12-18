@@ -135,11 +135,12 @@ test('D01 入口标识、插件信息与导出符号', {timeout: 180000}, async 
   assert.equal(info.pluginName, 'DJ Music Bridge');
   assert.equal(info.author, 'DJ Stream Bridge');
   assert.equal(info.description, 'Local catalog bridge for VirtualDJ');
-  assert.equal(info.version, '1.0.0');
+  assert.equal(info.version, '1.0.1');
   assert.equal(info.flags, 0);
   assert.equal(info.bitmapNull, true);
   assert.equal(info.description.includes('VirtualDJ'), true);
   if (process.platform === 'darwin') {
+    execFileSync('/usr/bin/codesign', ['--verify', '--strict', bundlePath]);
     const binary = path.join(bundlePath, 'Contents/MacOS/DJMusicBridge');
     const symbols = execFileSync('nm', ['-gU', binary], {encoding: 'utf8'});
     assert.match(symbols, /_DllGetClassObject/);
@@ -339,12 +340,13 @@ test('D04 曲目映射、JSON 与分块响应', {timeout: 60000}, async (t) => {
   assert.equal(later.streamUrl, '');
 });
 
-test('D05 异步搜索合并槽位并只结束一次', {timeout: 60000}, async (t) => {
+test('D05 异步搜索读取全部分页，合并槽位并只结束一次', {timeout: 60000}, async (t) => {
   await ensureBuild();
+  const rows = Array.from({length: 300}, (_, i) => track('a' + i, {title: '曲目 ' + i}));
   const alpha = {
-    searchTracks(query) {
+    searchTracks(query, {offset, limit}) {
       return query === 'bridge'
-        ? {items: [track('a1', {title: '来自一'})], total: 1}
+        ? {items: rows.slice(offset, offset + limit), total: rows.length}
         : {items: [], total: 0};
     },
   };
@@ -363,8 +365,9 @@ test('D05 异步搜索合并槽位并只结束一次', {timeout: 60000}, async (
   const result = await runHarness(port, [bundlePath, 'search', 'bridge']);
   assert.equal(result.onSearch, S_FALSE);
   assert.equal(result.finishes, 1);
-  assert.deepEqual(result.tracks.map((row) => row.title), ['来自一', '来自二']);
-  assert.deepEqual(result.tracks.map((row) => row.comment), ['曲库 1', '曲库 2']);
+  assert.equal(result.tracks.length, rows.length + 1);
+  assert.deepEqual(result.tracks.map((row) => row.title), [...rows.map((row) => row.title), '来自二']);
+  assert.deepEqual(result.tracks.map((row) => row.comment), [...Array(rows.length).fill('曲库 1'), '曲库 2']);
   assert.equal(result.tracks.every((row) => row.streamUrl === ''), true);
 });
 
@@ -457,9 +460,9 @@ test('D07 新搜索替换旧搜索', {timeout: 60000}, async (t) => {
   assert.deepEqual(result.secondTracks.map((row) => row.title), ['第二首']);
 });
 
-test('D08 冷启动用持久标识取得本机音频', {timeout: 60000}, async (t) => {
+test('D08 冷启动用持久标识取得本机音频，纠正上游误标的 FLAC 类型', {timeout: 60000}, async (t) => {
   await ensureBuild();
-  const bytes = Buffer.from('dj-bridge-audio-v1');
+  const bytes = Buffer.from('fLaC-dj-bridge-audio-v1');
   const media = await new Promise((resolve) => {
     const server = http.createServer((req, res) => {
       if (req.headers.range === 'bytes=0-3') {
@@ -488,7 +491,7 @@ test('D08 冷启动用持久标识取得本机音频', {timeout: 60000}, async (
     searchTracks() { return {items: [], total: 0}; },
     resolvePlayback(id) {
       assert.equal(id, rawId);
-      return {url: media.url, mimeType: 'audio/mpeg', id};
+      return {url: media.url, mimeType: 'audio/flac', id};
     },
   };
   const {port} = await serve(t, {
@@ -503,9 +506,12 @@ test('D08 冷启动用持久标识取得本机音频', {timeout: 60000}, async (
   assert.equal(result.url.includes('/file'), false);
   const full = await fetch(result.url);
   assert.equal(full.status, 200);
+  assert.equal(full.headers.get('content-type'), 'audio/flac');
   assert.deepEqual(Buffer.from(await full.arrayBuffer()), bytes);
   const partial = await fetch(result.url, {headers: {Range: 'bytes=0-3'}});
   assert.equal(partial.status, 206);
+  assert.equal(partial.headers.get('content-type'), 'audio/flac');
+  assert.equal(partial.headers.get('content-range'), 'bytes 0-3/' + bytes.length);
   assert.deepEqual(Buffer.from(await partial.arrayBuffer()), bytes.subarray(0, 4));
 });
 

@@ -492,7 +492,9 @@ function createOnlineSource(options = {}) {
       }
       const range = req.headers.range || '-';
       try {
-        await sendAudio(record.source, req, res, mediaOptions);
+        const options = client === 'virtualdj' && record.source.mimeType === 'audio/flac'
+          ? {contentType: 'audio/flac', ...mediaOptions} : mediaOptions;
+        await sendAudio(record.source, req, res, options);
         console.error('playback ' + record.id + ' complete ' + res.statusCode + ' ' + range);
       } catch (e) {
         const cause = e?.mediaCause;
