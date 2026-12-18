@@ -58,6 +58,9 @@ jobs:
         run: bash scripts/build-media.sh win32-x64
       - name: Package runnable release bundle (.app / single-file .exe)
         run: node scripts/package-release.js --out dist
+      - if: runner.os == 'Windows'
+        name: Verify packaged Windows launcher shutdown
+        run: ./test/windows-launcher.ps1
       - name: Upload macOS / Windows release bundle
         uses: actions/upload-artifact@v4
         with:

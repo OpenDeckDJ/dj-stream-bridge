@@ -50,7 +50,8 @@ function archiveSources() {
   const prefix = 'DJ-Music-Bridge-' + commit + '/';
   const sources = ['ffmpeg-8.1.4.tar.xz', 'lame-3.100.tar.gz'];
   const archive = path.join(outDir, sourceName);
-  run('git', ['archive', '--format=tar.gz', '--output=' + archive, '--prefix=' + prefix + '.cache/media/sources/',
+  // Keep Bash scripts runnable when an archive is produced on Windows.
+  run('git', ['-c', 'core.autocrlf=false', 'archive', '--format=tar.gz', '--output=' + archive, '--prefix=' + prefix + '.cache/media/sources/',
     ...sources.map((file) => '--add-file=.cache/media/sources/' + file), '--prefix=' + prefix, 'HEAD']);
   console.log('对应源码 ' + archive);
 }

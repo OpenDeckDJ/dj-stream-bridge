@@ -1,0 +1,61 @@
+$ErrorActionPreference = 'Stop'
+Add-Type -Name BridgeTray -Namespace Test -MemberDefinition @'
+    [DllImport("user32.dll")] public static extern IntPtr GetShellWindow();
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string name, string title);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+'@
+
+$exe = Resolve-Path "$PSScriptRoot/../dist/DJ-Music-Bridge-Windows-x64/DJ Music Bridge.exe"
+$work = [IO.Directory]::CreateTempSubdirectory('bridge-launcher-').FullName
+$start = [Diagnostics.ProcessStartInfo]::new($exe.Path)
+$start.UseShellExecute = $false
+$start.Environment['LOCALAPPDATA'] = $work
+$start.Environment['BRIDGE_STATE_DIR'] = $work
+[void][IO.Directory]::CreateDirectory("$work/shared")
+$tray = [Test.BridgeTray]::GetShellWindow() -ne [IntPtr]::Zero
+if (!$tray) {
+    # A service session has no notification area. Drive the same shutdown pipe.
+    $start.Arguments = 'panel --no-open'
+    $start.Environment['BRIDGE_APP_MODE'] = '1'
+    $start.RedirectStandardInput = $true
+    $start.RedirectStandardOutput = $true
+}
+$app = [Diagnostics.Process]::Start($start)
+try {
+    if ($tray) {
+        $log = "$work/.state/app.log"
+        for ($i = 0; $i -lt 150 -and !$app.HasExited; $i++) {
+            if ((Test-Path $log) -and (Select-String -Quiet -Path $log -SimpleMatch '控制面板 http://127.0.0.1:')) { break }
+            Start-Sleep -Milliseconds 100
+        }
+        if ($i -eq 150 -or $app.HasExited) { throw 'Panel did not start under the tray launcher' }
+        $window = [Test.BridgeTray]::FindWindow('DJMusicBridgeTrayWindowClass', 'DJ Music Bridge')
+        [uint32]$owner = 0
+        [void][Test.BridgeTray]::GetWindowThreadProcessId($window, [ref]$owner)
+        if ($owner -ne $app.Id) { throw 'Missing tray window for the launched process' }
+        # WM_COMMAND, menuQuitApp
+        if (![Test.BridgeTray]::PostMessage($window, 0x111, 1004, 0)) { throw 'Tray Quit command failed' }
+        Write-Host 'Sent Quit to the packaged tray window'
+    } else {
+        $line = $app.StandardOutput.ReadLineAsync().WaitAsync([TimeSpan]::FromSeconds(15)).GetAwaiter().GetResult()
+        if ($line -notmatch 'http://127\.0\.0\.1:') { throw 'Panel did not start' }
+        $app.StandardInput.WriteLine('shutdown')
+        $app.StandardInput.Close()
+        Write-Host 'No desktop shell. Sent shutdown and EOF through the packaged launcher'
+    }
+    if (!$app.WaitForExit(15000) -or $app.ExitCode -ne 0) { throw 'Launcher did not exit cleanly' }
+    $events = Get-Content "$work/.state/recovery/diagnostics.jsonl" | ConvertFrom-Json
+    $boot = $events | Where-Object action -eq 'start'
+    $stop = @($events | Where-Object action -eq 'shutdown')
+    if ($boot.status -ne 'pass' -or !$boot.ffmpegBundled -or !$boot.ffprobeBundled) { throw 'Runtime failed to start' }
+    if ($stop.Count -ne 1 -or $stop[0].status -ne 'pass') { throw 'Expected one clean shutdown' }
+    if ([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners().Port -contains 17650) {
+        throw 'Backend still listening after exit'
+    }
+    Write-Host 'Launcher exited, host released port 17650, one cleanup completed'
+} finally {
+    if (!$app.HasExited) { $app.Kill($true); $app.WaitForExit() }
+    $app.Dispose()
+    Remove-Item -LiteralPath $work -Recurse -Force
+}
