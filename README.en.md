@@ -102,6 +102,8 @@ Music accounts (音乐账号) lists the current account for each platform and th
 
 Open 设置与帮助 → 播放音质 to choose lossless, high or standard quality. Changes take effect on the next track. Settings and help also includes plugins, connection checks, cache management and system recovery.
 
+Serato's SoundCloud slot normally uses FFmpeg to generate HLS. If FFmpeg is missing, the bridge can repackage a supported, unencrypted AAC-LC M4A from the catalog while preserving its audio frames. To play 256 kbps AAC, select standard quality or allow sources below 320 kbps. Both settings apply to all catalogs. Converting MP3 or FLAC to AAC still requires FFmpeg.
+
 ---
 
 ## FAQ & Safe Cleanup

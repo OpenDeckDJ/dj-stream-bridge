@@ -1204,7 +1204,7 @@ function audioOptions() {
   return [
     el('label', {class: 'split'}, ['首选音质', quality]),
     el('label', {class: 'check'}, [follow, '优先使用 DJ 软件里的音质设置']),
-    el('label', {class: 'check'}, [allow, '没有高音质版本时，允许播放低于 320 kbps 的音源']),
+    el('label', {class: 'check'}, [allow, '没有高音质版本时，允许播放低于 320 kbps 的音源（含 256 kbps AAC）']),
     actions(save),
   ];
 }

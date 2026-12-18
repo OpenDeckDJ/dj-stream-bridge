@@ -14,6 +14,7 @@ const {sendAudio} = require('../../host/catalog/media');
 const {commitCatalogWrite, providerStatus} = require('../../host/catalog/write');
 const {createAudioSettingsStore} = require('../../host/catalog/audio-settings');
 const {createPlaybackDiagnostics} = require('./playback-diagnostics');
+const {writeAacHls} = require('./aac-fmp4');
 const shared = require('./shared');
 
 const {sendJson: json, coverUrl, proxyCover, serveLocalFile, assertBitrate, resolveFfmpeg,
@@ -116,6 +117,40 @@ function djayPlaylist(buf) {
   return ['#EXTM3U', '#EXT-X-VERSION:4', '#EXT-X-TARGETDURATION:' + Math.ceil(duration),
     '#EXT-X-MEDIA-SEQUENCE:0', '#EXTINF:' + duration.toFixed(3) + ',',
     '#EXT-X-BYTERANGE:' + buf.length + '@0', 'stream.mp3', '#EXT-X-ENDLIST', ''].join('\n');
+}
+
+function hasFfmpeg(bin) {
+  const name = process.platform === 'win32' && !nodePath.extname(bin) ? bin + '.exe' : bin;
+  const paths = nodePath.basename(name) === name
+    ? (process.env.PATH || '').split(nodePath.delimiter).map(dir => nodePath.join(dir, name)) : [name];
+  return paths.some(file => {
+    try {
+      fs.accessSync(file, fs.constants.X_OK);
+      const stat = fs.statSync(file);
+      return stat.isFile() && stat.size > 0;
+    } catch (error) {
+      if (['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(error.code)) return false;
+      throw error;
+    }
+  });
+}
+
+const isMp4 = source => /mp4|m4a/i.test(source.mimeType || '') || ['m4a', 'mp4'].includes(source.format);
+
+// 备用路径只能复用先前完整发布的转码结果，清单的每个区间都必须对应同一份媒体。
+function cachedFfmpegHls(dir) {
+  const playlist = nodePath.join(dir, 'index.m3u8');
+  const file = fs.statSync(nodePath.join(dir, 'stream.m4s'), {throwIfNoEntry: false});
+  if (!file?.isFile() || !fs.existsSync(playlist)) return null;
+  const text = fs.readFileSync(playlist, 'utf8');
+  const init = /^#EXT-X-MAP:URI="segment\/stream\.m4s",BYTERANGE="(\d+)@0"$/m.exec(text);
+  if (!init || !text.startsWith('#EXTM3U') || !text.trimEnd().endsWith('#EXT-X-ENDLIST')) return null;
+  let offset = Number(init[1]);
+  for (const [, length, start] of text.matchAll(/^#EXT-X-BYTERANGE:(\d+)@(\d+)\r?\nsegment\/stream\.m4s$/gm)) {
+    if (Number(start) !== offset || !Number(length)) return null;
+    offset += Number(length);
+  }
+  return offset > Number(init[1]) && offset === file.size ? {playlist, mediaName: 'stream.m4s'} : null;
 }
 
 function createSoundCloudGateway({services, providerName, audioDir, log: logPath = process.env.SOUNDCLOUD_GATEWAY_LOG, spawnImpl} = {}) {
@@ -335,20 +370,20 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     }
   }
 
+  async function withMp4File(source, tmpDir, prepare) {
+    const tmpIn = nodePath.join(tmpDir, 'src-' + crypto.randomBytes(4).toString('hex') + '.m4a');
+    try {
+      await downloadFile(source, await fetchAudio(source), tmpIn, 0o600);
+      return await prepare(tmpIn);
+    } finally { fs.rmSync(tmpIn, {force: true}); }
+  }
+
   async function runFfmpegFromSource(source, buildArgs, tmpDir, output) {
     if (spawnImpl || !/^https?:\/\//i.test(String(source?.url || ''))) {
       return runFfmpeg(buildArgs(source.url), output);
     }
-    const download = await fetchAudio(source);
-    const isMp4 = /mp4|m4a/i.test(source.mimeType || '') || source.format === 'm4a';
-    if (isMp4) {
-      const tmpIn = nodePath.join(tmpDir, 'src-' + crypto.randomBytes(4).toString('hex') + '.m4a');
-      try {
-        await downloadFile(source, download, tmpIn, 0o600);
-        return await runFfmpeg(buildArgs(tmpIn), output);
-      } finally { fs.rmSync(tmpIn, {force: true}); }
-    }
-    const {response, started, expectedBytes} = download;
+    if (isMp4(source)) return withMp4File(source, tmpDir, input => runFfmpeg(buildArgs(input), output));
+    const {response, started, expectedBytes} = await fetchAudio(source);
     const ff = observeFfmpeg(output, () => spawn(ffmpegBin, buildArgs('pipe:0'), {windowsHide: true, stdio: ['pipe', 'ignore', 'pipe']}));
     ff.stderr.on('data', () => {});
     ff.stdin.on('error', () => {});
@@ -374,40 +409,66 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     catch (error) { record('cache_write', 'failed', {format, error}); throw error; }
   }
 
-  async function ensureHls(id, source, level = 'exhigh') {
-    const dir = nodePath.join(hlsRoot, level, String(id));
-    const playlist = nodePath.join(dir, 'index.m3u8'), mediaFile = nodePath.join(dir, 'stream.m4s');
-    const jobKey = level + ':' + id;
-    const started = Date.now();
-    const hit = fs.existsSync(playlist) && fs.existsSync(mediaFile);
-    record('cache_read', hit ? 'hit' : 'miss', {started, format: 'hls'});
-    if (hit) return playlist;
+  async function ensureHls(id, opts) {
+    const scope = gw.playbackCacheScope(opts.level, opts.allowLow);
+    const encoder = Boolean(spawnImpl) || hasFfmpeg(ffmpegBin);
+    const jobKey = scope + ':' + encoder + ':' + id;
     if (hlsJobs.has(jobKey)) return hlsJobs.get(jobKey);
+    const dir = nodePath.join(hlsRoot, scope, String(id));
+    const preferAac = !encoder && provider.supportsAac === true;
     const job = (async () => {
+      const source = await resolveScSource(id, preferAac ? {...opts, preferAac: true} : opts, {fullOnly: !encoder});
+      const remux = !encoder && (isMp4(source) || source.format === 'aac') && /^https?:\/\//i.test(source.url);
+      if (preferAac && !remux) throw Object.assign(new Error('曲库未返回可换封装的 M4A'), {code: 'UNSUPPORTED_TYPE'});
+      const mediaName = remux ? 'stream-aac.m4s' : 'stream.m4s';
+      const playlist = nodePath.join(dir, remux ? 'index-aac.m3u8' : 'index.m3u8');
+      const mediaFile = nodePath.join(dir, mediaName);
+      const started = Date.now();
+      const hit = fs.existsSync(playlist) && fs.existsSync(mediaFile);
+      record('cache_read', hit ? 'hit' : 'miss', {started, format: 'hls'});
+      if (hit) return {playlist, mediaName};
       ensureCacheDir(dir, 'hls');
-      const tmpPl = playlist + '.part', tmpSeg = nodePath.join(dir, 'stream.part.m4s');
+      const tmpPl = playlist + '.part', tmpSeg = mediaFile.replace(/\.m4s$/, '.part.m4s');
       let writing = false;
       try {
-        await runFfmpegFromSource(source, (input) => ['-y', '-loglevel', 'error', '-i', input, '-vn',
-          '-c:a', spawnImpl ? 'aac' : detectAacEncoder(ffmpegBin), '-b:a', '256k', '-f', 'hls',
-          '-hls_time', '10', '-hls_playlist_type', 'vod', '-hls_segment_type', 'fmp4',
-          '-hls_flags', 'single_file', '-hls_list_size', '0', '-hls_segment_filename', tmpSeg, tmpPl], dir, hlsOutput);
+        let manifest;
+        if (remux) {
+          const aac = await withMp4File(source, dir, input => writeAacHls(input, tmpSeg, 'segment/' + mediaName));
+          if (!source.bitrate) assertBitrate({bitrate: aac.bitrate}, opts);
+          manifest = aac.manifest;
+          record('remux', 'ok', {started, format: 'aac', bitrate: aac.bitrate, sampleRate: aac.sampleRate});
+        } else {
+          await runFfmpegFromSource(source, (input) => ['-y', '-loglevel', 'error', '-i', input, '-vn',
+            '-c:a', spawnImpl ? 'aac' : detectAacEncoder(ffmpegBin), '-b:a', '256k', '-f', 'hls',
+            '-hls_time', '10', '-hls_playlist_type', 'vod', '-hls_segment_type', 'fmp4',
+            '-hls_flags', 'single_file', '-hls_list_size', '0', '-hls_segment_filename', tmpSeg, tmpPl], dir, hlsOutput);
+          manifest = fs.readFileSync(tmpPl, 'utf8')
+            .replace(/URI="stream\.part\.m4s"/g, 'URI="segment/stream.m4s"')
+            .replace(/^stream\.part\.m4s$/gm, 'segment/stream.m4s');
+        }
         writing = true;
+        fs.writeFileSync(tmpPl, manifest);
         fs.renameSync(tmpSeg, mediaFile);
-        fs.writeFileSync(tmpPl, fs.readFileSync(tmpPl, 'utf8')
-          .replace(/URI="stream\.part\.m4s"/g, 'URI="segment/stream.m4s"')
-          .replace(/^stream\.part\.m4s$/gm, 'segment/stream.m4s'));
         fs.renameSync(tmpPl, playlist);
         record('cache_write', 'ok', {started, format: 'hls'});
-        return playlist;
+        return {playlist, mediaName};
       } catch (error) {
         if (writing) record('cache_write', 'failed', {started, format: 'hls', error});
+        else if (remux) record('remux', 'failed', {started, format: 'aac', error});
         fs.rmSync(tmpPl, {force: true}); fs.rmSync(tmpSeg, {force: true}); throw error;
       }
-    })();
+    })().catch(async error => {
+      if (!preferAac || !['PLAYBACK_LOW_BITRATE', 'UNSUPPORTED_TYPE'].includes(error.code)) throw error;
+      const cached = cachedFfmpegHls(dir);
+      if (!cached) throw error;
+      // AAC 不合适时，按原策略确认这次仍可播放，再使用对应账号和音质的旧清单。
+      await resolveScSource(id, opts, {fullOnly: true});
+      if (gw.playbackCacheScope(opts.level, opts.allowLow) !== scope) throw error;
+      record('cache_fallback', 'hit', {format: 'hls'});
+      return cached;
+    });
     hlsJobs.set(jobKey, job);
-    job.catch(() => {}).finally(() => hlsJobs.delete(jobKey));
-    return job;
+    try { return await job; } finally { hlsJobs.delete(jobKey); }
   }
 
   const prepared = new Map();
@@ -532,13 +593,16 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     const q = audioSettings.get().quality;
     return {authenticated: Boolean(gw.playbackAccount() || gw.accountUid()), level: q === 'lossless' ? 'exhigh' : q, allowLow: audioSettings.allowLow()};
   };
-  async function resolveScSource(raw, opts, reportSuccess = true) {
+  async function resolveScSource(raw, opts, {reportSuccess = true, fullOnly = false} = {}) {
     async function resolve(options) {
       const started = Date.now();
       const {level: quality, allowLow} = options;
       let audio;
       try {
         audio = await gw.runWithPlaybackAccount(() => provider.resolvePlayback(raw, options));
+        if (fullOnly && (!audio?.url || audio.trial)) {
+          throw Object.assign(new Error('没有可播放的完整音源'), {code: 'ACCESS_DENIED'});
+        }
         assertBitrate(audio, {allowLow});
       } catch (error) {
         record(error?.code === 'PLAYBACK_LOW_BITRATE' ? 'bitrate' : 'source', 'failed', {started, quality, allowLow, audio, error});
@@ -550,7 +614,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     try {
       return await resolve(opts);
     } catch (error) {
-      if (opts.level === 'exhigh' && audioSettings.get().quality === 'lossless'
+      if (!opts.preferAac && opts.level === 'exhigh' && audioSettings.get().quality === 'lossless'
         && ['PLAYBACK_UNAVAILABLE', 'PLAYBACK_LOW_BITRATE'].includes(error?.code)) {
         return resolve({...opts, level: 'lossless'});
       }
@@ -566,7 +630,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       if (readyMp3(cached, !req.headers.range)) return serveLocalFile(req, res, cached, 'audio/mpeg');
     }
     if (await checkPlayable(raw)) return json(res, 403, {error: '曲目不可播放', code: 'playback_unavailable'});
-    const source = await resolveScSource(raw, opts, !req.headers.range);
+    const source = await resolveScSource(raw, opts, {reportSuccess: !req.headers.range});
     const isMp3 = /mpeg|mp3/i.test(source.mimeType || '') || source.format === 'mp3';
     const isDjay = req._bridgeClient ? req._bridgeClient === 'djay' : /djay/i.test(String(req.headers['user-agent'] || ''));
     if (forceMp3 && (!isMp3 || isDjay)) return serveLocalFile(req, res, await ensureMp3(raw, source, cacheBucket), 'audio/mpeg');
@@ -756,11 +820,11 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       try {
         const sessionId = crypto.randomUUID();
         const trackObj = trackBody(await gw.runWithAccount(() => catalog.track(raw)));
-        const opts = playbackOpts(), cacheBucket = gw.playbackCacheScope(opts.level, opts.allowLow);
+        const opts = playbackOpts();
         if (isDjay) {
-          ensureMp3(raw, null, cacheBucket, opts).catch((error) => record('stream', 'failed', {error, format: 'mp3'}));
+          ensureMp3(raw, null, gw.playbackCacheScope(opts.level, opts.allowLow), opts).catch((error) => record('stream', 'failed', {error, format: 'mp3'}));
         } else {
-          resolveScSource(raw, opts).then((src) => (src?.url ? ensureHls(raw, src, cacheBucket) : null)).catch(() => {});
+          ensureHls(raw, opts).catch(error => record('stream', 'failed', {error, format: 'hls'}));
         }
         return json(res, 200, {
           track: trackObj,
@@ -780,9 +844,9 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       const isDjay = hlsPlaylist[2] === 'djay' || /djay/i.test(String(req.headers['user-agent'] || ''));
       if (await checkPlayable(raw)) return json(res, 403, {error: '曲目不可播放', code: 'playback_unavailable'});
       try {
-        const opts = playbackOpts(), cacheBucket = gw.playbackCacheScope(opts.level, opts.allowLow);
+        const opts = playbackOpts();
         if (isDjay) {
-          const file = await ensureMp3(raw, null, cacheBucket, opts);
+          const file = await ensureMp3(raw, null, gw.playbackCacheScope(opts.level, opts.allowLow), opts);
           const info = readyMp3(file, false);
           if (!info) throw Object.assign(new Error('MP3 缓存无效'), {code: 'INCOMPLETE_AUDIO'});
           info.playlist ??= fs.promises.readFile(file).then(djayPlaylist).catch((error) => {
@@ -794,12 +858,11 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
           res.writeHead(200, {'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store'});
           return res.end(playlist);
         }
-        const source = await resolveScSource(raw, opts);
-        const segAbs = PARTNER_HOST + '/v2/tracks/' + numeric + '/p/' + encodeURIComponent(primary) + '/stream.m4s';
-        const body = fs.readFileSync(await ensureHls(raw, source, cacheBucket), 'utf8')
+        const {playlist, mediaName} = await ensureHls(raw, opts);
+        const segAbs = PARTNER_HOST + '/v2/tracks/' + numeric + '/p/' + encodeURIComponent(primary) + '/' + mediaName;
+        const body = fs.readFileSync(playlist, 'utf8')
           .split(/\r?\n/).filter((line) => !/^#EXT-X-PLAYLIST-TYPE:/i.test(line)).join('\n')
-          .replace(/URI="segment\/stream\.m4s"/g, 'URI="' + segAbs + '"')
-          .replace(/^segment\/stream\.m4s$/gm, segAbs);
+          .replaceAll('segment/' + mediaName, segAbs);
         res.writeHead(200, {'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store'});
         return res.end(body);
       } catch (error) {
@@ -808,10 +871,11 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
         return res.end('hls unavailable');
       }
     }
-    const hlsSegment = /^\/tracks\/([^/]+)(?:\/segment|\/p\/[^/]+)\/(stream\.m4s|init\.mp4|seg\d+\.ts)$/.exec(path);
+    const hlsSegment = /^\/tracks\/([^/]+)(?:\/segment|\/p\/[^/]+)\/(stream(?:-aac)?\.m4s|init\.mp4|seg\d+\.ts)$/.exec(path);
     if (hlsSegment) {
       const segId = String(rawId(parseRef(hlsSegment[1]).id)), opts = playbackOpts();
-      const file = [...new Set([opts.level, 'exhigh', 'standard'])]
+      const levels = hlsSegment[2] === 'stream-aac.m4s' ? [opts.level] : [...new Set([opts.level, 'exhigh', 'standard'])];
+      const file = levels
         .map((lvl) => nodePath.join(hlsRoot, gw.playbackCacheScope(lvl, opts.allowLow), segId, hlsSegment[2]))
         .find((candidate) => fs.existsSync(candidate));
       if (!file) { res.writeHead(404); return res.end(); }

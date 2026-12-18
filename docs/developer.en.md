@@ -124,6 +124,14 @@ npm run validate:plugin -- ./plugins/my-provider.js
 ./scripts/export-public.sh /path/to/empty-dir --verify
 ```
 
+### Serato SoundCloud HLS fallback
+
+When FFmpeg is unavailable, the host passes `preferAac: true` to `resolvePlayback` if the object returned by `createProvider` sets `supportsAac: true`. Request native AAC at the selected quality and report the actual format, bitrate and preview status. Other providers receive the usual options. The host also inspects M4A files returned without a preference. Prewarming and playlist requests share the same job.
+
+`src/bridge/gateways/aac-fmp4.js` accepts complete, unencrypted HTTP(S) downloads with one mono or stereo AAC-LC track, one `mdat`, 32-bit `stco` offsets and contiguous chunks. Each frame spans 1,024 samples except for an optional short final frame. The index can precede or follow the audio and can be up to 8 MiB. The remuxer preserves a single normal-speed edit and encoder priming. It generates an initialization section and byte ranges following [RFC 8216 §3.3](https://www.rfc-editor.org/rfc/rfc8216.html#section-3.3). Native AAC uses `stream-aac.m4s`, while FFmpeg uses `stream.m4s`. Preview, protected and unsupported files cannot populate the remux cache. Look for `remux` in diagnostics.
+
+If the AAC format is unsupported or its bitrate is too low, the host checks for a complete FFmpeg playlist and media file in the same playback account and quality scope. Reuse requires a fresh, full-track playback source that passes the normal bitrate check.
+
 ---
 
 ## 4. CLI, Builds & Automated Testing

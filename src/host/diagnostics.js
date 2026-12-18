@@ -15,7 +15,7 @@ const actions = {
     'login_start', 'login_poll', 'login_cancel', 'profile_add', 'profile_update', 'profile_switch', 'profile_remove',
     'logout', 'cache', 'diagnostic', 'desktop', 'restore', 'uninstall',
   ]),
-  playback: new Set(['source', 'bitrate', 'download', 'transcode', 'cache_read', 'cache_write', 'cache_fallback', 'stream', 'playlist']),
+  playback: new Set(['source', 'bitrate', 'download', 'transcode', 'remux', 'cache_read', 'cache_write', 'cache_fallback', 'stream', 'playlist']),
   catalog: new Set(['playlists', 'page', 'snapshot']),
 };
 const enums = {

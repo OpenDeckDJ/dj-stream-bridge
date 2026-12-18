@@ -62,6 +62,9 @@ func validateRuntime(dir string) error {
 	var missing []string
 	for _, name := range []string{"node.exe", "ffmpeg.exe", "ffprobe.exe", "cli.js"} {
 		info, err := os.Stat(filepath.Join(dir, name))
+		if os.IsNotExist(err) && (name == "ffmpeg.exe" || name == "ffprobe.exe") {
+			continue
+		}
 		if err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("无法检查内置运行文件 %s：%w", name, err)
 		}

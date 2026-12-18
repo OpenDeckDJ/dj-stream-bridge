@@ -75,6 +75,27 @@ readDiagnostics(process.argv[3]).then(events => writeDesktopLog({clients: [], se
         if (!(Select-String -Path $file -Quiet -SimpleMatch 'action=shutdown')) { throw 'Desktop log missing shutdown event' }
         Write-Host 'Packaged runtime exported the shutdown event to the Windows desktop'
     } finally { Remove-Item -LiteralPath $file -Force }
+
+    # Exercise a second launch from this test's isolated runtime with both optional tools absent.
+    Remove-Item -LiteralPath "$($runtime.FullName)/ffmpeg.exe","$($runtime.FullName)/ffprobe.exe"
+    $start.Arguments = 'panel --no-open'
+    $start.Environment['BRIDGE_APP_MODE'] = '1'
+    $start.RedirectStandardInput = $true
+    $start.RedirectStandardOutput = $true
+    if ($tray) { [void]$start.Environment.Remove('NODE_OPTIONS') }
+    $app.Dispose()
+    $app = [Diagnostics.Process]::Start($start)
+    $line = $app.StandardOutput.ReadLineAsync().WaitAsync([TimeSpan]::FromSeconds(15)).GetAwaiter().GetResult()
+    if ($line -notmatch 'http://127\.0\.0\.1:') { throw 'Panel did not start without media tools' }
+    $app.StandardInput.WriteLine('shutdown')
+    $app.StandardInput.Close()
+    if (!$app.WaitForExit(15000) -or $app.ExitCode -ne 0) { throw 'Shutdown failed without media tools' }
+    $events = Get-Content "$work/.state/recovery/diagnostics.jsonl" | ConvertFrom-Json
+    $boots = @($events | Where-Object action -eq 'start')
+    if ($boots.Count -ne 2 -or $boots[1].status -ne 'pass' -or $boots[1].ffmpegBundled -or $boots[1].ffprobeBundled) {
+        throw 'Expected a second successful start without bundled media tools'
+    }
+    Write-Host 'The isolated launcher starts and exits without FFmpeg or FFprobe'
 } finally {
     if (!$app.HasExited) { $app.Kill($true); $app.WaitForExit() }
     $app.Dispose()
