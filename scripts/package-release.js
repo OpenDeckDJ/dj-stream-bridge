@@ -73,7 +73,9 @@ function stageRuntimeTools(runtime, resources, nodeBin) {
 
   copyTree(path.join(mediaDir, 'licenses'), licenses);
   copyFile(path.join(root, 'LICENSE'), path.join(licenses, 'MPL-2.0.txt'));
-  copyFile(path.join(goRoot, 'LICENSE'), path.join(licenses, 'Go-LICENSE.txt'));
+  // Homebrew installs the license beside libexec, which it uses as GOROOT.
+  const goLicense = path.join(goRoot, 'LICENSE');
+  copyFile(fs.existsSync(goLicense) ? goLicense : path.join(goRoot, '..', 'LICENSE'), path.join(licenses, 'Go-LICENSE.txt'));
   if (isWin) copyTree(path.join(root, 'licenses'), licenses);
   const nodeLicense = path.join(root, '.cache', 'node-runtime', 'LICENSE-' + nodeVersion);
   if (!fs.existsSync(nodeLicense)) {
