@@ -1,7 +1,9 @@
 'use strict';
 
 const tabs = [['home', '首页'], ['accounts', '音乐账号'], ['settings', '设置与帮助']];
-const steps = ['选软件', '选曲库', '完成连接', '去试播'];
+const steps = ['选择软件', '选择曲库', '完成连接', '试播歌曲'];
+const connectionNotice = '音乐桥会临时修改以下域名在本机的 hosts 记录，并监听 443 端口。系统可能会要求管理员授权。停止网关或退出音乐桥后，hosts 会恢复原状。';
+const backgroundTip = '可以关闭这个页面。使用曲库时，请让音乐桥在后台运行。';
 const state = {
   tab: 'home', step: 0, focus: null, csrf: '', platform: '', log: '', qrCleanup: null,
   autoDeclined: false, startError: '', refreshNeeded: false, dirty: false, busy: false,
@@ -59,11 +61,11 @@ async function showWelcome(showNotice) {
     function tick() {
       const remaining = deadline - performance.now();
       if (remaining > 0) {
-        button.textContent = '确定使用（' + Math.ceil(remaining / 1000) + ' 秒）';
+        button.textContent = '确定（' + Math.ceil(remaining / 1000) + ' 秒）';
         setTimeout(tick, Math.min(1000, Math.ceil(remaining)));
         return;
       }
-      button.textContent = '确定使用';
+      button.textContent = '确定';
       button.disabled = false;
       document.querySelector('#welcome-choice').hidden = false;
       button.focus();
@@ -75,7 +77,7 @@ async function showWelcome(showNotice) {
       if (skip.checked) {
         try { await api('/panel/v1/proxy-notice/dismiss', {method: 'POST'}); }
         catch {
-          document.querySelector('#welcome-error').textContent = '偏好保存失败，请重试或取消勾选后继续。';
+          document.querySelector('#welcome-error').textContent = '保存失败。请重试，或取消勾选「下次不再提示」后继续。';
           button.disabled = false;
           return;
         }
@@ -91,16 +93,15 @@ async function exportLogsToDesktop(event) {
   const status = document.querySelector('#export-status');
   button.disabled = true;
   status.className = 'pending';
-  status.textContent = '正在保存日志到桌面…';
+  status.textContent = '正在导出日志…';
   try {
     const {fileName} = await api('/panel/v1/diagnostics/desktop', {method: 'POST', body: {}});
     status.className = 'pass';
-    status.textContent = '日志已保存到桌面：' + fileName;
+    status.textContent = '已将 ' + fileName + ' 保存到桌面。';
   } catch (error) {
     status.className = 'bad';
-    status.textContent = '导出日志失败：' + (error instanceof TypeError || error instanceof SyntaxError
-      ? '无法读取本机控制面板的响应，请刷新后重试。'
-      : error.message);
+    status.textContent = '日志导出失败。' + (error instanceof TypeError || error instanceof SyntaxError
+      ? '请刷新页面后重试。' : error.message);
   } finally {
     button.disabled = false;
   }
@@ -165,14 +166,14 @@ async function run(message, task) {
     await task();
   } catch (error) {
     const text = error instanceof TypeError && /network|fetch|load failed/i.test(error.message)
-      ? '连不上本机音乐桥。请检查应用是否还在运行，再从应用菜单打开面板。' : error.message;
+      ? '连不上音乐桥。请确认音乐桥正在运行，再从菜单里选择「打开控制面板」。' : error.message;
     if (!view.childElementCount) {
       view.append(el('section', {class: 'card'}, [title('面板加载失败'), muted(text),
         actions(button('重新加载', () => location.reload(), 'primary', 'rescan'))]));
     } else {
       notice('bad', text);
       if (error.code === 'REVISION_MISMATCH') {
-        feedback.insertBefore(button('重新载入配置', scanAgain, '', 'rescan'), feedback.lastChild);
+        feedback.insertBefore(button('重新加载设置', scanAgain, '', 'rescan'), feedback.lastChild);
       }
     }
   } finally {
@@ -193,18 +194,18 @@ function action(label, task, cls = '', symbol, message = '正在处理…') {
 async function autoStart(retry = false) {
   if (state.autoDeclined || !state.scan.wizard.networkPlan.needsHosts) return;
   const start = (body) => post('gateway/start', {automatic: true, retry, ...body});
-  activity.textContent = '正在检查音乐桥连接…';
+  activity.textContent = '正在检查曲库连接…';
   try {
     let result = await start();
     if (result.confirmationDomains) {
-      const allow = window.confirm('以后在设置就绪时自动启动音乐桥吗？\n\n'
-        + '启动时会临时修改以下域名的本机 hosts 记录并监听 443 端口。系统可能要求管理员授权。停止或退出时会还原。\n\n'
-        + result.confirmationDomains.join('、'));
+      const allow = window.confirm('允许音乐桥以后自动连接曲库吗？\n\n'
+        + connectionNotice + '\n\n' + result.confirmationDomains.join('、'));
       if (!allow) {
         state.autoDeclined = true;
+        state.startError = '';
         return;
       }
-      activity.textContent = '正在启动音乐桥，请留意系统权限提示…';
+      activity.textContent = '正在连接曲库，请留意系统授权提示…';
       result = await start({consent: result.confirmationDomains});
     }
     state.startError = result.setup || '';
@@ -243,7 +244,7 @@ async function sync({scan = false, start = false, retry = false} = {}) {
 }
 
 function canLeave() {
-  return !state.dirty || window.confirm('还没保存修改。要放弃这次修改吗？');
+  return !state.dirty || window.confirm('放弃未保存的修改吗？');
 }
 
 function go(tab, step = 0) {
@@ -306,8 +307,8 @@ function missingApps() {
   return el('div', {class: 'empty'}, [
     icon('search'), el('h3', {}, [state.scan.scanFailed ? '软件扫描失败' : '没有找到 DJ 软件']),
     muted(state.platform === 'win32'
-      ? '请确认 DJ 软件已安装在 Program Files 目录，打开一次软件，再重新扫描。'
-      : '请把 DJ 软件放进「应用程序」文件夹，打开一次软件，再重新扫描。'),
+      ? '请确认 DJ 软件装在 Program Files 文件夹里。打开一次 DJ 软件，再点「重新扫描」。'
+      : '请把 DJ 软件放进「应用程序」文件夹。打开一次 DJ 软件，再点「重新扫描」。'),
     button('重新扫描', scanAgain, 'primary', 'rescan'),
   ]);
 }
@@ -317,54 +318,54 @@ function nextTask(client) {
   const slots = activeSlots(client);
   if (!client.detected) return {
     kind: 'rescan', label: '未检测到软件', heading: '找不到 ' + client.displayName,
-    text: '曲库设置已保留。请确认软件还在原来的安装目录，再重新扫描。', cta: '重新扫描',
+    text: '曲库设置已保留。请确认软件还在原来的位置，再点「重新扫描」。', cta: '重新扫描',
   };
   if (state.scan.catalogRunning === false) return {
-    kind: 'rescan', label: '本机服务未启动', heading: '音乐桥的曲库服务没有启动',
-    text: '请退出其他正在运行的音乐桥，再重新打开应用。如果仍然失败，导出桌面日志排查。', cta: '重新检查',
+    kind: 'rescan', label: '服务未启动', heading: '曲库服务未启动',
+    text: '请重启音乐桥。如果同时开了多个音乐桥，请先全部退出。仍有问题时，点右上角的「导出日志到桌面」。', cta: '重新检查',
   };
   if (!slots.length) return {
-    kind: 'library', label: '未连接曲库', heading: '给 ' + client.displayName + ' 选一个曲库',
+    kind: 'library', label: '未连接曲库', heading: '为 ' + client.displayName + ' 选择曲库',
     text: isNative(client) && ['installed', 'protected'].includes(state.plan.pluginState)
-      ? '已经找到 DJMusicBridge 插件。选好曲库并登录后，就能回到 VirtualDJ 搜歌。'
-      : '先选一个你常用的音乐平台。以后随时可以更换，或再接入一个曲库。', cta: '连接曲库',
+      ? '已找到 DJMusicBridge 插件。选好曲库并登录后，就可以在 VirtualDJ 里搜歌了。'
+      : '先选一个常用的音乐平台。以后可以换平台，也可以再加一个曲库。', cta: '选择曲库',
   };
   const missing = slots.filter((s) => s.status === 'missing');
   if (missing.length) return {
     kind: 'missing', label: '缺少曲库插件',
     heading: '找不到 ' + missing.map((s) => providerName(s.providerId)).join('、') + ' 的曲库插件',
-    text: '原来的选择已保留。请重新添加缺少的插件，或换一个曲库。', cta: '添加曲库插件',
+    text: '曲库设置已保留。请重新添加插件，或换一个曲库。', cta: '添加曲库插件',
   };
   if (slots.some((s) => s.status === 'inactive')) return {
-    kind: 'reload', label: '曲库未加载', heading: '重新加载保存的曲库',
-    text: '已找到插件。点击重新加载，继续使用原来的曲库和账号设置。', cta: '重新加载曲库',
+    kind: 'reload', label: '曲库未加载', heading: '已找到曲库插件',
+    text: '重新加载曲库后，就可以继续使用原来的账号和设置。', cta: '重新加载曲库',
   };
   for (const slot of slots) {
     const name = providerName(slot.providerId);
     if (slot.status === 'login') return {
       kind: 'login', label: '需要登录', heading: '登录' + name, slot,
-      text: client.displayName + ' 已选好曲库。登录后，其他接入这个平台的软件也能使用同一账号。', cta: '登录' + name,
+      text: '登录后，其他 DJ 软件也可以用这个账号访问曲库。', cta: '登录' + name,
     };
     if (slot.status === 'profile') return {
-      kind: 'profile', label: '请重选账号', heading: name + ' 的指定账号已失效', slot,
-      text: '展开「指定账号」换成已登录的账号，或恢复为跟随当前账号。', cta: '调整账号',
+      kind: 'profile', label: '需要更换账号', heading: name + '的指定账号已失效', slot,
+      text: '请换一个已登录的账号，或选择「跟随当前账号」。', cta: '更换账号',
     };
   }
   if (isNative(client)) {
     if (!['installed', 'protected'].includes(state.plan.pluginState)) return {
-      kind: 'plugin', label: '需要安装插件', heading: '把曲库加到 VirtualDJ',
-      text: '安装后，左侧「网络曲库」里会出现 DJMusicBridge。' + (client.running ? '安装完成后请重启 VirtualDJ。' : ''),
+      kind: 'plugin', label: '需要安装插件', heading: '安装 VirtualDJ 插件',
+      text: '安装后，请' + (client.running ? '重启' : '打开') + ' VirtualDJ，在左侧的「网络曲库」里选择 DJMusicBridge。',
       cta: '安装 VirtualDJ 插件',
     };
   } else if (!state.gateway.supported || !state.gateway.needsGateway) {
     return {
-      kind: 'unsupported', label: '入口不可用', heading: '当前版本未提供这个在线入口',
-      text: '已保存曲库选择，请在「设置与帮助」里检查本机组件。', cta: '查看设置',
+      kind: 'unsupported', label: '入口不可用', heading: '当前版本不支持这个曲库入口',
+      text: '曲库设置已保存。请到「设置与帮助 → 自检与日志」里点「开始自检」。', cta: '查看设置',
     };
   } else if (!state.plan.certTrusted) {
     return {
       kind: 'cert', label: '需要授权', heading: '允许 ' + client.displayName + ' 连接本机曲库',
-      text: '这个入口需要安装并信任音乐桥的本机根证书。系统可能要求管理员授权。你可以在「设置与帮助」中移除它。',
+      text: '使用这个入口需要在本机安装并信任音乐桥的根证书。系统可能会要求管理员授权。以后可以在「设置与帮助 → 还原与卸载」中移除证书。',
       cta: '安装并验证证书',
     };
   } else if (state.gateway.external) {
@@ -375,20 +376,19 @@ function nextTask(client) {
   } else if (!gatewayOn() || state.refreshNeeded) {
     return {
       kind: state.startError ? 'retry' : 'start',
-      label: state.startError ? '启动失败' : state.refreshNeeded ? '需要刷新' : '音乐桥未启动',
-      heading: state.startError ? '音乐桥未能启动' : state.refreshNeeded ? '应用新的曲库入口' : '启动音乐桥',
-      text: state.startError || '启动时会临时修改本机 hosts 并监听 443 端口。停止或退出音乐桥时会还原。',
-      cta: state.startError ? '重试启动' : state.refreshNeeded ? '刷新连接' : '启动音乐桥',
+      label: state.startError ? '连接失败' : state.refreshNeeded ? '需要刷新' : '等待连接',
+      heading: state.startError ? '曲库连接失败' : state.refreshNeeded ? '曲库已更改，请刷新连接' : '连接在线曲库',
+      text: state.startError || '音乐桥会临时修改本机的 hosts 文件，并监听 443 端口。停止网关或退出音乐桥后，hosts 会恢复原状。',
+      cta: state.startError ? '重新连接' : state.refreshNeeded ? '刷新连接' : '连接曲库',
     };
   }
   const protectedPlugin = isNative(client) && state.plan.pluginState === 'protected';
   const pending = slots.find((slot) => slotProfiles(slot).some((p) => p.status === 'unknown'));
   return {
-    kind: 'ready', label: pending ? '账号待验证' : protectedPlugin ? '请确认插件入口' : '本机已就绪',
+    kind: 'ready', label: pending ? '账号待验证' : protectedPlugin ? '请检查插件' : '可以试播',
     protectedPlugin, pending,
     heading: (client.running ? '回到 ' : '打开 ') + client.displayName + ' 试播',
-    text: protectedPlugin ? '检测到已有同名插件，已保留原文件。请先确认软件里能看到 DJMusicBridge。'
-      : '保持音乐桥在后台运行，关掉这个网页也可以继续使用。',
+    text: protectedPlugin ? '已保留原来的同名插件。请确认 VirtualDJ 的「网络曲库」里有 DJMusicBridge。' : backgroundTip,
   };
 }
 
@@ -410,7 +410,7 @@ function slotSummary(slot) {
     ? profiles.filter((p) => libraryProfileIds.includes(p.id)) : profiles.filter((p) => p.active);
   const play = profiles.find((p) => p.id === playbackProfileId);
   const labels = [names.map(profileName).join('、') || '已登录'];
-  if (play) labels.push('播放用 ' + profileName(play));
+  if (play) labels.push('播放账号 ' + profileName(play));
   if (play?.status === 'unknown' || names.some((p) => p.status === 'unknown')) labels.push('待验证');
   return labels.join(' · ');
 }
@@ -429,13 +429,13 @@ function instructions(client) {
   const native = isNative(client);
   const names = slots.map((s) => '「' + s.label + '」').join('或');
   const lines = native ? [
-    ['打开「网络曲库」', '在左侧选 DJMusicBridge。刚装完插件时，请先重启 VirtualDJ。'],
-    ['在歌曲列表右上角搜歌', '看到「0 Songs」也可以直接在放大镜旁输入歌名或歌手。' + (slots.length > 1 ? '两个曲库会一起搜索。' : '')],
-    ['把歌曲拖到左盘或右盘', '等歌曲加载完成，按播放键试听。'],
+    ['在左侧展开「网络曲库」', '选择 DJMusicBridge。如果刚装好插件，请先重启 VirtualDJ。'],
+    ['在歌曲列表右上角搜歌', '即使显示「0 Songs」，也可以在放大镜旁输入歌名或歌手名。' + (slots.length > 1 ? '搜索结果会包含两个曲库的歌曲。' : '')],
+    ['把歌曲拖到左盘或右盘', '等歌曲加载完，按播放键试听。'],
   ] : [
-    ['在 ' + client.displayName + ' 里找到 ' + names, '选择上面对应的在线曲库入口。'],
-    ['点击该入口的「登录」', '首次使用时，在 DJ 软件里完成这一步，曲库才会显示。已经登录的入口可以直接搜索。'],
-    ['搜一首你熟悉的歌', '把搜索结果拖到卡座，加载完成后按播放键试听。'],
+    ['在 ' + client.displayName + ' 里选择' + names, '点「登录」打开曲库。如果已经登录，可以直接搜歌。'],
+    ['搜索歌曲', '输入歌名或歌手名，再从结果里选一首歌。'],
+    ['把歌曲拖到卡座上', '等歌曲加载完，按播放键试听。'],
   ];
   return el('ol', {class: 'instructions'}, lines.map(([name, detail]) =>
     el('li', {}, [el('strong', {}, [name]), muted(detail)])));
@@ -444,11 +444,11 @@ function instructions(client) {
 function quickGuide(client) {
   if (isNative(client)) return [
     el('strong', {}, ['网络曲库 → DJMusicBridge']),
-    muted('看到「0 Songs」时，直接在歌曲列表右上角输入歌名或歌手。'),
+    muted('即使显示「0 Songs」，也可以在歌曲列表右上角输入歌名或歌手名。'),
   ];
   return [
     el('strong', {}, [activeSlots(client).map((s) => s.label).join(' 或 ') + ' → 登录']),
-    muted('首次使用时，先在 DJ 软件里点击对应入口的「登录」，再搜索歌曲。'),
+    muted('第一次使用时，请在 DJ 软件里点「登录」。如果已经登录，可以直接搜歌。'),
   ];
 }
 
@@ -458,8 +458,8 @@ function disconnectButton(client) {
     const slots = Object.fromEntries(client.slots.map((s) => [s.slot, null]));
     await saveSlots(client, slots, slots);
     go('home');
-    const reminder = state.refreshNeeded ? '请在「设置与帮助 → 本机连接」' + (state.gateway.needsGateway ? '刷新连接。' : '停止网关。') : '';
-    notice(reminder ? 'warn' : 'good', '已断开 ' + client.displayName + ' 的曲库，音乐账号已保留。' + reminder);
+    const reminder = state.refreshNeeded ? '请到「设置与帮助 → 本机连接」点' + (state.gateway.needsGateway ? '「刷新连接」。' : '「停止网关并还原 hosts」。') : '';
+    notice(reminder ? 'warn' : 'good', '已断开 ' + client.displayName + ' 的曲库连接。音乐账号已保留。' + reminder);
   }, 'danger');
 }
 
@@ -467,7 +467,7 @@ function homeAction(task) {
   if (task.kind === 'reload') return reloadButton(currentClient());
   if (task.kind === 'rescan') return button(task.cta, scanAgain, 'primary', 'rescan');
   if (task.kind === 'retry') return retryButton();
-  if (task.kind === 'start') return action(task.cta, startManually, 'primary', 'play', '正在启动音乐桥…');
+  if (task.kind === 'start') return action(task.cta, startManually, 'primary', 'play', '正在连接曲库…');
   if (task.kind === 'unsupported') return button(task.cta, () => go('settings'), 'primary', 'settings');
   if (task.kind === 'profile') return button(task.cta, () => go('edit'), 'primary', 'edit');
   if (task.kind === 'library') return button(task.cta, () => go('wizard', 1), 'primary', 'arrow');
@@ -525,7 +525,7 @@ function renderHome() {
       ready ? el('div', {class: 'quick-guide'}, quickGuide(client)) : muted(task.text),
       task.protectedPlugin ? muted(task.text) : null,
       task.pending ? actions(verifyButton(task.pending.providerId)) : null,
-      ready ? more('查看完整试播步骤', [instructions(client), muted('使用时请让音乐桥保持运行。可以关闭这个网页。')])
+      ready ? more('查看试播步骤', [instructions(client), muted(backgroundTip)])
         : actions(homeAction(task)),
     ]),
     linked ? el('div', {class: 'card-foot'}, [
@@ -553,7 +553,7 @@ function footer(left, right) {
 function chooseClient() {
   const available = state.clients.filter((c) => c.detected);
   if (!available.length) return [missingApps()];
-  const next = button('下一步，选曲库', () => go('wizard', 1), 'primary', 'arrow');
+  const next = button('下一步', () => go('wizard', 1), 'primary', 'arrow');
   const options = available.map((client) => {
     const checked = client.client === state.focus;
     return el('label', {class: 'choice'}, [
@@ -567,7 +567,7 @@ function chooseClient() {
   });
   next.disabled = !available.some((client) => client.client === state.focus);
   return [
-    wizardTitle('你用哪款 DJ 软件？', '先选一款，接上常用的音乐平台。以后可以在首页给其他软件单独选曲库。'),
+    wizardTitle('你用哪款 DJ 软件？', '先选一款。以后可以在首页为其他软件单独设置曲库。'),
     el('div', {class: 'choices', role: 'radiogroup', 'aria-label': 'DJ 软件'}, options),
     footer(button('重新扫描', scanAgain, 'quiet', 'rescan'), next),
   ];
@@ -587,8 +587,8 @@ function renderWizard() {
   else content = [
     wizardTitle(task.heading, task.text),
     connections(client), task.pending ? actions(verifyButton(task.pending.providerId)) : null, instructions(client),
-    footer(button('再连一款软件', () => go('wizard'), 'quiet', 'plus'),
-      button('完成，回到首页', () => go('home'), 'primary', 'check')),
+    footer(button('设置其他软件', () => go('wizard'), 'quiet', 'plus'),
+      button('完成', () => go('home'), 'primary', 'check')),
   ];
   view.replaceChildren(progress(index), el('section', {class: 'card wizard-card'}, content));
 }
@@ -641,17 +641,16 @@ function accountOptions(slot, account, config, change) {
   play.value = config.playbackProfileId || '';
   const ids = [...config.libraryProfileIds, config.playbackProfileId].filter(Boolean);
   const invalid = ids.some((id) => !profiles.some((p) => p.id === id && p.signedIn));
-  const label = ids.length ? '指定账号 · 已自定义' : '指定账号与合并歌单';
-  return more(label, [
+  return more('指定账号与合并歌单', [
     el('div', {class: 'advanced'}, [
-      invalid ? el('p', {class: 'warn'}, ['之前指定的账号已失效或已移除。请重新选择，或点「跟随当前账号」。']) : null,
+      invalid ? el('p', {class: 'warn'}, ['原来的账号已失效或已删除。请换一个账号，或点「跟随当前账号」。']) : null,
       el('strong', {}, ['歌单来源']),
-      muted('默认跟随当前账号。多选可合并歌单，方便 B2B 演出。'), source,
+      muted('默认显示当前账号的歌单。勾选多个账号后，歌单会合并显示。'), source,
       config.libraryProfileIds.length > 1 ? el('label', {class: 'check'}, [
         el('input', {type: 'checkbox', checked: config.mergeLabel, onchange: (event) => {
           config.mergeLabel = event.target.checked;
           change();
-        }}), '在歌单名前标注账号名',
+        }}), '在歌单名称前显示账号名',
       ]) : null,
       el('label', {class: 'split'}, ['播放账号', play]),
       ids.length ? actions(reset) : null,
@@ -670,7 +669,7 @@ function firstLibrary(client, drafts, update, editBoth) {
     const account = accountFor(id);
     const current = account?.profiles.find((p) => p.active);
     const status = account?.signedIn ? (current ? profileName(current) + ' · ' : '') +
-      (current?.status === 'unknown' ? '待验证' : '已登录') : '下一步登录';
+      (current?.status === 'unknown' ? '待验证' : '已登录') : '未登录';
     return el('label', {class: 'choice'}, [
       el('input', {type: 'radio', name: 'library', value: id, checked: id === selected,
         onchange: () => { selected = id; assign(); }}),
@@ -681,12 +680,12 @@ function firstLibrary(client, drafts, update, editBoth) {
     ]);
   });
   const entryChoice = isNative(client) ? null : el('div', {class: 'entry-choice'}, [
-    el('strong', {}, ['在 ' + client.displayName + ' 里从哪里打开？']),
+    el('strong', {}, ['在 ' + client.displayName + ' 里用哪个入口打开曲库？']),
     el('div', {class: 'actions'}, drafts.map((draft) => el('label', {}, [
       el('input', {type: 'radio', name: 'entry', checked: draft === entry, onchange: () => { entry = draft; assign(); }}),
       draft.slot.label,
     ]))),
-    muted('选择的入口将显示你的曲库，另一个入口保留原服务。'),
+    muted('另一个入口会保留原来的服务。'),
   ]);
   assign();
   state.dirty = false;
@@ -704,7 +703,7 @@ function chooseLibraries(client) {
   const back = editing ? button('返回首页', () => go('home'), 'quiet', 'back')
     : button('上一步', () => go('wizard'), 'quiet', 'back');
   if (!state.providers.length) return [
-    wizardTitle('先添加曲库插件', '音乐桥需要一个 .js 文件才能读取对应平台的曲库。添加后，在这里给 ' + client.displayName + ' 选曲库。'),
+    wizardTitle('添加曲库插件', '把音乐平台的 .js 插件拖到下方，就可以为 ' + client.displayName + ' 选择曲库。'),
     pluginManager(), actions(back),
   ];
   const drafts = client.slots.map((slot) => ({
@@ -736,8 +735,8 @@ function chooseLibraries(client) {
     });
     save.disabled = !selected.length || missing || invalid || (editing && !state.dirty);
     save.replaceChildren(icon(editing ? 'check' : 'arrow'), editing ? '保存修改' : state.dirty || !linked ? '保存并继续' : '继续');
-    hint.textContent = missing ? '有曲库缺少插件，请添加插件或更换曲库。'
-      : invalid ? '请调整已失效的指定账号。'
+    hint.textContent = missing ? '缺少插件，请添加插件或更换曲库。'
+      : invalid ? '指定的账号已失效，请重新选择。'
         : !selected.length ? '请选择一个曲库。' : '';
   }
   function editRow(draft) {
@@ -762,7 +761,7 @@ function chooseLibraries(client) {
       if (!draft.providerId) return;
       const current = account?.profiles.find((p) => p.active);
       const custom = libraryProfileIds.length || playbackProfileId;
-      const status = !account?.signedIn ? '待登录' : custom ? '已指定账号' : '当前账号 · ' + (current ? profileName(current) : '已登录');
+      const status = !account?.signedIn ? '未登录' : custom ? '已指定账号' : current ? '当前账号 · ' + profileName(current) : '已登录';
       if (account?.signedIn || custom) {
         options.append(el('small', {class: 'muted'}, [status]));
         const details = accountOptions(slot, account, draft.config, () => {
@@ -771,12 +770,12 @@ function chooseLibraries(client) {
         });
         if (keepOpen) details.open = true;
         options.append(details);
-      } else options.append(el('small', {class: 'warn'}, ['保存后登录这个曲库']));
+      } else options.append(el('small', {class: 'warn'}, ['保存后请登录音乐平台']));
     }
     showOptions();
     return el('div', {class: 'slot'}, [
       el('div', {class: 'split'}, [
-        el('div', {}, [el('strong', {}, [slot.label]), muted(native ? slot.slot === 'one' ? '常用曲库' : '可选，和第一个曲库一起搜索' : slot.detail)]),
+        el('div', {}, [el('strong', {}, [slot.label]), muted(native ? slot.slot === 'one' ? '常用曲库' : '添加后可同时搜索两个曲库' : slot.detail)]),
         select,
       ]), options,
     ]);
@@ -789,17 +788,17 @@ function chooseLibraries(client) {
   if (linked) editBoth();
   else editor.append(...firstLibrary(client, drafts, update, editBoth).filter(Boolean));
   return [
-    wizardTitle(editing ? '更改 ' + client.displayName + ' 的曲库' : '给 ' + client.displayName + ' 选曲库', native
-      ? '选好后，在 VirtualDJ 的「网络曲库 → DJMusicBridge」里搜歌。'
-      : '选一个常用的音乐平台，再选它在 DJ 软件里的入口。'),
+    wizardTitle(editing ? '更改 ' + client.displayName + ' 的曲库' : '为 ' + client.displayName + ' 选择曲库', native
+      ? '设置完成后，在 VirtualDJ 的「网络曲库 → DJMusicBridge」里搜歌。'
+      : linked ? '每个入口都可以单独选择音乐平台和账号。' : '先选音乐平台，再选曲库入口。'),
     editor,
-    more('没看到想用的曲库？添加插件', [pluginManager()], client.slots.some((s) => s.status === 'missing')),
+    more('添加曲库插件', [pluginManager()], client.slots.some((s) => s.status === 'missing')),
     footer(back, actions(hint, save)),
   ];
 }
 
 function pluginManager() {
-  if (!state.data.pluginsDir) return muted('当前版本未提供插件目录，请检查是否已正确安装音乐桥。');
+  if (!state.data.pluginsDir) return muted('找不到插件目录，请检查音乐桥是否安装完整。');
   const input = el('input', {type: 'file', accept: '.js,text/javascript,application/javascript', multiple: true, hidden: true});
   async function upload(fileList) {
     const files = [...fileList];
@@ -813,19 +812,19 @@ function pluginManager() {
       }
       const result = await post('plugins/install', {files: payloads});
       const needRestart = result.installed.some((p) => p.needsGatewayRestart);
-      const summary = result.installed.map((p) => p.displayName + (p.unchanged ? ' 已是当前版本' : p.replaced ? ' 已更新' : ' 已添加')).join('、');
+      const summary = result.installed.map((p) => p.displayName + (p.unchanged ? '插件已安装' : p.replaced ? '插件已更新' : '插件已添加')).join('，');
       state.dirty = false;
       const nativeSetup = ['wizard', 'edit'].includes(state.tab) && isNative(currentClient());
       await sync({start: !nativeSetup});
       paint();
-      notice(needRestart ? 'warn' : 'good', summary + (needRestart ? '。请退出并重新打开音乐桥，让新插件生效。' : '。'));
+      notice(needRestart ? 'warn' : 'good', summary + (needRestart ? '。请重启音乐桥，让新插件生效。' : '。'));
     });
   }
   input.onchange = async () => {
     try { await upload(input.files); }
     finally { input.value = ''; }
   };
-  const zone = button('选择插件文件，或拖到这里', () => input.click(), 'drop-zone', 'upload');
+  const zone = button('选择插件文件，或将文件拖到这里', () => input.click(), 'drop-zone', 'upload');
   zone.ondragover = (event) => {
     event.preventDefault();
     zone.classList.add('drag-over');
@@ -838,7 +837,7 @@ function pluginManager() {
     upload(event.dataTransfer.files);
   };
   return el('div', {class: 'plugin-box'}, [
-    zone, input, muted('仅添加来源可信的 .js 文件。同一平台的新插件会替换旧版。'),
+    zone, input, muted('请选择来源可信的 .js 文件。同一平台的新插件会替换旧版。'),
     actions(
       action('打开插件目录', async () => {
         await post('plugins/open-dir');
@@ -849,7 +848,7 @@ function pluginManager() {
         await sync();
         state.dirty = false;
         paint();
-        notice('good', '检测到 ' + state.providers.length + ' 个可用曲库。');
+        notice('good', '找到 ' + state.providers.length + ' 个可用曲库。');
       }, 'quiet', 'rescan'),
     ),
   ]);
@@ -857,8 +856,8 @@ function pluginManager() {
 
 
 async function startManually() {
-  if (!window.confirm('启动会临时修改以下域名的本机 hosts 记录，并监听 443 端口。停止或退出后会还原。系统可能要求管理员授权。\n\n'
-      + state.gateway.domains.join('、') + '\n\n确认启动吗？')) return;
+  if (!window.confirm((state.gateway.running ? '刷新曲库连接吗？' : '连接在线曲库吗？')
+      + '\n\n' + connectionNotice + '\n\n' + state.gateway.domains.join('、'))) return;
   const result = await post('gateway/start');
   if (result.status === 'skipped') throw new Error(result.message || '请先选择需要连接的曲库。');
   state.refreshNeeded = false;
@@ -869,13 +868,13 @@ async function startManually() {
 
 async function installCertificate() {
   const result = await post('integration/install-cert');
-  if (!result.systemTrusted) throw new Error(result.authorizationError || result.message || '证书还未获得系统信任。请检查系统授权后重试。');
+  if (!result.systemTrusted) throw new Error(result.authorizationError || result.message || '系统尚未信任此证书。请确认已授权，再试一次。');
   await sync({scan: true, start: true, retry: true});
   paint(true);
 }
 
 function retryButton() {
-  return action('重试启动', async () => {
+  return action('重新连接', async () => {
     await sync({scan: true, start: true, retry: true});
     paint(true);
   }, 'primary', 'rescan');
@@ -887,7 +886,7 @@ function connect(client, task) {
   if (task.kind === 'login') {
     const account = accountFor(task.slot.providerId);
     if (account) content.push(accountCard(account, true));
-    else content.push(muted('当前版本没有提供这个曲库的账号服务，请检查插件或更换曲库。'));
+    else content.push(muted('暂时无法登录这个平台，请检查曲库插件或更换曲库。'));
     return [...content, actions(back)];
   }
   if (task.kind === 'missing') return [...content, pluginManager(), actions(back)];
@@ -903,11 +902,11 @@ function connect(client, task) {
       paint(true);
     }, 'primary', 'download', '正在安装 VirtualDJ 插件…');
   } else if (task.kind === 'cert') {
-    next = action(task.cta, installCertificate, 'primary', 'check', '正在验证本机证书，请留意系统权限提示…');
+    next = action(task.cta, installCertificate, 'primary', 'check', '正在验证证书，请留意系统授权提示…');
   } else if (task.kind === 'retry') {
     next = retryButton();
   } else if (task.kind === 'start') {
-    next = action(task.cta, startManually, 'primary', 'play', '正在启动音乐桥，请留意系统权限提示…');
+    next = action(task.cta, startManually, 'primary', 'play', '正在连接曲库，请留意系统授权提示…');
   } else if (task.kind === 'rescan') {
     next = button(task.cta, scanAgain, 'primary', 'rescan');
   } else if (task.kind === 'unsupported') {
@@ -943,11 +942,11 @@ function verifyButton(providerId) {
       else if (item.status === 'expired') counts.expired++;
       else counts.unknown++;
     }
-    const summary = [['valid', '个正常'], ['refreshed', '个已刷新'], ['expired', '个需要重新登录'], ['unknown', '个待验证']]
-      .filter(([key]) => counts[key]).map(([key, text]) => counts[key] + ' ' + text).join('，');
+    const summary = [['valid', '正常'], ['refreshed', '已自动刷新'], ['expired', '需要重新登录'], ['unknown', '暂时无法验证']]
+      .filter(([key]) => counts[key]).map(([key, text]) => counts[key] + ' 个账号' + text).join('，');
     await sync({start: true});
     paint();
-    notice(counts.expired || counts.unknown || !summary ? 'warn' : 'good', summary || '没有可检查的账号。');
+    notice(counts.expired || counts.unknown || !summary ? 'warn' : 'good', summary ? summary + '。' : '没有可检查的账号。');
   }, '', 'rescan', '正在检查音乐账号…');
 }
 
@@ -973,8 +972,8 @@ function accountCard(account, guided = false) {
     formBox.hidden = false;
     const image = el('img', {alt: name + ' 登录二维码', hidden: true});
     const placeholder = muted('正在获取二维码…');
-    const status = el('strong', {}, ['正在连接' + name]);
-    const help = muted('请稍候。');
+    const status = el('strong', {}, ['扫码登录']);
+    const help = muted('');
     const refresh = button('刷新二维码', () => openQrLogin(method), '', 'rescan');
     const stop = button('取消', stopQr, 'quiet');
     formBox.replaceChildren(el('div', {class: 'qr-box'}, [
@@ -992,7 +991,7 @@ function accountCard(account, guided = false) {
     const path = '/panel/v1/accounts/' + account.providerId + '/login';
     let closed = false, timer, url;
     const cancel = (endpoint) => api(endpoint, {method: 'DELETE'}).catch(() => {
-      notice('warn', '取消登录请求未送达。请勿再扫描原二维码。');
+      notice('warn', '未能取消登录，请勿再扫刚才的二维码。');
     });
     state.qrCleanup = () => {
       closed = true;
@@ -1004,7 +1003,7 @@ function accountCard(account, guided = false) {
     function failed(message) {
       image.hidden = true;
       placeholder.hidden = false;
-      placeholder.textContent = '请刷新二维码';
+      placeholder.textContent = '请点「刷新二维码」';
       status.textContent = '登录未完成';
       help.textContent = message;
     }
@@ -1015,17 +1014,17 @@ function accountCard(account, guided = false) {
         if (closed) return;
         if (result.status === 'authorized') {
           url = null;
-          await run('正在更新账号…', () => accountChanged(name + ' 已登录。'));
+          await run('正在更新账号…', () => accountChanged('已登录' + name + '。'));
           return;
         }
         if (['expired', 'cancelled', 'error'].includes(result.status)) {
           url = null;
-          failed(result.message || '二维码已过期或已取消，请刷新后重试。');
+          failed(result.message || '登录未完成，请刷新二维码后重试。');
           return;
         }
         if (result.qrimg && image.src !== result.qrimg) image.src = result.qrimg;
-        if (result.status === 'scanned') status.textContent = '请在手机上确认登录';
-        if (result.message) help.textContent = result.message;
+        if (result.status === 'scanned') help.textContent = result.message || '请在手机上确认登录。';
+        else if (result.message) help.textContent = result.message;
         timer = setTimeout(poll, 1000);
       } catch (error) {
         if (!closed) failed(error.message);
@@ -1038,7 +1037,6 @@ function accountCard(account, guided = false) {
       image.src = started.qrimg;
       image.hidden = false;
       placeholder.hidden = true;
-      status.textContent = '用手机扫码登录';
       help.textContent = started.message || '请用手机扫码并确认登录。';
       timer = setTimeout(poll, 1000);
     }).catch((error) => { if (!closed) failed(error.message); });
@@ -1063,14 +1061,14 @@ function accountCard(account, guided = false) {
     });
     const activateCheck = el('input', {type: 'checkbox', checked: true});
     formBox.replaceChildren(
-      el('strong', {}, [targetProfile ? ('更新账号 Cookie：' + (targetProfile.label || targetProfile.id)) : ('添加新的 ' + (account.displayName || account.providerId) + ' 账号')]),
+      el('strong', {}, [targetProfile ? '更新「' + profileName(targetProfile) + '」的 Cookie' : '添加' + name + '账号']),
       labelInput,
       cookieInput,
-      el('label', {class: 'muted'}, [activateCheck, '保存后立即设为当前使用账号']),
+      el('label', {class: 'check'}, [activateCheck, '保存后设为当前账号']),
       el('div', {class: 'actions'}, [
         el('button', {type: 'button', class: 'primary', onclick: () => run('正在检查账号…', async () => {
           const cookie = cookieInput.value.trim();
-          if (!cookie) throw new Error('请先粘贴 Cookie');
+          if (!cookie) throw new Error('请先粘贴 Cookie。');
           const saved = await api('/panel/v1/accounts/' + account.providerId + '/profiles', {
             method: 'POST',
             body: {
@@ -1080,9 +1078,8 @@ function accountCard(account, guided = false) {
               activate: activateCheck.checked,
             },
           });
-          const name = (saved.profile && (saved.profile.nick || saved.profile.label)) || '账号';
-          await accountChanged(name + ' 的账号设置已保存。');
-        })}, ['校验并保存']),
+          await accountChanged(saved.profile ? '已保存账号「' + profileName(saved.profile) + '」。' : '账号已保存。');
+        })}, ['验证并保存']),
         el('button', {type: 'button', onclick: hideForm}, ['取消']),
       ]),
     );
@@ -1094,7 +1091,7 @@ function accountCard(account, guided = false) {
       await api('/panel/v1/accounts/' + account.providerId + '/active', {
         method: 'PUT', body: {profileId: profile.id},
       });
-      await accountChanged(name + ' 已切换到「' + profileName(profile) + '」。');
+      await accountChanged('已切换到「' + profileName(profile) + '」。');
     });
   }
 
@@ -1116,7 +1113,7 @@ function accountCard(account, guided = false) {
       else signIn.append(...form);
     }
   } else {
-    signIn.append(muted('这个平台的曲库插件已移除。重新添加后可以继续使用保存的账号。'),
+    signIn.append(muted('曲库插件已移除。重新添加插件后，就能继续使用已保存的账号。'),
       actions(button('管理曲库插件', () => go('settings'))));
   }
   if (guided) return el('div', {class: 'guided-login'}, [signIn, formBox]);
@@ -1128,7 +1125,7 @@ function accountCard(account, guided = false) {
     if (profile.refreshedAt) details.push('上次刷新 ' + formatTime(profile.refreshedAt));
     if (profile.lastCheckReason) details.push(profile.lastCheckReason);
     const remove = action('删除', async () => {
-      if (!window.confirm('从本机删除「' + profileName(profile) + '」吗？使用这个账号的曲库需要重新选择账号。')) return;
+      if (!window.confirm('从本机删除账号「' + profileName(profile) + '」吗？这会影响所有使用该账号的 DJ 软件。下次使用时需要重新登录。')) return;
       await api('/panel/v1/accounts/' + account.providerId + '/profiles/' + encodeURIComponent(profile.id), {method: 'DELETE'});
       await accountChanged('已删除「' + profileName(profile) + '」。', false);
     }, 'danger');
@@ -1144,15 +1141,15 @@ function accountCard(account, guided = false) {
     ]);
   });
   const logout = action('退出当前账号', async () => {
-    if (!window.confirm('退出' + name + ' 的当前账号吗？' + (linked ? '将影响 ' + linked + '。' : '') + '其他账号会保留。')) return;
+    if (!window.confirm('退出' + name + '的当前账号吗？' + (linked ? linked + ' 将无法继续使用这个账号。' : '') + '其他账号会保留。')) return;
     await post('accounts/' + account.providerId + '/logout');
-    await accountChanged('已退出' + name + ' 的当前账号。', false);
+    await accountChanged('已退出' + name + '的当前账号。', false);
   }, 'danger');
   return el('section', {class: 'card account'}, [
     el('div', {class: 'card-head'}, [
       el('div', {}, [
         el('h3', {}, [name]),
-        muted(linked ? '用于 ' + linked : '尚未连接 DJ 软件'),
+        muted(linked ? '已连接 ' + linked : '尚未连接 DJ 软件'),
       ]),
       el('div', {class: 'row'}, [
         current ? el('strong', {}, [profileName(current)]) : null,
@@ -1169,13 +1166,13 @@ function renderAccounts() {
   const header = el('div', {class: 'page-head'}, [
     el('div', {}, [
       title('音乐账号'),
-      muted('同一平台只需登录一次。切换当前账号会影响所有跟随它的 DJ 软件。'),
+      muted('同一平台只需登录一次。切换账号时，已单独指定账号的 DJ 软件不受影响。'),
     ]),
     state.accounts.some((a) => a.profiles.length) ? verifyButton() : null,
   ]);
   const cards = state.accounts.map((account) => accountCard(account));
   if (!cards.length) cards.push(el('section', {class: 'card'}, [
-    el('h3', {}, ['还没有可登录的曲库']), muted('添加音乐平台的曲库插件后，就可以在这里登录。'), pluginManager(),
+    el('h3', {}, ['还没有曲库插件']), muted('先添加插件，再登录音乐平台。'), pluginManager(),
   ]));
   if (state.lastVerify?.at) cards.push(muted('上次检查 ' + formatTime(state.lastVerify.at)));
   view.replaceChildren(header, ...cards);
@@ -1192,19 +1189,19 @@ function audioOptions() {
   quality.value = cfg.quality;
   const follow = el('input', {type: 'checkbox', checked: !cfg.ignoreClientQuality});
   const allow = el('input', {type: 'checkbox', checked: cfg.allowLowBitrate});
-  const save = action('保存音质', async () => {
+  const save = action('保存', async () => {
     state.audio = await api('/panel/v1/audio', {method: 'PUT', body: {
       quality: quality.value, ignoreClientQuality: !follow.checked, allowLowBitrate: allow.checked,
     }});
     save.disabled = true;
-    notice('good', '音质已保存，从下一首歌开始生效。');
+    notice('good', '已保存。下一首歌将使用新的音质设置。');
   }, 'primary');
   save.disabled = true;
   for (const input of [quality, follow, allow]) input.onchange = () => { save.disabled = false; };
   return [
     el('label', {class: 'split'}, ['首选音质', quality]),
     el('label', {class: 'check'}, [follow, '优先使用 DJ 软件里的音质设置']),
-    el('label', {class: 'check'}, [allow, '没有高音质版本时，允许播放低于 320 kbps 的音源（含 256 kbps AAC）']),
+    el('label', {class: 'check'}, [allow, '允许播放低于 320 kbps 的音源（包括 256 kbps AAC）']),
     actions(save),
   ];
 }
@@ -1213,39 +1210,39 @@ function gatewayOptions() {
   const gw = state.gateway;
   const controls = [];
   if (gw.supported && gw.needsGateway) {
-    controls.push(action(gw.running ? '刷新连接' : '启动音乐桥', startManually, '', 'rescan', '正在启动音乐桥…'));
+    controls.push(action(gw.running ? '刷新连接' : '连接曲库', startManually, '', 'rescan', '正在连接曲库…'));
     controls.push(action(state.plan.certTrusted ? '重新验证证书' : '安装并验证证书', async () => {
       if (!state.plan.certTrusted) return installCertificate();
       const result = await post('integration/verify-cert');
       await sync();
       paint();
-      notice(result.systemTrusted ? 'good' : 'bad', result.systemTrusted ? '本机证书已受信任。' : result.authorizationError || '证书未受信任。');
+      notice(result.systemTrusted ? 'good' : 'bad', result.systemTrusted ? '系统已信任此证书。' : result.authorizationError || '系统尚未信任此证书。');
     }));
   }
   if (gw.running || gw.hostsManaged) controls.push(action('停止网关并还原 hosts', async () => {
-    if (!window.confirm('停止后，使用在线入口的 DJ 软件会暂时断开。要继续吗？')) return;
+    if (!window.confirm('停止网关并还原 hosts 吗？通过网关连接的在线曲库会暂时断开。')) return;
     await post('gateway/stop');
     state.startError = '';
     await sync();
     paint();
-    notice('good', '已停止网关，本次运行期间会保持停止。');
+    notice('good', '网关已停止。重启音乐桥之前，网关不会自动启动。');
   }, 'danger'));
   return [
-    muted('VirtualDJ 原生插件通过本机曲库服务连接，无需启动网关或安装证书。'),
-    gw.needsGateway || gw.running ? muted('其他在线入口使用本机 443 端口和本机根证书。启动会临时修改 hosts，停止或退出后还原。') : null,
+    muted('VirtualDJ 插件直接连接本机曲库，无需启动网关或安装证书。'),
+    gw.needsGateway || gw.running ? muted('其他 DJ 软件通过网关连接曲库，需要使用本机的 443 端口和根证书。网关会临时修改 hosts 文件，停止网关或退出音乐桥后会自动还原。') : null,
     el('p', {}, ['本机曲库服务（17650） · ' + (state.scan.catalogRunning ? '运行中' : '待检查')]),
-    el('p', {}, ['在线入口（443） · ' + (gatewayOn() ? '运行中' : gw.external ? '端口被占用' : gw.needsGateway ? '未启动' : '未使用')]),
+    el('p', {}, ['曲库网关（443） · ' + (gatewayOn() ? '运行中' : gw.external ? '端口被占用' : gw.needsGateway ? '未启动' : '未使用')]),
     gw.needsGateway ? el('p', {}, ['本机证书 · ' + (state.plan.certTrusted ? '已受信任' : '待验证')]) : null,
     state.startError ? el('p', {class: 'warn'}, [state.startError]) : null,
-    gw.domains?.length ? more('涉及的域名', [muted(gw.domains.join('、'))]) : null,
+    gw.domains?.length ? more('查看网关使用的域名', [muted(gw.domains.join('、'))]) : null,
     actions(...controls),
   ];
 }
 
 function healthOptions() {
   const names = {
-    catalog: '本机曲库服务', entry: '在线入口', directory: '外部曲库服务', certificate: '本机证书',
-    plugin: 'VirtualDJ 插件', proxy: '系统代理设置', recovery: '退出恢复',
+    catalog: '本机曲库服务', entry: '曲库网关', directory: '外部曲库服务', certificate: '本机证书',
+    plugin: 'VirtualDJ 插件', proxy: '系统代理设置', recovery: '退出时还原系统设置',
   };
   const statuses = {pass: '正常', fail: '需处理', skipped: '已跳过', pending: '待处理', not_tested: '未检查'};
   const results = el('div', {class: 'results', role: 'status'});
@@ -1260,7 +1257,7 @@ function healthOptions() {
       pill(item.status, statuses[item.status] || item.status),
     ])));
   }, '', 'rescan', '正在检查本机服务…');
-  const diagnostics = action('下载脱敏诊断包', async () => {
+  const diagnostics = action('下载诊断包（已脱敏）', async () => {
     const pack = await post('diagnostics/export');
     const blob = new Blob([JSON.stringify(pack, null, 2)], {type: 'application/json'});
     const link = el('a', {href: URL.createObjectURL(blob), download: 'diagnostic.json'});
@@ -1268,7 +1265,7 @@ function healthOptions() {
     setTimeout(() => URL.revokeObjectURL(link.href), 1000);
   }, '', 'download');
   return [
-    muted('遇到连接问题时，先在这里检查。需要反馈时，可以点右上角「导出日志到桌面」。'),
+    muted('连不上曲库时，先点「开始自检」。需要反馈问题时，点右上角的「导出日志到桌面」。'),
     actions(check, diagnostics), results,
     more('查看最近操作', [el('pre', {class: 'log', id: 'log'}, [state.log || '暂无操作记录'])]),
   ];
@@ -1279,17 +1276,19 @@ function cacheOptions() {
   const update = async () => {
     const cache = await api('/panel/v1/cache');
     const size = (bytes) => (bytes / (1024 * 1024)).toFixed(1) + ' MB';
-    summary.textContent = '音频 ' + cache.audioEntries + ' 项（' + size(cache.audioBytes) + '） · 曲库目录 '
+    summary.textContent = '音频缓存 ' + cache.audioEntries + ' 项（' + size(cache.audioBytes) + '） · 曲库缓存 '
       + cache.catalogEntries + ' 项（' + size(cache.catalogBytes) + '）';
   };
-  const row = actions(...[['audio', '清理音频'], ['catalog', '清理曲库目录'], ['all', '清理全部缓存']].map(([scope, label]) =>
+  const row = actions(...[['audio', '清理音频缓存'], ['catalog', '清理曲库缓存'], ['all', '清理全部缓存']].map(([scope, label]) =>
     action(label, async () => {
       const result = await post('cache/clear', {scope});
       await update();
-      notice(result.failedEntries ? 'warn' : 'good', '已清理 ' + result.removedEntries + ' 项，保留正在播放的 ' + result.skippedActive + ' 项。'
-        + (result.failedEntries ? '另有 ' + result.failedEntries + ' 项清理失败。' : ''));
+      const cleared = result.removedEntries ? '已清理 ' + result.removedEntries + ' 项缓存。' : '';
+      const playing = result.skippedActive ? '已保留 ' + result.skippedActive + ' 个正在播放的文件。' : '';
+      const failed = result.failedEntries ? '有 ' + result.failedEntries + ' 项清理失败。' : '';
+      notice(failed ? 'warn' : 'good', cleared + playing + failed || '没有可清理的缓存。');
     })));
-  const section = settingsGroup('缓存', '仅清理本机缓存，保留正在播放的文件', 'disc', [summary, row]);
+  const section = settingsGroup('缓存', '只清理本机缓存，保留正在播放的文件', 'disc', [summary, row]);
   section.ontoggle = () => {
     if (section.open) update().catch((error) => { summary.textContent = error.message; });
   };
@@ -1300,20 +1299,20 @@ function maintenanceOptions() {
   function restore(uninstall) {
     const label = uninstall ? '移除组件并退出' : '还原系统设置并退出';
     return action(label, async () => {
-      const detail = uninstall ? '还会移除本应用安装的根证书和 VirtualDJ 插件。保留用户数据。' : '';
-      if (!window.confirm('将停止音乐桥，还原本应用修改的系统设置并退出。' + detail + '要继续吗？')) return;
+      const components = uninstall ? '根证书和 VirtualDJ 插件' : '根证书';
+      if (!window.confirm('退出前会还原网络设置，并移除音乐桥安装的' + components + '。音乐账号和其他用户数据会保留。要继续吗？')) return;
       const result = await (uninstall ? post('maintenance/uninstall', {removeUserData: false}) : post('recovery/restore'));
       const failed = result.ok === false || result.report?.failed?.length || result.report?.conflicts?.length;
       nav.replaceChildren();
       document.querySelector('#export-logs').disabled = true;
       view.replaceChildren(el('section', {class: 'card'}, [
         title(failed ? '有些设置未能还原' : '已还原系统设置'),
-        muted(failed ? '请使用应用附带的「紧急还原系统网络」工具检查网络。' : '音乐桥正在退出，可以关闭这个页面。'),
+        muted(failed ? '请运行安装包里的「紧急还原系统网络」工具，检查网络设置。' : '音乐桥正在退出，可以关闭这个页面。'),
       ]));
     }, 'danger');
   }
   return [
-    muted('仅在排查问题或准备卸载时使用。移除组件会一并移除本应用安装的根证书和 VirtualDJ 插件，保留音乐账号。'),
+    muted('还原系统设置会移除音乐桥安装的根证书。如果还要移除 VirtualDJ 插件，请选「移除组件并退出」。音乐账号会保留。'),
     actions(restore(false), restore(true)),
   ];
 }
@@ -1330,17 +1329,17 @@ function renderSettings() {
     el('strong', {}, [p.displayName || p.id]), muted(p.fileName + ' · ' + Math.ceil(p.size / 1024) + ' KB'),
   ]));
   const groups = [
-    settingsGroup('播放音质', '所有 DJ 软件共用，从下一首歌生效', 'music', audioOptions()),
-    settingsGroup('曲库插件', '添加、更新插件，或打开插件目录', 'upload', [
+    settingsGroup('播放音质', '所有 DJ 软件共用，下一首歌开始生效', 'music', audioOptions()),
+    settingsGroup('曲库插件', '添加或更新插件，查看插件目录', 'upload', [
       ...plugins, state.data.pluginsDir ? muted(state.data.pluginsDir) : null, pluginManager(),
     ]),
-    settingsGroup('本机连接', '查看服务状态、管理网关和证书', 'settings', gatewayOptions()),
-    settingsGroup('自检与日志', '检查连接问题，下载诊断包', 'search', healthOptions()),
+    settingsGroup('本机连接', '查看连接状态，管理网关和证书', 'settings', gatewayOptions()),
+    settingsGroup('自检与日志', '排查连接问题，下载诊断包', 'search', healthOptions()),
     cacheOptions(),
     settingsGroup('还原与卸载', '还原系统设置或移除组件', 'back', maintenanceOptions()),
   ];
   view.replaceChildren(
-    el('div', {class: 'page-head'}, [title('设置与帮助'), button('重新开始引导', () => go('wizard'), 'quiet', 'rescan')]),
+    el('div', {class: 'page-head'}, [title('设置与帮助'), button('打开设置向导', () => go('wizard'), 'quiet', 'rescan')]),
     el('section', {class: 'card settings'}, groups),
   );
 }

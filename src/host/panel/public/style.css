@@ -582,13 +582,14 @@ details[open] > summary::after { transform: rotate(225deg); margin-top: 4px; }
 .welcome-disc { width: 240px; max-width: 100%; color: var(--amber); }
 .groove { transform-origin: center; animation: spin-disc 1.8s linear infinite; }
 #welcome-title { font-size: 26px; }
-#proxy-message { margin: 18px 0 26px; line-height: 1.8; text-wrap: pretty; }
+#proxy-message { margin: 18px 0 26px; line-height: 1.8; }
+#proxy-message span { display: inline-block; }
 .welcome-actions { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 16px; }
 #welcome-accept { min-width: 148px; padding: 12px 18px; font-variant-numeric: tabular-nums; }
 #welcome-accept:disabled { opacity: .7; }
-#welcome-choice { font-size: 14px; gap: 6px; animation: enter-panel .28s ease-out; }
+#welcome-choice { display: flex; align-items: center; font-size: 14px; gap: 6px; animation: enter-panel .28s ease-out; }
 #welcome-skip { width: 16px; height: 16px; accent-color: var(--amber); }
-#welcome-error { color: var(--bad); }
+#welcome-error { margin-top: 12px; text-wrap: balance; color: var(--bad); }
 #welcome-error:empty { display: none; }
 @keyframes spin-disc { to { transform: rotate(360deg); } }
 @keyframes enter-panel { from { opacity: 0; transform: translateY(8px) scale(.97); } }

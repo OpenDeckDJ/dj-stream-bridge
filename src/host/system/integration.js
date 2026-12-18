@@ -353,13 +353,13 @@ function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve
       } catch (e) {
         const msg = String(e.stderr || e.message || '');
         if (/canceled|cancelled|-128|user interaction/i.test(msg)) {
-          throw Object.assign(new Error('未完成系统证书信任授权（请在 macOS 系统弹窗中输入密码或使用触控 ID 确认）'), {status: 422, code: 'CERT_AUTH_DENIED'});
+          throw Object.assign(new Error('证书授权未完成。请在 macOS 的提示框中输入密码或使用触控 ID 确认。'), {status: 422, code: 'CERT_AUTH_DENIED'});
         }
         throw e;
       }
     }
     if (process.platform === 'win32') return execFileAsync('certutil', ['-user', '-addstore', 'Root', certPath], {windowsHide: true, timeout: 180000});
-    throw Object.assign(new Error('当前系统不能安装本机信任'), {code: 'UNSUPPORTED'});
+    throw Object.assign(new Error('当前系统不支持安装此根证书。'), {code: 'UNSUPPORTED'});
   }
 
   async function removeTrust(certPath) {
@@ -514,7 +514,7 @@ function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve
     }, async () => {
       await trustCommand(paths.caCert);
       const v = await verifyCert();
-      if (!v.systemTrusted) throw Object.assign(new Error('系统信任验证未通过'), {status: 422, code: 'TLS_NOT_TRUSTED', result: v});
+      if (!v.systemTrusted) throw Object.assign(new Error('系统尚未信任此证书。'), {status: 422, code: 'TLS_NOT_TRUSTED', result: v});
       return {expected: {exists: true, installed: true, fingerprint, systemTrusted: true}};
     });
     if (applied.status === 409) return applied;
@@ -526,7 +526,7 @@ function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve
     if (!fs.existsSync(paths.pluginSource)) return {status: 'fail', code: 'PLUGIN_BUILD_MISSING', message: '请先构建 VirtualDJ 插件'};
     const dest = paths.pluginDest;
     const before = fs.existsSync(dest) ? {exists: true, fingerprint: hashTree(dest), version: bundleVersion(dest)} : {exists: false, fingerprint: null, version: null};
-    if (before.exists && !isPluginOwned(dest)) return {status: 'skipped', code: 'PLUGIN_PROTECTED', message: '已有同名插件，已保留不覆盖'};
+    if (before.exists && !isPluginOwned(dest)) return {status: 'skipped', code: 'PLUGIN_PROTECTED', message: '已有同名插件，已保留原文件。'};
     await fsp.mkdir(paths.pluginDir, {recursive: true});
     const operationId = crypto.randomUUID();
     const backup = before.exists ? path.join(stateDir, 'plugin-backup-' + operationId) : null;
@@ -589,17 +589,17 @@ function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve
     const wantsVdj = !selected || !selected.length || selected.includes('virtualdj');
     return {
       checks: [
-        {id: 'catalog', status: status.ports[17650] === 'listen' ? 'pass' : 'fail', reason: status.ports[17650] === 'listen' ? null : '本机曲库服务尚未监听 17650'},
-        network?.needsHosts === false ? {id: 'entry', status: 'skipped', reason: '当前绑定无需入口服务'}
-          : status.ports[443] === 'listen' ? {id: 'entry', status: 'pass'} : {id: 'entry', status: 'pending', reason: '仅在启动 443 证书通道时监听'},
+        {id: 'catalog', status: status.ports[17650] === 'listen' ? 'pass' : 'fail', reason: status.ports[17650] === 'listen' ? null : '本机曲库服务未启动（端口 17650）。'},
+        network?.needsHosts === false ? {id: 'entry', status: 'skipped', reason: '所选曲库无需使用网关。'}
+          : status.ports[443] === 'listen' ? {id: 'entry', status: 'pass'} : {id: 'entry', status: 'pending', reason: '启动网关后，音乐桥才会监听 443 端口。'},
         status.ports[3000] === 'listen' ? {id: 'directory', status: 'pass'}
-          : options.needsDirectoryApi === true ? {id: 'directory', status: 'fail', reason: '已绑定依赖外部目录 API 的插件，请先启动本机 3000 端口服务'}
-            : {id: 'directory', status: 'skipped', reason: '当前未启用依赖 3000 端口外部 API 的插件'},
+          : options.needsDirectoryApi === true ? {id: 'directory', status: 'fail', reason: '曲库插件需要外部曲库服务。请先在本机启动该服务（端口 3000）。'}
+            : {id: 'directory', status: 'skipped', reason: '当前使用的插件无需外部曲库服务。'},
         {id: 'certificate', status: network?.needsCert === false ? 'skipped' : status.certificate.filesPresent ? status.certificate.status : 'not_tested', authorizationError: status.certificate.authorizationError},
         status.plugin.state === 'installed' ? {id: 'plugin', status: 'pass'}
-          : status.plugin.state === 'protected' ? {id: 'plugin', status: 'skipped', reason: '已有同名插件，已保留不覆盖'}
-            : !wantsVdj ? {id: 'plugin', status: 'skipped', reason: '未勾选 VirtualDJ，已跳过'}
-              : {id: 'plugin', status: 'fail', reason: '尚未安装到 VirtualDJ 插件目录'},
+          : status.plugin.state === 'protected' ? {id: 'plugin', status: 'skipped', reason: '已有同名插件，已保留原文件。'}
+            : !wantsVdj ? {id: 'plugin', status: 'skipped', reason: '未选择 VirtualDJ。'}
+              : {id: 'plugin', status: 'fail', reason: '请在首页选择 VirtualDJ，按提示安装插件。'},
         {id: 'proxy', status: 'pass', listening: status.externalProxy.listening, mutated: false},
         {id: 'recovery', status: 'pass'},
       ],

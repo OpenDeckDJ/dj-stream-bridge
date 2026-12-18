@@ -90,7 +90,7 @@ function createPanelServer(options = {}) {
   const integration = options.integration || {}, recovery = options.recovery || null;
   const bindings = options.bindings || {
     snapshot: () => ({revision: 0, clients: []}),
-    write: async () => { throw Object.assign(new Error('当前没有可切换的槽位'), {status: 404, code: 'SLOT_NOT_FOUND'}); },
+    write: async () => { throw Object.assign(new Error('暂无可切换的曲库入口。'), {status: 404, code: 'SLOT_NOT_FOUND'}); },
   };
   const registry = options.registry || discoverEntryModules();
   const networkPlan = options.networkPlan || (() => registry.networkPlan(bindings.snapshot()));
@@ -177,7 +177,7 @@ function createPanelServer(options = {}) {
     const nativeOnly = chosen.length > 0 && chosen.every((c) => c.clientId === 'virtualdj');
     const certTrusted = lastCert?.systemTrusted === true;
     const network = networkPlan();
-    const skipReason = nativeOnly ? 'VirtualDJ Pro 原生插件无需安装证书' : '当前绑定无需配置证书或 hosts';
+    const skipReason = nativeOnly ? 'VirtualDJ Pro 原生插件无需安装证书' : '所选曲库无需安装证书或修改 hosts。';
     const certStatus = nativeOnly ? 'skipped' : certTrusted ? 'pass'
       : !network.needsCert ? 'skipped'
         : lastCert?.status === 'fail' && lastCert.filesPresent ? 'fail' : 'pending';
@@ -211,7 +211,7 @@ function createPanelServer(options = {}) {
       plugin, pluginState,
       certTrusted, certFingerprint: lastCert?.fingerprint || null, signedInCount,
       nextStep: next ? next.id : 'done',
-      reason: certStatus === 'skipped' ? skipReason : certTrusted ? '本地根证书已就绪，可直接进入下一步。' : null,
+      reason: certStatus === 'skipped' ? skipReason : certTrusted ? '系统已信任音乐桥的根证书。' : null,
       steps,
     };
   }
@@ -243,13 +243,13 @@ function createPanelServer(options = {}) {
     if (!current.supported || !current.needsGateway) return skip;
     if (current.running && current.managedByPanel && current.hostsManaged) return {status: 'pass', already: true, gateway: current};
     const health = await checkHealth();
-    if (!lastCert?.systemTrusted) return {...skip, setup: '请从首页选择要连接的软件，完成本机证书验证。'};
+    if (!lastCert?.systemTrusted) return {...skip, setup: '请在首页选择 DJ 软件，按提示验证证书。'};
     if (health.checks.some((c) => c.status === 'fail') || !health.checks.some((c) => c.id === 'catalog' && c.status === 'pass')) {
       const failure = health.checks.find((c) => c.status === 'fail');
-      return {...skip, setup: failure?.id === 'plugin' ? '请先在首页选择 VirtualDJ，完成插件安装。'
-        : (failure?.reason || '本机连接检查未通过。') + ' 请在「设置与帮助」中查看自检结果。'};
+      return {...skip, setup: failure?.id === 'plugin' ? '请在首页选择 VirtualDJ，按提示安装插件。'
+        : (failure?.reason || '本机连接检查未通过。') + '请到「设置与帮助 → 自检与日志」里点「开始自检」。'};
     }
-    if (current.external) throw Object.assign(new Error('端口 ' + current.port + ' 已被其他程序占用，请先关闭占用程序。'), {status: 409, code: 'PORT_IN_USE'});
+    if (current.external) throw Object.assign(new Error('端口 ' + current.port + ' 已被占用，请先关闭正在使用它的程序。'), {status: 409, code: 'PORT_IN_USE'});
     if (stopped || !configuredSlot()) return skip;
     const domains = networkPlan().interceptDomains;
     const scope = JSON.stringify(domains);
@@ -270,7 +270,7 @@ function createPanelServer(options = {}) {
       if (started.status === 'skipped') return started;
       const state = started.gateway || await gateway.status();
       if (!state.running || !state.managedByPanel || !state.hostsManaged) {
-        throw Object.assign(new Error('桥接服务启动后未就绪，请检查自检结果。'), {status: 503, code: 'GATEWAY_START_FAILED'});
+        throw Object.assign(new Error('曲库网关启动失败，请到「设置与帮助 → 自检与日志」里点「开始自检」。'), {status: 503, code: 'GATEWAY_START_FAILED'});
       }
       return {...started, gateway: state};
     })();
@@ -320,10 +320,10 @@ function createPanelServer(options = {}) {
     if (site === 'cross-site') return {status: 403, code: 'BAD_ORIGIN', message: '已拒绝跨站请求'};
     const sid = parseCookies(req.headers.cookie).panel_session;
     const session = sid && sessions.has(sid) ? {sid, ...sessions.get(sid)} : null;
-    if (!session) return {status: 401, code: 'NO_SESSION', message: '请从本机启动地址重新进入'};
+    if (!session) return {status: 401, code: 'NO_SESSION', message: '连接已失效，请从音乐桥菜单重新打开控制面板。'};
     if (!write) return {session};
     if (req.headers.origin !== 'http://' + expectedHost() || site !== 'same-origin') return {status: 403, code: 'BAD_ORIGIN', message: '来源校验失败'};
-    if (req.headers['x-panel-csrf'] !== session.csrf) return {status: 403, code: 'BAD_CSRF', message: '缺少或错误的校验值'};
+    if (req.headers['x-panel-csrf'] !== session.csrf) return {status: 403, code: 'BAD_CSRF', message: '请求验证失败，请刷新页面后重试。'};
     return {session};
   }
 
@@ -379,7 +379,7 @@ function createPanelServer(options = {}) {
     for (const [s, p] of entries) {
       if (!CLIENT_NAME.test(s) || !(p === null || (typeof p === 'string' && PROVIDER_NAME.test(p)))) return fail(res, 422, 'BAD_PROVIDER', '槽位目标无效');
     }
-    if (bindings.snapshot().revision !== expectedRevision) return fail(res, 409, 'REVISION_MISMATCH', '设置已更新，请刷新后重试', true);
+    if (bindings.snapshot().revision !== expectedRevision) return fail(res, 409, 'REVISION_MISMATCH', '设置已更改，请重新加载设置后再试。', true);
     let saved;
     if (singleSlot) {
       saved = await bindings.write(client, singleSlot, slots[singleSlot], expectedRevision);
@@ -437,7 +437,7 @@ function createPanelServer(options = {}) {
       const network = networkPlan();
       if (!network.needsCert) {
         recordPanel(res, {status: 'skipped', code: 'NO_DOMAINS'});
-        return ok(res, {status: 'skipped', code: 'NO_DOMAINS', message: '当前绑定无需安装证书', wizard: plan()});
+        return ok(res, {status: 'skipped', code: 'NO_DOMAINS', message: '所选曲库无需安装证书。', wizard: plan()});
       }
       const result = lastCert = await integration.installCert({domains: network.interceptDomains});
       note(res, {kind: 'certificate', status: result.status}, result);
@@ -693,7 +693,7 @@ function createPanelServer(options = {}) {
     if (m === 'POST' && (r === '/panel/v1/recovery/restore' || r === '/panel/v1/maintenance/uninstall')) {
       const isRestore = r.endsWith('/restore');
       res.panelAction = isRestore ? 'restore' : 'uninstall';
-      if (!recovery) return fail(res, 503, 'NO_RECOVERY', '恢复引擎不可用');
+      if (!recovery) return fail(res, 503, 'NO_RECOVERY', '暂时无法还原系统设置。');
       await stopBridge();
       const result = isRestore
         ? {report: await recovery.restore(null, {kinds: ['hosts', 'ca', 'service', 'network', 'proxyBackup']}), exiting: true}
@@ -713,7 +713,7 @@ function createPanelServer(options = {}) {
     if (req.headers.host !== expectedHost() && boundPort) return fail(res, 403, 'BAD_HOST', '仅允许本机面板地址');
     if (req.method === 'GET' && url.pathname === '/' && url.searchParams.has('token')) {
       const token = url.searchParams.get('token');
-      if (!launchTokens.has(token) || sessions.has('used:' + token)) return fail(res, 401, 'BAD_TOKEN', '启动地址已失效');
+      if (!launchTokens.has(token) || sessions.has('used:' + token)) return fail(res, 401, 'BAD_TOKEN', '链接已失效，请从音乐桥菜单重新打开控制面板。');
       launchTokens.delete(token);
       sessions.set('used:' + token, true);
       const sid = randomBytes(32).toString('base64url'), csrf = randomBytes(32).toString('base64url');

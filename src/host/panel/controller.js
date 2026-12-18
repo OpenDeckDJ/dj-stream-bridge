@@ -72,7 +72,7 @@ function bindingApi(store, root) {
   if (typeof store?.current !== 'function') return null;
   const checkRev = (expected) => {
     const current = store.current();
-    if (current.revision !== expected) throw Object.assign(new Error('设置已更新，请刷新后重试'), {status: 409, code: 'REVISION_MISMATCH'});
+    if (current.revision !== expected) throw Object.assign(new Error('设置已更改，请重新加载设置后再试。'), {status: 409, code: 'REVISION_MISMATCH'});
     return current;
   };
   return {
@@ -95,7 +95,7 @@ function bindingApi(store, root) {
         return {revision: store.current().revision, slot: saved.slot, providerId, bound: saved.bound};
       }
       const item = current.get(client, slot);
-      if (!item) throw Object.assign(new Error('未绑定的槽位'), {status: 404, code: 'SLOT_NOT_FOUND'});
+      if (!item) throw Object.assign(new Error('这个入口还没有连接曲库。'), {status: 404, code: 'SLOT_NOT_FOUND'});
       const saved = await store.writeSlot({client, slot, provider: providerId, expectedBindingId: item.bindingId, expectedBindingRevision: item.bindingRevision});
       return {revision: store.current().revision, slot: saved.slot, providerId, bound: saved.bound};
     },
@@ -147,7 +147,7 @@ function accountApi(root, store, services) {
     if (!file) throw Object.assign(new Error('未找到对应的曲库插件'), {status: 404, code: 'PLUGIN_MISSING'});
     const plugin = loadPlugin(file);
     if (typeof plugin.createAuth !== 'function') {
-      throw Object.assign(new Error('该插件不支持扫码登录，请使用 Cookie 导入'), {status: 501, code: 'QR_UNSUPPORTED'});
+      throw Object.assign(new Error('这个插件不支持扫码登录，请选择「导入 Cookie」。'), {status: 501, code: 'QR_UNSUPPORTED'});
     }
     const authMod = tryRequire('../../bridge/accounts/auth');
     const auth = plugin.createAuth({
@@ -156,7 +156,7 @@ function accountApi(root, store, services) {
       helpers: {auth: authMod || undefined},
     });
     if (!auth || typeof auth.beginLogin !== 'function' || typeof auth.checkLogin !== 'function') {
-      throw Object.assign(new Error('该插件未实现扫码登录接口，请使用 Cookie 导入'), {status: 501, code: 'QR_UNSUPPORTED'});
+      throw Object.assign(new Error('这个插件不支持扫码登录，请选择「导入 Cookie」。'), {status: 501, code: 'QR_UNSUPPORTED'});
     }
     return auth;
   }
@@ -184,16 +184,16 @@ function accountApi(root, store, services) {
   }
 
   async function saveProfileInternal(providerId, {profileId, label, cookie, uid: hintUid = '', nick: hintNick = '', activate = true} = {}) {
-    if (!loaded) throw Object.assign(new Error('当前模式不支持账号存储'), {status: 501, code: 'UNSUPPORTED'});
+    if (!loaded) throw Object.assign(new Error('当前模式无法保存账号。'), {status: 501, code: 'UNSUPPORTED'});
     const trimmed = String(cookie || '').trim();
-    if (!trimmed || /[\r\n]/.test(trimmed)) throw Object.assign(new Error('Cookie 不能为空，且不能包含换行符'), {status: 400, code: 'BAD_COOKIE'});
+    if (!trimmed || /[\r\n]/.test(trimmed)) throw Object.assign(new Error('请将 Cookie 粘贴为一行，内容不能为空。'), {status: 400, code: 'BAD_COOKIE'});
     let uid = hintUid ? String(hintUid) : '', nick = hintNick ? String(hintNick) : '';
     let finalCookie = trimmed, status = 'valid', verifiedAt = null, refreshedAt = null;
     if (typeof verifier?.verifyAndRefreshCookie === 'function') {
       const check = await verifier.verifyAndRefreshCookie(providerId, trimmed, {
         api: services?.api, allowDirect: true, pluginsDir,
       });
-      if (check.status === 'expired') throw Object.assign(new Error('Cookie 校验未通过：' + (check.reason || '登录态已失效，请重新提取')), {status: 400, code: 'INVALID_COOKIE'});
+      if (check.status === 'expired') throw Object.assign(new Error('Cookie 验证失败。' + (check.reason || '登录已过期，请重新登录。')), {status: 400, code: 'INVALID_COOKIE'});
       if (check.status === 'valid' || check.status === 'refreshed') {
         uid = check.uid || uid; nick = check.nick || nick; finalCookie = check.cookie || trimmed; status = check.status;
         verifiedAt = new Date().toISOString();
@@ -221,7 +221,7 @@ function accountApi(root, store, services) {
     },
     lastVerify: () => lastVerifyState,
     async startLogin(providerId, {method = '', label = '', activate = true} = {}) {
-      if (!loaded) throw Object.assign(new Error('当前模式不支持账号存储'), {status: 501, code: 'UNSUPPORTED'});
+      if (!loaded) throw Object.assign(new Error('当前模式无法保存账号。'), {status: 501, code: 'UNSUPPORTED'});
       for (const existing of [...qrSessions.values()]) {
         if (existing.providerId === providerId && !existing.done) dropQrSession(existing.id);
       }
@@ -230,7 +230,7 @@ function accountApi(root, store, services) {
       const deadline = Date.now() + 180_000;
       const started = await auth.beginLogin({method: method || undefined, deadline, signal: abort.signal});
       const qrimg = started?.qrimg || started?.image || null;
-      if (!qrimg) throw Object.assign(new Error('插件未返回有效二维码图片'), {status: 502, code: 'QR_UNAVAILABLE'});
+      if (!qrimg) throw Object.assign(new Error('未能获取登录二维码，请刷新后重试。'), {status: 502, code: 'QR_UNAVAILABLE'});
       const id = randomUUID();
       const flow = {
         ...started,
@@ -244,18 +244,18 @@ function accountApi(root, store, services) {
       };
       const sess = {
         id, providerId, method: flow.method, label: String(label || '').trim(), activate: activate !== false,
-        status: 'waiting', message: started.message || '请使用手机扫描二维码', qrimg,
+        status: 'waiting', message: started.message || '请用手机扫码并确认登录。', qrimg,
         expiresAt: flow.deadline, abort, done: false, cancelled: false, profile: null, reapTimer: null,
       };
       qrSessions.set(id, sess);
       (async () => {
         while (!sess.done && !sess.cancelled && !abort.signal.aborted) {
-          if (Date.now() >= flow.deadline) { finishQrSession(sess, 'expired', '二维码已过期，请刷新重试'); return; }
+          if (Date.now() >= flow.deadline) { finishQrSession(sess, 'expired', '二维码已过期，请刷新后重试。'); return; }
           let state;
           try { state = await auth.checkLogin(flow); }
           catch (err) {
             if (sess.cancelled || abort.signal.aborted) return finishQrSession(sess, 'cancelled', '已取消登录');
-            sess.message = '连接暂时波动，正在重试…';
+            sess.message = '连接中断，正在重试…';
             await sleepAbort(1500, abort.signal);
             continue;
           }
@@ -265,15 +265,15 @@ function accountApi(root, store, services) {
             sess.qrimg = flow.qrimg = flow.image = state.qrimg || state.image;
             if (state.key) flow.key = state.key;
             sess.status = 'waiting';
-            sess.message = state.message || '二维码已自动更新，请扫描新码';
+            sess.message = state.message || '二维码已更新，请重新扫码。';
           } else if (st === 'scanned') {
             sess.status = 'scanned';
-            sess.message = state.message || '已扫码，请在手机上点击确认';
+            sess.message = state.message || '请在手机上确认登录。';
           } else if (st === 'waiting') {
             sess.status = 'waiting';
             if (state.message) sess.message = state.message;
           } else if (st === 'authorized') {
-            if (!state.account?.cookie) return finishQrSession(sess, 'error', '扫码已完成，但未收到有效登录凭据');
+            if (!state.account?.cookie) return finishQrSession(sess, 'error', '扫码成功，但登录信息无效。请刷新二维码后重试。');
             try {
               const saved = await saveProfileInternal(providerId, {
                 label: sess.label,
@@ -284,22 +284,22 @@ function accountApi(root, store, services) {
               });
               return finishQrSession(sess, 'authorized', '登录成功！', {profile: saved});
             } catch (err) {
-              return finishQrSession(sess, 'error', err.message || '保存扫码登录结果失败');
+              return finishQrSession(sess, 'error', err.message || '未能保存账号，请重新扫码登录。');
             }
           } else if (st === 'refused' || st === 'cancelled') {
-            return finishQrSession(sess, 'cancelled', state.message || '已在手机端取消登录');
+            return finishQrSession(sess, 'cancelled', state.message || '已在手机上取消登录。');
           } else if (st === 'expired') {
-            return finishQrSession(sess, 'expired', state.message || '二维码已过期，请刷新重试');
+            return finishQrSession(sess, 'expired', state.message || '二维码已过期，请刷新后重试。');
           }
           await sleepAbort(flow.longPoll ? 150 : 1200, abort.signal);
         }
-      })().catch((err) => finishQrSession(sess, 'error', err?.message || '扫码登录异常'));
+      })().catch((err) => finishQrSession(sess, 'error', err?.message || '扫码登录失败，请重试。'));
       return {sessionId: id, providerId, method: sess.method, status: sess.status, message: sess.message, qrimg: sess.qrimg, expiresAt: sess.expiresAt};
     },
     pollLogin(providerId, sessionId) {
       const sess = qrSessions.get(sessionId);
       if (!sess || sess.providerId !== providerId) {
-        throw Object.assign(new Error('扫码会话已结束，请重新发起'), {status: 404, code: 'LOGIN_SESSION_GONE'});
+        throw Object.assign(new Error('本次登录已结束，请刷新二维码后重试。'), {status: 404, code: 'LOGIN_SESSION_GONE'});
       }
       return {
         sessionId: sess.id, providerId: sess.providerId, method: sess.method,
