@@ -3,6 +3,8 @@
 #include "json.h"
 
 #include <algorithm>
+#include <deque>
+#include <future>
 
 namespace vdj {
 namespace {
@@ -122,6 +124,7 @@ struct FolderPage {
 struct TrackPage {
   std::vector<Track> items;
   std::optional<int> nextOffset;
+  int64_t total = 0;
 };
 
 Folder parseFolder(const Value& value) {
@@ -189,6 +192,7 @@ FolderPage parseFolderPage(const Value& value) {
 
 TrackPage parseTrackPage(const Value& value) {
   TrackPage page;
+  if (const Value* total = value.get("total")) page.total = total->asInt().value_or(0);
   if (const Value* items = value.get("items"); items && items->type == Type::Array) {
     for (const Value& item : items->a) page.items.push_back(parseTrack(item));
   }
@@ -197,16 +201,33 @@ TrackPage parseTrackPage(const Value& value) {
 }
 
 std::vector<Track> readTrackPages(const HttpClient& http, const std::string& path, CancelToken* cancel) {
+  constexpr int pageSize = 200;
+  constexpr int maxPages = 500;
+  const auto target = path + "&limit=" + std::to_string(pageSize) + "&offset=";
+  auto readPage = [&](int64_t start) {
+    return parseTrackPage(parseBody(checked(http, "GET", target + std::to_string(start), cancel)));
+  };
   std::vector<Track> all;
+  std::deque<std::future<TrackPage>> pending;
   int offset = 0;
-  for (int page = 0; page < 500; ++page) {
-    const std::string target = path + "&limit=200&offset=" + std::to_string(offset);
-    const Value body = parseBody(checked(http, "GET", target, cancel));
-    TrackPage parsed = parseTrackPage(body);
+  for (int page = 0; page < maxPages; ++page) {
+    TrackPage parsed = pending.empty() ? readPage(offset) : pending.front().get();
+    if (!pending.empty()) pending.pop_front();
     all.insert(all.end(), parsed.items.begin(), parsed.items.end());
     if (!parsed.nextOffset) return all;
-    if (*parsed.nextOffset <= offset) throw CatalogError(502, "upstream_error", "曲库或音频暂时不可用");
-    offset = *parsed.nextOffset;
+    const int next = *parsed.nextOffset;
+    if (next <= offset) throw CatalogError(502, "upstream_error", "曲库或音频暂时不可用");
+    // 短页会改变后续偏移量。搜索的取消令牌只跟踪一个连接，保留串行读取。
+    if (next - offset != pageSize) {
+      pending.clear();
+    } else if (!cancel) {
+      for (int i = static_cast<int>(pending.size()); i < 4 && page + i + 1 < maxPages; ++i) {
+        const int64_t start = static_cast<int64_t>(next) + i * pageSize;
+        if (start >= parsed.total) break;
+        pending.push_back(std::async(std::launch::async, readPage, start));
+      }
+    }
+    offset = next;
   }
   throw CatalogError(502, "upstream_error", "曲库或音频暂时不可用");
 }

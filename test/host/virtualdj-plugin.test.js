@@ -135,7 +135,7 @@ test('D01 入口标识、插件信息与导出符号', {timeout: 180000}, async 
   assert.equal(info.pluginName, 'DJ Music Bridge');
   assert.equal(info.author, 'DJ Stream Bridge');
   assert.equal(info.description, 'Local catalog bridge for VirtualDJ');
-  assert.equal(info.version, '1.0.1');
+  assert.equal(info.version, '1.0.2');
   assert.equal(info.flags, 0);
   assert.equal(info.bitmapNull, true);
   assert.equal(info.description.includes('VirtualDJ'), true);
@@ -338,6 +338,32 @@ test('D04 曲目映射、JSON 与分块响应', {timeout: 60000}, async (t) => {
   assert.equal(later.uniqueId, ids.uniqueId('one', 'alpha', 'row-200'));
   assert.equal(later.comment, '曲库 1');
   assert.equal(later.streamUrl, '');
+});
+
+test('D04b 大歌单并行读取，按原顺序合并并尊重短页的下一偏移量', async (t) => {
+  await ensureBuild();
+  const total = 1450;
+  let active = 0, peak = 0;
+  const provider = {
+    async getPlaylistTracks(_id, {offset, limit}) {
+      peak = Math.max(peak, ++active);
+      await delay(offset === 200 ? 40 : 10);
+      active -= 1;
+      const count = Math.min(offset === 600 ? 150 : limit, total - offset);
+      const items = Array.from({length: count}, (_, i) => track(String(offset + i), {title: String(offset + i)}));
+      return {items, total};
+    },
+  };
+  const {port} = await serve(t, {
+    slots: new Map([['one', 'alpha']]),
+    plugins: pluginsOf({alpha: {provider}}),
+    services: signedServices({authenticated: true, login: true}),
+  });
+  const folderId = ids.folderPath('one', 'alpha', 'playlist', 'many');
+  const result = await runHarness(port, [bundlePath, 'folder', folderId]);
+  assert.equal(result.hr, S_OK);
+  assert.deepEqual(result.tracks.map((row) => row.title), Array.from({length: total}, (_, i) => String(i)));
+  assert.ok(peak > 1 && peak <= 4, '最大并发 ' + peak);
 });
 
 test('D05 异步搜索读取全部分页，合并槽位并只结束一次', {timeout: 60000}, async (t) => {
