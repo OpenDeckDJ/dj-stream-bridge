@@ -70,6 +70,18 @@ test('A01 合法配置按 one、two 和自定义槽位解析', async (t) => {
   assert.equal(Object.isFrozen(snapshot.list('djay')), true);
 });
 
+test('启动时跳过的曲库保留原选择，重新加载后才进入活动路由', async (t) => {
+  const {store} = storeFor(t, [{client: 'virtualdj', slots: {one: 'blue', two: null}}], {
+    prepare: ({rows, phase}) => ({rows: phase === 'start' ? [] : rows}),
+  });
+  const first = await store.reload();
+  assert.equal(first.hasClient('virtualdj'), false);
+  assert.deepEqual(store.unloaded(), [{client: 'virtualdj', slot: 'one', provider: 'blue'}]);
+  await store.upsertClientSlots({client: 'virtualdj', slots: {one: 'blue'}, expectedRevision: first.revision});
+  assert.deepEqual(store.unloaded(), []);
+  assert.equal(store.current().get('virtualdj', 'one').provider, 'blue');
+});
+
 test('A02 缺失必填字段时配置失败', () => {
   assert.throws(() => validateBindings({client: 'djay'}), /应用配置数组/);
   assert.throws(() => validateBindings([null]), /必须是对象/);

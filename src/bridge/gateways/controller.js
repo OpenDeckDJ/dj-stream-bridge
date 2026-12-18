@@ -75,7 +75,7 @@ function createGatewayController({root, stateDir, sharedDir, cliPath, host, serv
       hostsManaged: hosts.managed === true,
       domains,
       needsGateway: domains.length > 0,
-      reason: !domains.length ? '请先在「软件与槽位」中为 DJ 软件绑定曲库插件' : null,
+      reason: !domains.length ? '请先在首页选择 DJ 软件并连接曲库。' : null,
     };
   }
 
@@ -125,7 +125,7 @@ function createGatewayController({root, stateDir, sharedDir, cliPath, host, serv
     const network = networkPlan();
     const domains = network?.interceptDomains || [];
     if (!domains.length) {
-      return {status: 'skipped', code: 'NO_DOMAINS', message: '请先在「软件与槽位」中为至少一个 DJ 软件绑定曲库插件，再启动替换网关', gateway: await status()};
+      return {status: 'skipped', code: 'NO_DOMAINS', message: '当前曲库无需启动网关。请在首页查看各软件的连接状态。', gateway: await status()};
     }
     await integration.ensureMaterials({domains});
     let cert = await integration.verifyCert();

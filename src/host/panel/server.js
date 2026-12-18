@@ -153,30 +153,62 @@ function createPanelServer(options = {}) {
     for (const s of streams) s.write(payload);
   }
 
+  function libraries() {
+    const providers = new Map();
+    for (const item of bindings.providers?.() || []) {
+      if (typeof item === 'string') providers.set(item, item);
+      else providers.set(item.id, item.displayName || item.id);
+    }
+    const byId = new Map(accounts.list().map((account) => [account.providerId, account]));
+    function slotStatus(client, {slot, providerId}) {
+      if (!providerId) return 'empty';
+      if (!providers.has(providerId)) return 'missing';
+      const account = byId.get(providerId);
+      if (!account?.signedIn) return 'login';
+      const {libraryProfileIds, playbackProfileId} = slotAccounts.get(client, slot);
+      const ids = playbackProfileId ? [...libraryProfileIds, playbackProfileId] : libraryProfileIds;
+      return ids.every((id) => account.profiles.some((p) => p.id === id && p.signedIn)) ? 'ready' : 'profile';
+    }
+    return {providers, byId, slotStatus};
+  }
+
   function plan() {
     const chosen = discovered.filter((c) => selected.includes(c.clientId));
-    const nativeOnly = chosen.length > 0 && chosen.every((c) => c.clientId === 'virtualdj' && c.edition === 'pro');
+    const nativeOnly = chosen.length > 0 && chosen.every((c) => c.clientId === 'virtualdj');
     const certTrusted = lastCert?.systemTrusted === true;
     const network = networkPlan();
-    const skipReason = nativeOnly ? '纯 VirtualDJ Pro 模式跳过系统信任' : '当前绑定无需配置证书或 hosts';
-    const certStatus = certTrusted && !nativeOnly ? 'pass'
+    const skipReason = nativeOnly ? 'VirtualDJ Pro 原生插件无需安装证书' : '当前绑定无需配置证书或 hosts';
+    const certStatus = nativeOnly ? 'skipped' : certTrusted ? 'pass'
       : !network.needsCert ? 'skipped'
         : lastCert?.status === 'fail' && lastCert.filesPresent ? 'fail' : 'pending';
     const healthChecks = Array.isArray(lastHealth?.checks) ? lastHealth.checks : [];
-    const healthFails = healthChecks.filter((i) => i?.status === 'fail');
+    const healthFails = healthChecks.filter((i) => i?.status === 'fail' &&
+      !(nativeOnly && ['entry', 'certificate'].includes(i.id)));
     const healthStatus = !healthChecks.length ? 'pending' : healthFails.length ? 'fail' : 'pass';
-    const signedInCount = (accounts.list() || []).filter((i) => i?.signedIn).length;
+    const {byId, slotStatus} = libraries();
+    const saved = new Map(bindings.snapshot().clients.map((c) => [c.client, c.slots]));
+    const statuses = chosen.map(({clientId}) => (saved.get(clientId) || [])
+      .filter((slot) => slot.providerId).map((slot) => slotStatus(clientId, slot)));
+    const pending = bindings.unloaded?.().some(({client}) => selected.includes(client));
+    const linked = !pending && statuses.length > 0 && statuses.every((slots) => slots.length && !slots.includes('missing'));
+    const signedIn = linked && statuses.every((slots) => slots.every((status) => status === 'ready'));
+    const signedInCount = [...byId.values()].filter((i) => i.signedIn).length;
+    const pluginState = lastPlugin?.state || discovered.find((c) => c.clientId === 'virtualdj')?.pluginState;
+    const plugin = !chosen.some((c) => c.clientId === 'virtualdj') ? 'skipped'
+      : pluginState === 'installed' ? 'pass' : pluginState === 'protected' ? 'protected' : 'required';
     const steps = [
-      {id: 'discover', title: '选择你使用的 DJ 软件', status: chosen.length ? 'pass' : 'pending'},
-      {id: 'certificate', title: '准备所需组件', status: certStatus, reason: certStatus === 'skipped' ? skipReason : certTrusted ? '本地根证书已通过系统信任验证' : null},
-      {id: 'health', title: '检查连接与插件', status: healthStatus, reason: healthFails.length ? '还有 ' + healthFails.length + ' 项未通过，请查看下方提示或自检页' : null},
-      {id: 'login', title: '登录音乐账号，播放第一首歌', status: signedInCount > 0 ? 'pass' : 'pending'},
+      {id: 'discover', title: '选择 DJ 软件', status: chosen.length ? 'pass' : 'pending'},
+      {id: 'library', title: '选择曲库', status: linked ? 'pass' : 'pending'},
+      {id: 'login', title: '登录所选曲库', status: signedIn ? 'pass' : 'pending'},
+      {id: 'plugin', title: '安装 VirtualDJ 插件', status: plugin === 'required' ? 'pending' : plugin === 'protected' ? 'skipped' : plugin},
+      {id: 'certificate', title: '检查本机证书', status: certStatus, reason: certStatus === 'skipped' ? skipReason : null},
+      {id: 'health', title: '检查本机连接', status: healthStatus, reason: healthFails.length ? '有 ' + healthFails.length + ' 项需要处理' : null},
     ];
     const next = steps.find((s) => s.status !== 'pass' && s.status !== 'skipped');
     return {
       selected, networkPlan: network,
       certificate: certStatus === 'pending' || certStatus === 'fail' ? 'required' : certStatus,
-      plugin: chosen.some((c) => c.clientId === 'virtualdj') ? (lastPlugin?.state === 'installed' ? 'pass' : 'required') : 'skipped',
+      plugin, pluginState,
       certTrusted, certFingerprint: lastCert?.fingerprint || null, signedInCount,
       nextStep: next ? next.id : 'done',
       reason: certStatus === 'skipped' ? skipReason : certTrusted ? '本地根证书已就绪，可直接进入下一步。' : null,
@@ -195,17 +227,10 @@ function createPanelServer(options = {}) {
 
   // A saved account for an unrelated or removed plugin cannot complete setup.
   function configuredSlot() {
-    const installed = new Set(bindings.providers().map((item) => typeof item === 'string' ? item : item.id));
-    const signedIn = new Map(accounts.list().filter((item) => item.signedIn).map((item) => [item.providerId, item]));
+    const {slotStatus} = libraries();
     return bindings.snapshot().clients.some(({client, slots}) =>
       client !== 'virtualdj' && selected.includes(client) && discovered.some((c) => c.clientId === client) &&
-      slots.some(({slot, providerId}) => {
-        const account = signedIn.get(providerId);
-        if (!account || !installed.has(providerId)) return false;
-        const {libraryProfileIds, playbackProfileId} = slotAccounts.get(client, slot);
-        const ids = playbackProfileId ? [...libraryProfileIds, playbackProfileId] : libraryProfileIds;
-        return ids.every((id) => account.profiles.some((profile) => profile.id === id && profile.signedIn));
-      }));
+      slots.some((slot) => slotStatus(client, slot) === 'ready'));
   }
 
   async function startWhenReady({retry, consent}) {
@@ -218,9 +243,11 @@ function createPanelServer(options = {}) {
     if (!current.supported || !current.needsGateway) return skip;
     if (current.running && current.managedByPanel && current.hostsManaged) return {status: 'pass', already: true, gateway: current};
     const health = await checkHealth();
-    if (!lastCert?.systemTrusted) return {...skip, setup: '请在向导中完成本机证书验证。'};
+    if (!lastCert?.systemTrusted) return {...skip, setup: '请从首页选择要连接的软件，完成本机证书验证。'};
     if (health.checks.some((c) => c.status === 'fail') || !health.checks.some((c) => c.id === 'catalog' && c.status === 'pass')) {
-      return {...skip, setup: '自检有未通过的项目，请查看向导。'};
+      const failure = health.checks.find((c) => c.status === 'fail');
+      return {...skip, setup: failure?.id === 'plugin' ? '请先在首页选择 VirtualDJ，完成插件安装。'
+        : (failure?.reason || '本机连接检查未通过。') + ' 请在「设置与帮助」中查看自检结果。'};
     }
     if (current.external) throw Object.assign(new Error('端口 ' + current.port + ' 已被其他程序占用，请先关闭占用程序。'), {status: 409, code: 'PORT_IN_USE'});
     if (stopped || !configuredSlot()) return skip;
@@ -302,32 +329,32 @@ function createPanelServer(options = {}) {
 
   function bindingsView() {
     const base = bindings.snapshot() || {revision: 0, clients: []};
+    const {providers, byId, slotStatus} = libraries();
     const byClient = new Map((base.clients || []).map((i) => [i.client, {...i, slots: Array.isArray(i.slots) ? i.slots.map((s) => ({...s})) : []}]));
-    for (const clientId of selected.length ? selected : discovered.map((i) => i.clientId)) {
-      const meta = discovered.find((i) => i.clientId === clientId);
-      if (!byClient.has(clientId)) {
-        byClient.set(clientId, {client: clientId, displayName: meta?.displayName || clientId, slots: [{slot: 'one', providerId: null}, {slot: 'two', providerId: null}]});
-      } else {
-        const entry = byClient.get(clientId);
-        if (meta && !entry.displayName) entry.displayName = meta.displayName;
-        for (const s of ['one', 'two']) if (!entry.slots.some((x) => x.slot === s)) entry.slots.push({slot: s, providerId: null});
-      }
+    for (const {client, slot, provider} of bindings.unloaded?.() || []) {
+      const entry = byClient.get(client) || {client, slots: []};
+      entry.slots.push({slot, providerId: provider, status: providers.has(provider) ? 'inactive' : 'missing'});
+      byClient.set(client, entry);
+    }
+    for (const {clientId, displayName} of discovered) {
+      const entry = byClient.get(clientId) || {client: clientId, slots: []};
+      entry.displayName = displayName;
+      byClient.set(clientId, entry);
     }
     for (const entry of byClient.values()) {
+      for (const slot of ['one', 'two']) if (!entry.slots.some((s) => s.slot === slot)) entry.slots.push({slot, providerId: null});
+      entry.slots.sort((a, b) => a.slot.localeCompare(b.slot));
       const slotMeta = bindings.slotMeta?.(entry.client) || registry.slotMetaFor(entry.client);
       for (const s of entry.slots) {
         const info = slotMeta[s.slot];
         if (info) { s.label = info.label; s.detail = info.detail || null; }
         s.accountConfig = slotAccounts.get(entry.client, s.slot);
+        s.status ??= slotStatus(entry.client, s);
       }
     }
-    const providerMap = new Map();
-    for (const item of bindings.providers?.() || []) {
-      if (typeof item === 'string') providerMap.set(item, item);
-      else if (item?.id) providerMap.set(item.id, item.displayName || item.id);
-    }
-    for (const acc of accounts.list() || []) {
-      if (acc?.providerId && !providerMap.has(acc.providerId)) providerMap.set(acc.providerId, acc.displayName || acc.providerId);
+    const providerMap = new Map(providers);
+    for (const acc of byId.values()) {
+      if (!providerMap.has(acc.providerId)) providerMap.set(acc.providerId, acc.displayName || acc.providerId);
     }
     const installed = options.pluginsDir
       ? installedPluginsInDir(options.pluginsDir).map(({id, displayName, fileName, size, updatedAt}) => ({id, displayName, fileName, size, updatedAt}))
@@ -338,7 +365,7 @@ function createPanelServer(options = {}) {
     return {
       revision: base.revision || 0, clients: [...byClient.values()],
       providers: [...providerMap.keys()],
-      providerOptions: [...providerMap.entries()].map(([id, displayName]) => ({id, displayName})),
+      providerOptions: [...providerMap].map(([id, displayName]) => ({id, displayName, installed: providers.has(id)})),
       installedPlugins: installed,
       slotAccounts: slotAccounts.getAll(),
       pluginsDir: options.pluginsDir || null,
@@ -398,7 +425,11 @@ function createPanelServer(options = {}) {
       if (snap.certificate) lastCert = snap.certificate;
       if (snap.plugin) lastPlugin = snap.plugin;
       note(res, {kind: 'scan', count: discovered.length});
-      return ok(res, {clients: discovered, selected, environment: snap.externalProxy || null, wizard: plan()});
+      return ok(res, {
+        clients: discovered, selected, environment: snap.externalProxy || null, wizard: plan(),
+        catalogRunning: snap.ports ? snap.ports[17650] === 'listen' && Boolean(options.bindings) : null,
+        scanFailed: Boolean(snap.discoveryError),
+      });
     }
     if (m === 'GET' && r === '/panel/v1/integration/plan') return ok(res, plan());
     if (m === 'POST' && r === '/panel/v1/integration/install-cert') {

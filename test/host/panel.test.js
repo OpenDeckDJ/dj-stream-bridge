@@ -539,9 +539,64 @@ test('清理缓存保留正在播放的文件，恢复和二次卸载都不动�
   assert.equal(fs.readFileSync(path.join(root, 'state', 'user-note.txt'), 'utf8'), 'keep');
 });
 
+test('向导按所选软件检查曲库、插件和账号，已有其他配置时仍可选择新软件', async (t) => {
+  let slots = [], installed = true, signedIn = false;
+  const panel = await openPanel({
+    bindings: {
+      snapshot: () => ({revision: 1, clients: [
+        {client: 'djay', slots: [{slot: 'one', providerId: 'amber'}]},
+        {client: 'virtualdj', slots},
+      ]}),
+      providers: () => installed ? ['amber', 'blue'] : ['amber'],
+    },
+    integration: {
+      inspect: async () => ({
+        clients: [{clientId: 'djay'}, {clientId: 'virtualdj', running: true}, {clientId: 'rekordbox'}],
+        ports: {17650: 'listen'}, plugin: {state: 'installed'},
+      }),
+      health: async () => ({checks: [{id: 'catalog', status: 'pass'}]}),
+    },
+    accounts: {list: () => [
+      {providerId: 'amber', signedIn: true},
+      {providerId: 'blue', signedIn, profiles: [{id: 'guest', signedIn: false}]},
+    ]},
+  });
+  t.after(() => panel.close());
+  const session = await sessionFor(panel);
+  const write = async (path, body, method = 'POST') => (await request(panel.port, {
+    path: '/panel/v1/' + path, method, body: JSON.stringify(body), headers: writeHeaders(panel, session),
+  })).json.data;
+  const read = async (path) => (await request(panel.port, {
+    path: '/panel/v1/' + path, headers: {cookie: session.cookie},
+  })).json.data;
+  const status = async () => (await read('bindings')).clients.find((c) => c.client === 'virtualdj').slots[1].status;
+  const scan = await write('discovery/scan', {select: ['virtualdj']});
+  assert.equal(scan.catalogRunning, true);
+  assert.equal(scan.wizard.nextStep, 'library');
+  assert.equal(scan.wizard.plugin, 'pass');
+  assert.equal((await read('bindings')).clients.find((c) => c.client === 'rekordbox').slots.length, 2);
+  slots = [{slot: 'one', providerId: 'amber'}, {slot: 'two', providerId: 'blue'}];
+  assert.equal((await write('health/run', {})).wizard.nextStep, 'login');
+  assert.equal(await status(), 'login');
+  signedIn = true;
+  assert.equal((await read('integration/plan')).nextStep, 'done');
+  assert.equal(await status(), 'ready');
+  installed = false;
+  assert.equal(await status(), 'missing');
+  assert.equal((await read('integration/plan')).nextStep, 'library');
+  installed = true;
+  await write('clients/virtualdj/slot-accounts', {slots: {two: {libraryProfileIds: ['guest']}}}, 'PUT');
+  assert.equal(await status(), 'profile');
+  assert.equal((await read('integration/plan')).nextStep, 'login');
+});
+
 test('已安装的根证书和已登录账号会自动推进向导步骤，自检有失败项时不误报完成', async (t) => {
   let healthOk = false;
   const panel = await openPanel({
+    bindings: {
+      snapshot: () => ({revision: 1, clients: [{client: 'rekordbox', slots: [{slot: 'one', providerId: 'blue'}]}]}),
+      providers: () => ['blue'],
+    },
     integration: {
       async inspect() {
         return {

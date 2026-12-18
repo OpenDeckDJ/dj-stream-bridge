@@ -90,7 +90,7 @@ function resolveBindingPaths(rows) {
 
 function createBindingStore({file, prepare, resolvePaths = resolveBindingPaths, debounceMs = 150, watch = false} = {}) {
   if (!file) throw new Error('缺少绑定文件路径');
-  let snapshot = emptySnapshot(), closed = false, watcher = null, timer = null, running = null;
+  let snapshot = emptySnapshot(), unloaded = [], closed = false, watcher = null, timer = null, running = null;
   let again = false, lastStamp = null, lastError = null, publishedBaseline = null, writeChain = Promise.resolve();
   const subscribers = new Set(), slotRevisions = new Map();
 
@@ -165,6 +165,10 @@ function createBindingStore({file, prepare, resolvePaths = resolveBindingPaths, 
       const candidate = publishSnapshot(publishedRows, prepared.paths || paths, previous.revision + 1, slotRevisions);
       prepared.commit?.();
       snapshot = candidate;
+      // Keep saved choices visible to the panel without registering unavailable providers.
+      unloaded = rows.flatMap(({client, slots}) => Object.entries(slots)
+        .filter(([slot, provider]) => provider && !candidate.get(client, slot))
+        .map(([slot, provider]) => ({client, slot, provider})));
     } catch (e) { await dispose(created); return settleFailure(e, candidateStamp, previous); }
     if (stamp() === candidateStamp) {
       try { const bytes = fs.readFileSync(file); publishedBaseline = {hash: digest(bytes), bytes: Buffer.from(bytes)}; }
@@ -305,6 +309,7 @@ function createBindingStore({file, prepare, resolvePaths = resolveBindingPaths, 
   return {
     get closed() { return closed; },
     current: () => snapshot,
+    unloaded: () => unloaded,
     reload: () => enqueue(),
     watch: () => arm(),
     subscribe: (fn) => (subscribers.add(fn), () => subscribers.delete(fn)),

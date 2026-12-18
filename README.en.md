@@ -41,8 +41,8 @@
 1. **Download & Launch**:
    - **macOS**: Extract `DJ-Music-Bridge-macOS-arm64.zip`, drag **`DJ Music Bridge.app`** to Applications, and double-click to launch (first run on unsigned build: right-click → **Open**).
    - **Windows**: Extract `DJ-Music-Bridge-Windows-x64.zip` and double-click the single-file **`DJ Music Bridge.exe`** (lives cleanly in the system tray).
-2. **Add Your Library Plugin(s)**: Click **Open Plugins Folder** in the Control Panel or menu bar / system tray, drop your plaintext plugin file(s) (`*.js`), and click Refresh.
-3. **Finish setup**, sign in to your library and save the slot bindings. Approve the domain list once. The bridge starts when ready after you reopen the panel or sign in. Respond to any OS permission prompts. Use **Retry** if startup fails.
+2. **Pick a DJ app and a library.** Choose one of the detected apps, then choose your music platform. If the list is empty, drag a trusted `.js` library plugin into the panel.
+3. **Select Save and continue** (保存并继续). Sign in to the selected platform if prompted. Review any system changes before approving them. When the guide reaches the playback step, leave the bridge running and return to your DJ app.
 4. **To quit**, right-click the macOS Dock icon and select **Quit**, or right-click the Windows tray icon and select **Quit DJ Music Bridge**. For troubleshooting, use **Export logs to desktop** at the top right of the panel before quitting.
 
 ### Using a proxy at the same time
@@ -67,44 +67,46 @@ See the [macOS proxy settings](https://support.apple.com/guide/mac-help/mchlp259
 
 ## Control Panel Tour
 
-### 1. Four-Step Setup Wizard (Auto-Detects Local DJ Apps)
+### 1. Connect your first library
 
-Automatically scans installed DJ apps on macOS and Windows with version and live status badges. Pure **VirtualDJ Pro** setups skip CA trust automatically.
-
-<p align="center">
-  <img src="docs/assets/panel-wizard.png" alt="Four-Step Setup Wizard" width="94%" />
-</p>
-
-### 2. One-Click 443 Gateway · Global Audio Quality · B2B Multi-Account & VIP Delegation
-
-- **One-Click 443 Gateway**: Issues on-demand local certs and managed `hosts` for your active slots; stops and rolls back cleanly when you quit.
-- **Global Audio Quality**: Pick **Lossless (FLAC)**, **Extreme (320k)**, or **Standard** once for all DJ apps (overriding individual DJ app toggles on the very next track).
-- **B2B Multi-Account Matrix**:
-  - **VIP Delegation**: Browse a friend's playlists while streaming lossless audio through your VIP account.
-  - **Merged B2B Playlists**: Check multiple accounts on one slot to merge and deduplicate playlists with `[Account Name]` prefixes.
-  - **Independent Dual Slots**: Bind two slots to different accounts of the same provider or mix providers freely with instant hot-reload.
+The guide takes you through choosing an app, picking a library, connecting it and trying a track. Start with one platform or select 连接两个曲库或指定账号 for two libraries or specific accounts. The screenshots use example data.
 
 <p align="center">
-  <img src="docs/assets/panel-slots-b2b.png" alt="443 Gateway, Global Audio Quality & B2B Slots" width="94%" />
+  <img src="docs/assets/panel-wizard.png" alt="Choose a DJ app from the scan results" width="94%" />
 </p>
+
+### 2. Find a track in your DJ app
+
+- **VirtualDJ** uses a native plugin and skips certificate and gateway setup. Restart VirtualDJ after installing it. Select **Online Music → DJMusicBridge** in the sidebar. Even if you see `0 Songs`, type a title or artist in the search field above the track list. Drag a result onto a deck and press Play.
+- **djay, Serato and rekordbox** require one more step on first use. Open the TIDAL or SoundCloud entry you chose and select **Log in** in the DJ app. Each entry can use a different library. Home shows which one to open.
+
+Once you have saved a connection, the panel opens on Home (首页). Select an app to see its libraries, accounts and next action. Use 更改曲库 to change its libraries. If a plugin is missing, add it back and select 重新加载曲库 to reuse the saved connection.
 
 <p align="center">
-  <img src="docs/assets/b2b-routing.svg" alt="B2B Multi-Account & VIP Delegation Matrix" width="94%" />
+  <img src="docs/assets/panel-slots-b2b.png" alt="Home shows two VirtualDJ libraries, their accounts and where to search" width="94%" />
 </p>
 
-### 3. Shared Multi-Account Vault & Startup Cookie Verification
+### 3. Manage accounts and playback quality
 
-Save multiple accounts per provider and share them across every DJ app; cookies are verified and auto-refreshed at startup.
+Music accounts (音乐账号) lists the current account for each platform and the apps that use it. Select 管理已保存的账号 to switch accounts. For a back-to-back set, open 首页 → 更改曲库 → 指定账号与合并歌单. Choose playlist sources and a playback account for each entry.
 
 <p align="center">
-  <img src="docs/assets/panel-accounts.png" alt="Shared Multi-Account Vault" width="94%" />
+  <img src="docs/assets/panel-accounts.png" alt="Music accounts and their linked DJ apps" width="94%" />
 </p>
+
+<details>
+<summary>See how merged playlists work for B2B sets</summary>
+
+<img src="docs/assets/b2b-routing.svg" alt="Playlist sources and playback accounts" width="94%" />
+</details>
+
+Open 设置与帮助 → 播放音质 to choose lossless, high or standard quality. Changes take effect on the next track. Settings and help also includes plugins, connection checks, cache management and system recovery.
 
 ---
 
 ## FAQ & Safe Cleanup
 
-- **How do I restore my system?** Click **Stop Gateway & Restore hosts** in the panel or quit the app from the menu bar / system tray — changes roll back automatically. Even if the app crashes, run the standalone backup script `紧急还原系统网络.command` (macOS) or `紧急还原系统网络.bat` (Windows) beside the app to restore `hosts` and DNS immediately.
+- **How do I restore my system?** Open 设置与帮助 → 本机连接 and select **Stop gateway and restore hosts** or quit the app from the menu bar / system tray — changes roll back automatically. Even if the app crashes, run the standalone backup script `紧急还原系统网络.command` (macOS) or `紧急还原系统网络.bat` (Windows) beside the app to restore `hosts` and DNS immediately.
 - **Will this touch Clash / Stash / system proxies?** Never. Active proxy settings remain untouched.
 - **Why are no third-party music plugins bundled?** This repository only ships the neutral open-core bridge; drop your own plugins into `plugins/`.
 

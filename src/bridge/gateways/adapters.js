@@ -10,8 +10,8 @@ module.exports = [
     slot: 'one',
     slotMeta(client) {
       return client === 'virtualdj'
-        ? {label: '原生插件曲库 1（兼 TIDAL 入口）', detail: '显示在 VirtualDJ「DJ Music Bridge」在线源第 1 项'}
-        : {label: '替换 TIDAL 入口', detail: '接管软件内 TIDAL 流媒体曲库'};
+        ? {label: '曲库 1', detail: '在 DJMusicBridge 里搜索'}
+        : {label: 'TIDAL', detail: '在 DJ 软件里点 TIDAL 的「登录」'};
     },
     domains({clients}) {
       if (!managed(clients)) return {intercept: [], passthrough: []};
@@ -32,8 +32,8 @@ module.exports = [
     slot: 'two',
     slotMeta(client) {
       return client === 'virtualdj'
-        ? {label: '原生插件曲库 2（兼 SoundCloud 入口）', detail: '显示在 VirtualDJ「DJ Music Bridge」在线源第 2 项'}
-        : {label: '替换 SoundCloud 入口', detail: '接管软件内 SoundCloud 流媒体曲库'};
+        ? {label: '曲库 2', detail: '在 DJMusicBridge 里一起搜索'}
+        : {label: 'SoundCloud', detail: '在 DJ 软件里点 SoundCloud 的「登录」'};
     },
     domains({clients}) {
       return {intercept: managed(clients) ? second : [], passthrough: []};

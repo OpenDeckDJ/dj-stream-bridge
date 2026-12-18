@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>本机控制面板</title>
+  <title>DJ 音乐桥 · 本机控制面板</title>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -29,17 +29,38 @@
       <p id="welcome-error" role="alert"></p>
     </div>
   </dialog>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="disc" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="3"/><path d="M5 12a7 7 0 0 1 7-7m7 7a7 7 0 0 1-7 7"/></symbol>
+    <symbol id="home" viewBox="0 0 24 24"><path d="M3 10 12 3l9 7v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1Z"/></symbol>
+    <symbol id="accounts" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21v-1a8 6 0 0 1 16 0v1"/></symbol>
+    <symbol id="settings" viewBox="0 0 24 24"><path d="M3 6h3m5 0h10M3 18h10m5 0h3"/><circle cx="8.5" cy="6" r="2.5"/><circle cx="15.5" cy="18" r="2.5"/></symbol>
+    <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></symbol>
+    <symbol id="rescan" viewBox="0 0 24 24"><path d="M20 5v5h-5M4 19v-5h5M4 9a8.5 8.5 0 0 1 15-2l1 3M4 14l1 3a8.5 8.5 0 0 0 15-2"/></symbol>
+    <symbol id="check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
+    <symbol id="back" viewBox="0 0 24 24"><path d="M4 12h16m-9-7-7 7 7 7"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></symbol>
+    <symbol id="edit" viewBox="0 0 24 24"><path d="m4 15 12-12 5 5L9 20l-6 1Zm9-9 5 5"/></symbol>
+    <symbol id="music" viewBox="0 0 24 24"><path d="M9 17V6l11-3v11M9 10l11-3"/><ellipse cx="6" cy="17" rx="3" ry="2.5"/><ellipse cx="17" cy="14" rx="3" ry="2.5"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><path d="M6 4v16l14-8Z"/></symbol>
+    <symbol id="upload" viewBox="0 0 24 24"><path d="M12 15V3m-5 5 5-5 5 5M4 16v4h16v-4"/></symbol>
+    <symbol id="search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.5"/></symbol>
+  </svg>
   <header class="top">
-    <div>
-      <p class="eyebrow">本机控制</p>
-      <h1>DJ 音乐桥</h1>
+    <div class="top-inner">
+      <h1><svg class="icon" aria-hidden="true"><use href="#disc"/></svg>DJ 音乐桥</h1>
+      <nav id="tabs" aria-label="面板导航"></nav>
+      <button id="export-logs" type="button" disabled>
+        <svg class="icon" aria-hidden="true"><use href="#download"/></svg>导出日志到桌面
+      </button>
+      <div id="export-status" role="status"></div>
     </div>
-    <nav id="tabs" aria-label="面板分区"></nav>
-    <button id="export-logs" type="button" class="primary" disabled>导出日志到桌面</button>
-    <div id="export-status" role="status"></div>
   </header>
-  <div id="bridge-status" role="status" hidden></div>
+  <div id="feedback" role="status" hidden></div>
   <main id="view"></main>
+  <div id="activity" role="status" hidden></div>
   <script src="/app.js"></script>
 </body>
 </html>

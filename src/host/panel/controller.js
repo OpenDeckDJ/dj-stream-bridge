@@ -77,6 +77,7 @@ function bindingApi(store, root) {
   };
   return {
     providers: () => (root ? installedPlugins(root).map(({id, displayName}) => ({id, displayName})) : []),
+    unloaded: () => store.unloaded(),
     snapshot() {
       const current = store.current();
       return {
