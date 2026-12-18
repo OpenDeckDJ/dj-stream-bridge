@@ -495,7 +495,7 @@ if (!noBuild) {
   if (!fs.existsSync(path.join(mediaDir, isWin ? 'ffmpeg.exe' : 'ffmpeg'))) {
     run('bash', ['scripts/build-media.sh', process.platform + '-' + archLabel]);
   }
-  if (!fs.existsSync(routePeerPath)) run(process.execPath, [path.join(root, 'native/routepeer/build.js')]);
+  run(process.execPath, [path.join(root, 'native/routepeer/build.js')]);
   if (!fs.existsSync(vdjSource)) run(process.execPath, [path.join(root, 'native/virtualdj/build.js')]);
 }
 
