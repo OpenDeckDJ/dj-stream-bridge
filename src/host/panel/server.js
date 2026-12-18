@@ -8,6 +8,8 @@ const {discoverEntryModules} = require('../entries');
 const {installedPluginsInDir, installPluginBuffer} = require('../plugins');
 const {createAudioSettingsStore} = require('../catalog/audio-settings');
 const {createSlotAccountsStore} = require('../accounts/slot-accounts');
+const {recordDiagnostic, readDiagnostics} = require('../diagnostics');
+const {writeDesktopLog} = require('./desktop-log');
 
 const BODY_LIMIT = 64 * 1024;
 const PLUGIN_UPLOAD_LIMIT = 2 * 1024 * 1024;
@@ -117,7 +119,33 @@ function createPanelServer(options = {}) {
   );
   let discovered = [], selected = [], lastCert = null, lastPlugin = null, lastHealth = null, boundPort = 0;
 
-  function note(entry) {
+  let selectionExplicit = false, startJob = null, stopped = false, startError = null;
+  const preferencesFile = options.stateDir && path.join(options.stateDir, 'panel-preferences.json');
+  let preferences = preferencesFile && fs.existsSync(preferencesFile)
+    ? JSON.parse(fs.readFileSync(preferencesFile, 'utf8')) : {};
+
+  function savePreferences(patch) {
+    const next = {...preferences, ...patch};
+    if (preferencesFile) {
+      fs.mkdirSync(options.stateDir, {recursive: true});
+      fs.writeFileSync(preferencesFile + '.tmp', JSON.stringify(next), {mode: 0o600});
+      fs.renameSync(preferencesFile + '.tmp', preferencesFile);
+    }
+    preferences = next;
+  }
+
+  function recordPanel(res, {
+    status = 'pass', code, syscall, client, count, bound, running, quality, allowLowBitrate,
+    ignoreClientQuality, replaced, unchanged, hostReloaded, gatewayReloaded, needsGatewayRestart,
+  } = {}) {
+    recordDiagnostic(options.stateDir, {
+      kind: 'panel', action: res.panelAction, status, code, syscall, client, count, bound, running, quality,
+      allowLowBitrate, ignoreClientQuality, replaced, unchanged, hostReloaded, gatewayReloaded, needsGatewayRestart,
+    });
+  }
+
+  function note(res, entry, details = entry) {
+    recordPanel(res, details);
     const safe = redactDiagnostics({at: Date.now(), ...entry});
     events.push(safe);
     if (events.length > 200) events.shift();
@@ -156,13 +184,90 @@ function createPanelServer(options = {}) {
     };
   }
 
+  async function checkHealth() {
+    lastHealth = await integration.health({selectedClients: selected, networkPlan: networkPlan()});
+    const check = lastHealth.checks.find((item) => item.id === 'certificate');
+    if (check && check.status !== 'skipped') {
+      lastCert = {...lastCert, status: check.status, systemTrusted: check.status === 'pass'};
+    }
+    return lastHealth;
+  }
+
+  // A saved account for an unrelated or removed plugin cannot complete setup.
+  function configuredSlot() {
+    const installed = new Set(bindings.providers().map((item) => typeof item === 'string' ? item : item.id));
+    const signedIn = new Map(accounts.list().filter((item) => item.signedIn).map((item) => [item.providerId, item]));
+    return bindings.snapshot().clients.some(({client, slots}) =>
+      client !== 'virtualdj' && selected.includes(client) && discovered.some((c) => c.clientId === client) &&
+      slots.some(({slot, providerId}) => {
+        const account = signedIn.get(providerId);
+        if (!account || !installed.has(providerId)) return false;
+        const {libraryProfileIds, playbackProfileId} = slotAccounts.get(client, slot);
+        const ids = playbackProfileId ? [...libraryProfileIds, playbackProfileId] : libraryProfileIds;
+        return ids.every((id) => account.profiles.some((profile) => profile.id === id && profile.signedIn));
+      }));
+  }
+
+  async function startWhenReady({retry, consent}) {
+    const skip = {status: 'skipped'};
+    if (stopped || !networkPlan().needsHosts) return skip;
+    await options.startupVerification;
+    if (!configuredSlot()) return skip;
+    if (startError && !retry) throw startError;
+    const current = await gateway.status();
+    if (!current.supported || !current.needsGateway) return skip;
+    if (current.running && current.managedByPanel && current.hostsManaged) return {status: 'pass', already: true, gateway: current};
+    const health = await checkHealth();
+    if (!lastCert?.systemTrusted) return {...skip, setup: '请在向导中完成本机证书验证。'};
+    if (health.checks.some((c) => c.status === 'fail') || !health.checks.some((c) => c.id === 'catalog' && c.status === 'pass')) {
+      return {...skip, setup: '自检有未通过的项目，请查看向导。'};
+    }
+    if (current.external) throw Object.assign(new Error('端口 ' + current.port + ' 已被其他程序占用，请先关闭占用程序。'), {status: 409, code: 'PORT_IN_USE'});
+    if (stopped || !configuredSlot()) return skip;
+    const domains = networkPlan().interceptDomains;
+    const scope = JSON.stringify(domains);
+    // Only reuse consent for the exact set of domains shown to the local user.
+    if (JSON.stringify(preferences.gatewayDomains) !== scope) {
+      if (JSON.stringify(consent) !== scope) return {...skip, confirmationDomains: domains};
+      savePreferences({gatewayDomains: domains});
+    }
+    return gateway.start({requireTrusted: true});
+  }
+
+  async function startBridge(body) {
+    if (startJob) return startJob;
+    if (!body.automatic) stopped = false;
+    if (body.retry || !body.automatic) startError = null;
+    startJob = (async () => {
+      const started = body.automatic ? await startWhenReady(body) : await gateway.start();
+      if (started.status === 'skipped') return started;
+      const state = started.gateway || await gateway.status();
+      if (!state.running || !state.managedByPanel || !state.hostsManaged) {
+        throw Object.assign(new Error('桥接服务启动后未就绪，请检查自检结果。'), {status: 503, code: 'GATEWAY_START_FAILED'});
+      }
+      return {...started, gateway: state};
+    })();
+    try { return await startJob; }
+    catch (error) { startError = error; throw error; }
+    finally { startJob = null; }
+  }
+
+  async function stopBridge() {
+    stopped = true;
+    if (startJob) await Promise.allSettled([startJob]);
+    return gateway.stop();
+  }
+
   function send(res, status, payload, extra) {
     const body = JSON.stringify(payload);
     res.writeHead(status, {...SECURITY_HEADERS, 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body), ...extra});
     res.end(body);
   }
   const ok = (res, data, status = 200) => send(res, status, {ok: true, data, requestId: randomUUID()});
-  const fail = (res, status, code, message, retryable = false) => send(res, status, {ok: false, error: {code, message, retryable}, requestId: randomUUID()});
+  function fail(res, status, code, message, retryable = false, cause) {
+    if (res.panelAction) recordPanel(res, {status: 'fail', code: cause?.code || code, syscall: cause?.syscall});
+    send(res, status, {ok: false, error: {code, message, retryable}, requestId: randomUUID()});
+  }
   const expectedHost = () => '127.0.0.1:' + boundPort;
 
   async function jsonBody(req, limit = BODY_LIMIT) {
@@ -251,19 +356,18 @@ function createPanelServer(options = {}) {
     let saved;
     if (singleSlot) {
       saved = await bindings.write(client, singleSlot, slots[singleSlot], expectedRevision);
-      note({kind: 'binding', client, slot: singleSlot, bound: slots[singleSlot] !== null});
     } else if (typeof bindings.writeClient === 'function') {
       saved = await bindings.writeClient(client, slots, expectedRevision);
-      note({kind: 'binding', client, count: entries.length});
     } else {
       let rev = expectedRevision;
       for (const [s, p] of entries) rev = (await bindings.write(client, s, p, rev))?.revision || rev + 1;
       saved = {revision: rev, client, slots};
-      note({kind: 'binding', client, count: entries.length});
     }
     if (slotAccountsPatch && typeof slotAccountsPatch === 'object' && !Array.isArray(slotAccountsPatch)) {
       slotAccounts.setClient(client, slotAccountsPatch);
     }
+    note(res, singleSlot ? {kind: 'binding', client, slot: singleSlot, bound: slots[singleSlot] !== null}
+      : {kind: 'binding', client, count: entries.length});
     return ok(res, saved || bindings.snapshot());
   }
 
@@ -272,55 +376,81 @@ function createPanelServer(options = {}) {
     if (auth.status) return fail(res, auth.status, auth.code, auth.message, auth.status === 409);
     const r = url.pathname, m = req.method;
 
-    if (m === 'GET' && r === '/panel/v1/bootstrap') return ok(res, {csrfToken: auth.session.csrf, wizard: plan(), environment: {platform: process.platform, panelPort: boundPort}});
+    if (m === 'GET' && r === '/panel/v1/bootstrap') return ok(res, {csrfToken: auth.session.csrf, showProxyNotice: preferences.hideProxyNotice !== true, wizard: plan(), environment: {platform: process.platform, panelPort: boundPort}});
+    if (m === 'POST' && r === '/panel/v1/proxy-notice/dismiss') {
+      savePreferences({hideProxyNotice: true});
+      return ok(res, {showProxyNotice: false});
+    }
     if (m === 'GET' && r === '/panel/v1/overview') return ok(res, {clients: discovered.map(publicClient), health: lastHealth, playback: {active: options.activeReaders?.() || 0}, pending: plan().steps.filter((s) => s.status === 'pending').map((s) => s.id)});
     if (m === 'POST' && r === '/panel/v1/discovery/scan') {
+      res.panelAction = 'scan';
       const body = await jsonBody(req);
-      if (Array.isArray(body.select)) selected = body.select.filter((i) => typeof i === 'string' && CLIENT_NAME.test(i));
+      if (Array.isArray(body.select)) {
+        selectionExplicit = true;
+        selected = body.select.filter((i) => typeof i === 'string' && CLIENT_NAME.test(i));
+      }
       const snap = typeof integration.inspect === 'function' ? await integration.inspect() : {clients: []};
       discovered = (snap.clients || []).map(publicClient);
+      if (!selectionExplicit) {
+        const saved = bindings.snapshot().clients.filter((row) => row.slots.some((slot) => slot.providerId));
+        selected = saved.map((row) => row.client).filter((id) => discovered.some((c) => c.clientId === id));
+      }
       if (snap.certificate) lastCert = snap.certificate;
       if (snap.plugin) lastPlugin = snap.plugin;
-      note({kind: 'scan', count: discovered.length});
+      note(res, {kind: 'scan', count: discovered.length});
       return ok(res, {clients: discovered, selected, environment: snap.externalProxy || null, wizard: plan()});
     }
     if (m === 'GET' && r === '/panel/v1/integration/plan') return ok(res, plan());
     if (m === 'POST' && r === '/panel/v1/integration/install-cert') {
+      res.panelAction = 'certificate_install';
       const network = networkPlan();
-      if (!network.needsCert) return ok(res, {status: 'skipped', code: 'NO_DOMAINS', message: '当前绑定无需安装证书', wizard: plan()});
+      if (!network.needsCert) {
+        recordPanel(res, {status: 'skipped', code: 'NO_DOMAINS'});
+        return ok(res, {status: 'skipped', code: 'NO_DOMAINS', message: '当前绑定无需安装证书', wizard: plan()});
+      }
       const result = lastCert = await integration.installCert({domains: network.interceptDomains});
-      note({kind: 'certificate', status: result.status});
+      note(res, {kind: 'certificate', status: result.status}, result);
       return ok(res, {...result, wizard: plan()});
     }
-    if (m === 'POST' && r === '/panel/v1/integration/verify-cert') { lastCert = await integration.verifyCert(); return ok(res, {...lastCert, wizard: plan()}); }
+    if (m === 'POST' && r === '/panel/v1/integration/verify-cert') {
+      res.panelAction = 'certificate_verify';
+      lastCert = await integration.verifyCert();
+      recordPanel(res, lastCert);
+      return ok(res, {...lastCert, wizard: plan()});
+    }
     if (m === 'POST' && r === '/panel/v1/integration/install-vdj-plugin') {
+      res.panelAction = 'vdj_install';
       const resP = await integration.installVirtualDJPlugin();
       if (resP?.plugin) lastPlugin = resP.plugin;
-      note({kind: 'plugin', status: resP.status});
+      note(res, {kind: 'plugin', status: resP.status}, resP);
       return ok(res, {...resP, wizard: plan()});
     }
     if (m === 'POST' && r === '/panel/v1/integration/uninstall-vdj-plugin') {
+      res.panelAction = 'vdj_uninstall';
       const resP = await integration.uninstallVirtualDJPlugin();
       if (resP?.plugin) lastPlugin = resP.plugin;
+      recordPanel(res, resP);
       return ok(res, {...resP, wizard: plan()});
     }
     if (m === 'POST' && r === '/panel/v1/health/run') {
-      lastHealth = typeof integration.health === 'function' ? await integration.health({selectedClients: selected, networkPlan: networkPlan()}) : {checks: plan().steps};
-      if ((lastHealth.checks || []).find((i) => i.id === 'certificate')?.status === 'pass' && !lastCert) {
-        lastCert = {status: 'pass', filesPresent: true, chainTrusted: true, systemTrusted: true};
-      }
-      note({kind: 'health', status: (lastHealth.checks || []).some((c) => c.status === 'fail') ? 'fail' : 'pass'});
+      res.panelAction = 'health';
+      if (integration.health) await checkHealth();
+      else lastHealth = {checks: plan().steps};
+      note(res, {kind: 'health', status: (lastHealth.checks || []).some((c) => c.status === 'fail') ? 'fail' : 'pass'});
       return ok(res, {...lastHealth, wizard: plan()});
     }
     if (m === 'GET' && r === '/panel/v1/bindings') return ok(res, bindingsView());
     if (m === 'POST' && r === '/panel/v1/plugins/open-dir') {
+      res.panelAction = 'plugin_open';
       if (!options.pluginsDir || typeof options.onOpenPluginsDir !== 'function') {
         return fail(res, 501, 'UNSUPPORTED', '当前运行模式不支持直接打开插件目录');
       }
       await options.onOpenPluginsDir();
+      recordPanel(res);
       return ok(res, {opened: true, path: options.pluginsDir});
     }
     if (m === 'POST' && r === '/panel/v1/plugins/install') {
+      res.panelAction = 'plugin_install';
       if (!options.pluginsDir && typeof options.onInstallPlugin !== 'function') {
         return fail(res, 501, 'UNSUPPORTED', '当前运行模式不支持直接上传插件');
       }
@@ -338,65 +468,85 @@ function createPanelServer(options = {}) {
         if (!item || typeof item.content !== 'string') return fail(res, 422, 'BAD_PLUGIN', '插件文件内容无效');
         try {
           const saved = await installer({fileName: typeof item.fileName === 'string' ? item.fileName : 'plugin.js', content: item.content});
-          installed.push({
+          const itemResult = {
             id: saved.id, displayName: saved.displayName, fileName: saved.fileName,
-            replaced: Boolean(saved.replaced), previousFileName: saved.previousFileName || null,
+            replaced: Boolean(saved.replaced), unchanged: Boolean(saved.unchanged), previousFileName: saved.previousFileName || null,
             size: saved.size || 0, hostReloaded: Boolean(saved.hostReloaded),
             gatewayReloaded: Boolean(saved.gatewayReloaded), needsGatewayRestart: Boolean(saved.needsGatewayRestart),
-          });
-          note({kind: 'plugin_install', id: saved.id, replaced: Boolean(saved.replaced)});
+          };
+          installed.push(itemResult);
+          note(res, {kind: 'plugin_install', id: saved.id, replaced: itemResult.replaced},
+            {...itemResult, status: itemResult.unchanged ? 'skipped' : 'pass'});
         } catch (err) {
-          return fail(res, 422, err.code || 'PLUGIN_INVALID', (item.fileName ? item.fileName + '：' : '') + (err.message || '插件校验失败'));
+          return fail(res, 422, err.code || 'PLUGIN_INVALID', err.message || '插件校验失败', false, err);
         }
       }
       return ok(res, {installed, bindings: bindingsView()});
     }
     if (m === 'GET' && r === '/panel/v1/audio') return ok(res, audioSettings.get());
     if (m === 'PUT' && r === '/panel/v1/audio') {
+      res.panelAction = 'audio';
       const saved = audioSettings.save(await jsonBody(req));
-      note({kind: 'audio', quality: saved.quality, ignoreClientQuality: saved.ignoreClientQuality});
+      note(res, {kind: 'audio', quality: saved.quality, ignoreClientQuality: saved.ignoreClientQuality}, saved);
       return ok(res, saved);
     }
     if (m === 'GET' && r === '/panel/v1/gateway') return ok(res, await gateway.status());
     if (m === 'POST' && r === '/panel/v1/gateway/start') {
-      const started = await gateway.start();
-      const state = started?.gateway || await gateway.status();
-      note({kind: 'gateway', action: 'start', running: state.running === true, port: state.port});
-      return ok(res, {...started, gateway: state, wizard: plan()});
+      res.panelAction = 'gateway_start';
+      const body = await jsonBody(req);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) return fail(res, 422, 'BAD_REQUEST', '启动参数无效');
+      if (body.automatic) res.panelAction = 'gateway_auto_start';
+      const started = await startBridge(body);
+      const state = started.gateway;
+      note(res, {kind: 'gateway', action: 'start', running: state?.running === true, port: state?.port},
+        {status: started.status, code: started.code, running: state?.running === true});
+      return ok(res, {...started, wizard: plan()});
     }
     if (m === 'POST' && r === '/panel/v1/gateway/stop') {
-      const stopped = await gateway.stop();
+      res.panelAction = 'gateway_stop';
+      const stopped = await stopBridge();
       const state = stopped?.gateway || await gateway.status();
-      note({kind: 'gateway', action: 'stop', running: state.running === true});
+      note(res, {kind: 'gateway', action: 'stop', running: state.running === true},
+        {status: stopped?.status, code: stopped?.code, running: state.running === true});
       return ok(res, {...stopped, gateway: state, wizard: plan()});
     }
 
     let match;
     if (m === 'GET' && r === '/panel/v1/slot-accounts') return ok(res, slotAccounts.getAll());
     if (m === 'PUT' && (match = r.match(/^\/panel\/v1\/clients\/([a-z0-9][a-z0-9-]{0,31})\/slot-accounts$/))) {
+      res.panelAction = 'slot_accounts';
       const body = await jsonBody(req);
       const saved = slotAccounts.setClient(match[1], body.slots || body);
-      note({kind: 'slot_accounts', client: match[1]});
+      note(res, {kind: 'slot_accounts', client: match[1]});
       return ok(res, {client: match[1], slots: saved, all: slotAccounts.getAll()});
     }
     if (m === 'PUT' && (match = r.match(/^\/panel\/v1\/clients\/([a-z0-9][a-z0-9-]{0,31})\/slots$/))) {
+      res.panelAction = 'binding';
       const body = await jsonBody(req);
       if (!body.slots || typeof body.slots !== 'object' || Array.isArray(body.slots)) return fail(res, 422, 'BAD_PROVIDER', '缺少要保存的槽位配置');
       return saveBindings(res, match[1], body.slots, body.expectedRevision, null, body.slotAccounts);
     }
     if (m === 'PUT' && (match = r.match(/^\/panel\/v1\/clients\/([a-z0-9][a-z0-9-]{0,31})\/slots\/([a-z0-9][a-z0-9-]{0,31})$/))) {
+      res.panelAction = 'binding';
       const body = await jsonBody(req);
       return saveBindings(res, match[1], {[match[2]]: body.providerId}, body.expectedRevision, match[2]);
     }
     if (m === 'GET' && r === '/panel/v1/accounts') return ok(res, {accounts: accounts.list(), lastVerify: accounts.lastVerify?.() || null});
     if (m === 'POST' && (r === '/panel/v1/accounts/verify' || (match = r.match(/^\/panel\/v1\/accounts\/([a-z0-9][a-z0-9-]{1,31})\/verify$/)))) {
-      if (typeof accounts.verify !== 'function') return ok(res, {results: [], accounts: accounts.list()});
+      res.panelAction = 'verify';
+      if (typeof accounts.verify !== 'function') {
+        recordPanel(res, {status: 'skipped'});
+        return ok(res, {results: [], accounts: accounts.list()});
+      }
       const provider = match ? match[1] : undefined;
       const results = await accounts.verify(provider);
-      note({kind: 'verify', ...(provider ? {provider} : {}), count: results.length});
+      const failed = results.some((i) => ['expired', 'unknown', 'error', 'fail'].includes(i.status));
+      note(res, {kind: 'verify', ...(provider ? {provider} : {}), count: results.length},
+        {status: failed ? 'fail' : 'pass', count: results.length});
       return ok(res, {results, accounts: accounts.list(), lastVerify: accounts.lastVerify?.() || null});
     }
     if (m === 'POST' && (match = r.match(/^\/panel\/v1\/accounts\/([a-z0-9][a-z0-9-]{1,31})\/login$/))) {
+      res.panelAction = 'login_start';
       if (typeof accounts.startLogin !== 'function') return fail(res, 501, 'UNSUPPORTED', '当前模式不支持扫码登录');
       const body = await jsonBody(req);
       const started = await accounts.startLogin(match[1], {
@@ -404,53 +554,65 @@ function createPanelServer(options = {}) {
         label: typeof body.label === 'string' ? body.label : '',
         activate: body.activate !== false,
       });
-      note({kind: 'account_qr_login', action: 'start', provider: match[1]});
+      note(res, {kind: 'account_qr_login', action: 'start', provider: match[1]});
       return ok(res, started);
     }
     if (m === 'GET' && (match = r.match(/^\/panel\/v1\/accounts\/([a-z0-9][a-z0-9-]{1,31})\/login\/([A-Za-z0-9_-]{8,64})$/))) {
+      res.panelAction = 'login_poll';
       if (typeof accounts.pollLogin !== 'function') return fail(res, 501, 'UNSUPPORTED', '当前模式不支持扫码登录');
       const state = await accounts.pollLogin(match[1], match[2]);
+      if (state.status === 'authorized') recordPanel(res);
+      else if (['cancelled', 'expired', 'error'].includes(state.status)) recordPanel(res, {status: 'fail'});
       return ok(res, state.status === 'authorized' ? {...state, accounts: accounts.list()} : state);
     }
     if (m === 'DELETE' && (match = r.match(/^\/panel\/v1\/accounts\/([a-z0-9][a-z0-9-]{1,31})\/login\/([A-Za-z0-9_-]{8,64})$/))) {
-      if (typeof accounts.cancelLogin !== 'function') return ok(res, {cancelled: true});
-      return ok(res, await accounts.cancelLogin(match[1], match[2]));
+      res.panelAction = 'login_cancel';
+      const result = typeof accounts.cancelLogin === 'function' ? await accounts.cancelLogin(match[1], match[2]) : {cancelled: true};
+      recordPanel(res);
+      return ok(res, result);
     }
     if (m === 'POST' && (match = r.match(/^\/panel\/v1\/accounts\/([a-z0-9][a-z0-9-]{1,31})\/profiles$/))) {
+      res.panelAction = 'profile_add';
       if (typeof accounts.addProfile !== 'function') return fail(res, 501, 'UNSUPPORTED', '当前模式不支持添加账号');
       const body = await jsonBody(req);
+      if (body.profileId) res.panelAction = 'profile_update';
       const saved = await accounts.addProfile(match[1], {
         profileId: typeof body.profileId === 'string' ? body.profileId : null,
         label: typeof body.label === 'string' ? body.label : '',
         cookie: typeof body.cookie === 'string' ? body.cookie : '',
         activate: body.activate !== false,
       });
-      note({kind: 'account_profile', action: body.profileId ? 'update' : 'add', provider: match[1]});
+      note(res, {kind: 'account_profile', action: body.profileId ? 'update' : 'add', provider: match[1]});
       return ok(res, {profile: saved, accounts: accounts.list()});
     }
     if (m === 'PUT' && (match = r.match(/^\/panel\/v1\/accounts\/([a-z0-9][a-z0-9-]{1,31})\/active$/))) {
+      res.panelAction = 'profile_switch';
       if (typeof accounts.switchProfile !== 'function') return fail(res, 501, 'UNSUPPORTED', '当前模式不支持切换账号');
       const body = await jsonBody(req);
       if (typeof body.profileId !== 'string' || !body.profileId) return fail(res, 422, 'BAD_PROFILE', '缺少目标账号标识');
       const active = await accounts.switchProfile(match[1], body.profileId);
-      note({kind: 'account_profile', action: 'switch', provider: match[1]});
+      note(res, {kind: 'account_profile', action: 'switch', provider: match[1]});
       return ok(res, {profile: active, accounts: accounts.list()});
     }
     if (m === 'DELETE' && (match = r.match(/^\/panel\/v1\/accounts\/([a-z0-9][a-z0-9-]{1,31})\/profiles\/([A-Za-z0-9_-]{1,64})$/))) {
+      res.panelAction = 'profile_remove';
       if (typeof accounts.removeProfile !== 'function') return fail(res, 501, 'UNSUPPORTED', '当前模式不支持删除账号');
       const removed = await accounts.removeProfile(match[1], match[2]);
-      note({kind: 'account_profile', action: 'remove', provider: match[1]});
+      note(res, {kind: 'account_profile', action: 'remove', provider: match[1]});
       return ok(res, {removed, accounts: accounts.list()});
     }
     if (m === 'POST' && (match = r.match(/^\/panel\/v1\/accounts\/([a-z0-9][a-z0-9-]{1,31})\/logout$/))) {
+      res.panelAction = 'logout';
       const result = await accounts.logout(match[1]);
-      note({kind: 'logout', affected: (result.affected || []).length});
+      note(res, {kind: 'logout', affected: (result.affected || []).length}, {count: (result.affected || []).length});
       return ok(res, {...result, bindings: bindings.snapshot()});
     }
     if (m === 'GET' && r === '/panel/v1/cache') return ok(res, cache.status());
     if (m === 'POST' && r === '/panel/v1/cache/clear') {
+      res.panelAction = 'cache';
       const cleared = await cache.clear((await jsonBody(req)).scope);
-      note({kind: 'cache', removedEntries: cleared.removedEntries, skippedActive: cleared.skippedActive});
+      note(res, {kind: 'cache', removedEntries: cleared.removedEntries, skippedActive: cleared.skippedActive},
+        {status: cleared.failedEntries ? 'fail' : 'pass', count: cleared.removedEntries});
       return ok(res, cleared);
     }
     if (m === 'GET' && r === '/panel/v1/events') {
@@ -461,24 +623,52 @@ function createPanelServer(options = {}) {
       return;
     }
     if (m === 'POST' && r === '/panel/v1/diagnostics/export') {
+      res.panelAction = 'diagnostic';
       const extra = typeof options.diagnostics === 'function' ? await options.diagnostics() : {};
       const pack = redactDiagnostics({
         version: '1.0.0', platform: process.platform, wizard: plan(), health: lastHealth, events: events.slice(-50),
         recovery: recovery ? recovery.receipts().map((rc) => ({state: rc.state, mode: rc.mode, resources: rc.resources.map((i) => ({kind: i.kind, scope: i.scope, state: i.state, errorCode: i.errorCode}))})) : [],
         extra,
       });
-      note({kind: 'diagnostic'});
+      note(res, {kind: 'diagnostic'});
       return ok(res, pack);
+    }
+    if (m === 'POST' && r === '/panel/v1/diagnostics/desktop') {
+      res.panelAction = 'desktop';
+      const body = await jsonBody(req);
+      if (url.search || !body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length) {
+        return fail(res, 422, 'BAD_REQUEST', '桌面日志由程序自动命名，请勿传入参数');
+      }
+      let history;
+      try { history = await readDiagnostics(options.stateDir); }
+      catch (error) {
+        return fail(res, 500, 'DESKTOP_READ_FAILED', '无法读取程序日志，请检查程序数据目录的读取权限后重试', true, error);
+      }
+      try {
+        const result = await writeDesktopLog({
+          audio: audioSettings.get(), clients: discovered, selected, health: lastHealth,
+          certificate: lastCert, plugin: lastPlugin, events: history,
+        });
+        recordPanel(res);
+        return ok(res, result);
+      } catch (error) {
+        const message = ['EACCES', 'EPERM'].includes(error.code) ? '请允许 DJ Music Bridge 写入桌面后重试'
+          : error.code === 'ENOSPC' ? '磁盘空间不足，请清理空间后重试'
+          : '无法保存程序日志，请确认桌面目录存在且可写后重试';
+        return fail(res, 500, 'DESKTOP_WRITE_FAILED', message, true, error);
+      }
     }
     if (m === 'GET' && r === '/panel/v1/recovery') return ok(res, {receipts: recovery ? recovery.receipts() : []});
     if (m === 'POST' && (r === '/panel/v1/recovery/restore' || r === '/panel/v1/maintenance/uninstall')) {
-      if (!recovery) return fail(res, 503, 'NO_RECOVERY', '恢复引擎不可用');
-      await gateway.stop?.().catch(() => {});
       const isRestore = r.endsWith('/restore');
+      res.panelAction = isRestore ? 'restore' : 'uninstall';
+      if (!recovery) return fail(res, 503, 'NO_RECOVERY', '恢复引擎不可用');
+      await stopBridge();
       const result = isRestore
         ? {report: await recovery.restore(null, {kinds: ['hosts', 'ca', 'service', 'network', 'proxyBackup']}), exiting: true}
         : await recovery.uninstall({removeUserData: (await jsonBody(req)).removeUserData === true});
-      note({kind: isRestore ? 'restore' : 'uninstall', ...(isRestore ? {} : {ok: result.ok})});
+      const failed = result.ok === false || result.report?.failed?.length || result.report?.conflicts?.length;
+      note(res, {kind: res.panelAction, ...(isRestore ? {} : {ok: result.ok})}, {status: failed ? 'fail' : 'pass'});
       ok(res, result);
       if (typeof options.onShutdown === 'function') setImmediate(() => options.onShutdown(isRestore ? 'restore' : 'uninstall'));
       return;
@@ -511,7 +701,7 @@ function createPanelServer(options = {}) {
     }
     if (url.pathname.startsWith('/panel/v1/')) {
       return handleApi(req, res, url).catch((e) => {
-        if (!res.headersSent) fail(res, e.status || 500, e.code || 'INTERNAL', e.message || '面板请求失败', e.status === 409);
+        if (!res.headersSent) fail(res, e.status || 500, e.code || 'INTERNAL', e.message || '面板请求失败', e.status === 409, e);
       });
     }
     fail(res, 404, 'NOT_FOUND', '没有这个面板功能');
@@ -530,7 +720,12 @@ function createPanelServer(options = {}) {
           launchTokens.add(fresh);
           return 'http://127.0.0.1:' + boundPort + '/?token=' + fresh;
         },
-        close: () => new Promise((done) => { server.close(() => done()); server.closeAllConnections?.(); }),
+        stopBridge,
+        async close() {
+          stopped = true;
+          await new Promise((done) => { server.close(() => done()); server.closeAllConnections?.(); });
+          if (startJob) await Promise.allSettled([startJob]);
+        },
       });
     });
   });

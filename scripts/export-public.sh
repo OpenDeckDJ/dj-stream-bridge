@@ -10,9 +10,10 @@ fi
 DEST="$(cd "$DEST" && pwd)"
 cd "$SRC"
 
-mkdir -p "$DEST"/{src,native/routepeer,native/virtualdj/sdk,native/virtualdj/src,test}
-cp cli.js "$DEST/cli.js"
+mkdir -p "$DEST"/{src,native/routepeer,native/virtualdj/sdk,native/virtualdj/src,scripts,test}
+cp cli.js LICENSE "$DEST/"
 cp docs/plugin-host.md "$DEST/README.md"
+cp scripts/{build-media.sh,verify-media.js} "$DEST/scripts/"
 cp -R src/host "$DEST/src/host"
 cp -R test/host "$DEST/test/host"
 cp native/routepeer/{go.mod,build.js,location.js,main.go,peer_darwin.go,peer_windows.go} "$DEST/native/routepeer/"
@@ -25,8 +26,8 @@ node - "$DEST" <<'JS'
 const fs = require('node:fs');
 const path = require('node:path');
 const root = process.argv[2];
-const {name, version, type, engines, scripts} = require('./package.json');
-const pkg = {name, version, type, engines, private: true, scripts: {
+const {name, version, license, type, engines, scripts} = require('./package.json');
+const pkg = {name, version, license, type, engines, private: true, scripts: {
   start: scripts.start,
   panel: scripts.panel,
   restore: scripts.restore,

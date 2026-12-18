@@ -7,13 +7,38 @@
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
+  <dialog id="welcome" aria-labelledby="welcome-title" aria-describedby="proxy-message">
+    <svg class="welcome-disc" viewBox="0 0 280 100" fill="none" aria-hidden="true">
+      <g stroke="currentColor" stroke-width="3" stroke-linecap="round">
+        <path d="M10 50h10m10-4v8m10-20v32m10-26v20m10-38v56m10-42v28m10-20v12m120-12v12m10-20v28m10-42v56m10-38v20m10-26v32m10-20v8m10-4h10"/>
+        <circle cx="140" cy="50" r="44" stroke-width="1.5"/>
+        <circle cx="140" cy="50" r="35" opacity=".3" stroke-width="1"/>
+        <circle cx="140" cy="50" r="29" opacity=".3" stroke-width="1"/>
+        <path class="groove" d="M106 50a34 34 0 0 1 34-34m0 68a34 34 0 0 0 34-34"/>
+        <circle cx="140" cy="50" r="13" stroke-width="8"/>
+        <circle cx="140" cy="50" r="2" fill="currentColor" stroke="none"/>
+      </g>
+    </svg>
+    <h2 id="welcome-title">DJ 音乐桥</h2>
+    <div id="proxy-notice" hidden>
+      <p id="proxy-message">使用本软件时，不建议您使用任何其他的网络代理软件。</p>
+      <div class="welcome-actions">
+        <button class="primary" type="button" id="welcome-accept" disabled>确定使用（3 秒）</button>
+        <label id="welcome-choice" hidden><input id="welcome-skip" type="checkbox">下次不再提示</label>
+      </div>
+      <p id="welcome-error" role="alert"></p>
+    </div>
+  </dialog>
   <header class="top">
     <div>
       <p class="eyebrow">本机控制</p>
       <h1>DJ 音乐桥</h1>
     </div>
     <nav id="tabs" aria-label="面板分区"></nav>
+    <button id="export-logs" type="button" class="primary" disabled>导出日志到桌面</button>
+    <div id="export-status" role="status"></div>
   </header>
+  <div id="bridge-status" role="status" hidden></div>
   <main id="view"></main>
   <script src="/app.js"></script>
 </body>

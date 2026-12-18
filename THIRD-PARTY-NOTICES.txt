@@ -1,0 +1,42 @@
+DJ Music Bridge · 第三方软件声明 / Third-party notices
+
+DJ Music Bridge 的公开宿主采用 Mozilla Public License 2.0。独立的曲库插件单独授权，不随核心发行包提供。
+The original host code is available under MPL 2.0. Independently licensed catalog plugins are distributed separately.
+https://github.com/OpenDeckDJ/dj-stream-bridge
+licenses/MPL-2.0.txt
+
+FFmpeg and ffprobe 8.1.4
+Copyright (c) the FFmpeg developers
+https://ffmpeg.org/
+These standalone command-line programs use FFmpeg under the GNU Lesser General Public License, version 2.1 or later. The build uses the system TLS implementation and excludes GPL, version 3 and nonfree components. No FFmpeg library is linked into the host.
+licenses/FFmpeg-LGPL-2.1.txt
+licenses/FFmpeg-LICENSE.md
+licenses/FFmpeg-buildconf.txt
+
+LAME 3.100
+Copyright (c) The LAME Project and its contributors
+https://lame.sourceforge.io/
+The media tools use libmp3lame for MP3 encoding under the GNU Library General Public License, version 2 or later. The LAME decoder and front end are disabled.
+licenses/LAME-COPYING.txt
+licenses/LAME-LICENSE.txt
+licenses/LAME-README.txt
+
+Node.js
+Copyright Node.js contributors and the owners of the bundled dependencies.
+https://nodejs.org/
+The complete Node.js license, including its third-party notices, is in licenses/Node-LICENSE.txt.
+
+Go
+Copyright The Go Authors
+https://go.dev/
+Go-built programs contain the Go runtime and standard library under the terms in licenses/Go-LICENSE.txt.
+
+Windows builds
+MinGW-w64 and GCC runtime components used to build the media tools retain their own terms, including the GCC Runtime Library Exception.
+licenses/MinGW-w64.txt
+licenses/GCC-Runtime-Exception.txt
+licenses/GCC-GPL-3.0.txt
+
+对应源码 / Corresponding source
+同版源码包随应用压缩包一起提供，内含宿主源码、FFmpeg 和 LAME 的完整上游源码包，以及实际构建脚本 scripts/build-media.sh。可以修改、重新构建和替换独立音频工具。各组件的许可、修改和调试权利按各自的许可证执行。
+The accompanying source archive contains the covered host files, the complete unmodified FFmpeg and LAME source archives and scripts/build-media.sh. Run that script in the extracted source directory to rebuild the standalone tools, including with modified sources. The applicable licenses govern modification, replacement and debugging of these components.

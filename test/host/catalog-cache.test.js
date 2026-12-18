@@ -112,3 +112,22 @@ test('dedupePlaylists merges ownership flags and preserves distinct same-name pl
   assert.equal(merged[0].editable, true);
   assert.equal(dedupeTracks([{id: 'a'}, {id: 'b'}, {id: 'a'}]).length, 2);
 });
+
+test('an incomplete or repeated playlist page never replaces a full library snapshot', async () => {
+  const {collectPlaylistSnapshot} = require('../../src/host/catalog/cache');
+  const rows = [{id: 'one'}, {id: 'two'}, {id: 'three'}];
+  const cache = createCatalogCache();
+  let problem = 'missing';
+  const load = () => collectPlaylistSnapshot(({offset, limit}) => {
+    if (offset && problem === 'missing') return {items: [], total: 3, offset};
+    if (offset && problem === 'repeated') return {items: rows.slice(0, 2), total: 3, offset: 0};
+    return {items: rows.slice(offset, offset + limit), total: 3, offset};
+  }, {pageSize: 2});
+  const read = () => cache.read({kind: 'library', provider: 'amber', offset: 0, limit: 1, load});
+  await assert.rejects(read(), {code: 'UPSTREAM_ERROR'});
+  problem = 'repeated';
+  await assert.rejects(read(), {code: 'UPSTREAM_ERROR'});
+  problem = null;
+  assert.equal((await read()).items.length, 3);
+  assert.deepEqual((await collectPlaylistSnapshot(() => ({items: [], total: 0}))).items, []);
+});

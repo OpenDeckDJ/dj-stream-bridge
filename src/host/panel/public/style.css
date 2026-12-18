@@ -24,13 +24,55 @@ body {
   font: 15px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", system-ui, sans-serif;
 }
 
+#welcome {
+  box-sizing: border-box;
+  width: min(500px, calc(100vw - 32px));
+  padding: 36px clamp(20px, 5vw, 40px);
+  border: 1px solid #45404a;
+  border-radius: 24px;
+  background: radial-gradient(ellipse at top, #3a3027, transparent 65%), var(--card);
+  color: var(--text);
+  text-align: center;
+  box-shadow: 0 24px 96px #0008;
+}
+#welcome[open] { animation: enter-panel .38s ease-out; }
+#welcome::backdrop { background: var(--bg); }
+.welcome-disc { width: 240px; max-width: 100%; color: var(--amber); }
+.groove { transform-origin: center; animation: spin-disc 1.8s linear infinite; }
+#welcome-title { font-size: 26px; }
+#proxy-message { margin: 18px 0 26px; line-height: 1.8; text-wrap: pretty; }
+.welcome-actions { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 16px; }
+#welcome-accept { min-width: 148px; padding: 12px 18px; font-variant-numeric: tabular-nums; }
+#welcome-accept:disabled { opacity: .7; }
+#welcome-choice { font-size: 14px; gap: 6px; animation: enter-panel .28s ease-out; }
+#welcome-skip { width: 16px; height: 16px; accent-color: var(--amber); }
+#welcome-error { color: var(--bad); }
+#welcome-error:empty { display: none; }
+#bridge-status { margin: 10px clamp(12px, 3vw, 32px); flex-wrap: wrap; }
+@keyframes spin-disc { to { transform: rotate(360deg); } }
+@keyframes enter-panel { from { opacity: 0; transform: translateY(8px) scale(.97); } }
+@media (prefers-reduced-motion: reduce) {
+  #welcome[open], #welcome-choice, .groove { animation: none; }
+}
+
 .top {
-  display: flex;
-  justify-content: space-between;
-  gap: 24px;
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  column-gap: 24px;
   align-items: end;
   padding: 28px 32px 12px;
 }
+
+.top nav { justify-self: end; }
+
+#export-status {
+  grid-column: 1 / -1;
+  text-align: right;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+}
+
+#export-status:not(:empty) { margin-top: 8px; }
 
 .eyebrow {
   margin: 0;
@@ -280,8 +322,13 @@ label { display: flex; gap: 10px; align-items: center; }
   outline: none;
 }
 
+@media (max-width: 1024px) {
+  .top { grid-template-columns: 1fr auto; column-gap: 12px; }
+  .top nav { grid-column: 1 / -1; grid-row: 2; justify-self: start; margin-top: 12px; }
+}
+
 @media (max-width: 800px) {
   .top, main { padding-left: 16px; padding-right: 16px; }
-  .top { display: block; }
+  h1 { font-size: clamp(24px, 7vw, 32px); }
   .steps { grid-template-columns: 1fr 1fr; }
 }

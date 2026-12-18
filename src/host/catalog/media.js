@@ -7,6 +7,7 @@ const {promisify} = require('node:util');
 const {execFile} = require('node:child_process');
 const {pipeline} = require('node:stream/promises');
 const {Readable, Transform} = require('node:stream');
+const {bundledMediaTool} = require('./media-tools');
 
 const probe = promisify(execFile);
 const DEFAULT_CONNECT_TIMEOUT_MS = 15000;
@@ -121,9 +122,9 @@ async function sendTrial(source, req, res, disconnectSignal, {connectTimeoutMs, 
       throw error;
     }
     guard.disarm();
-    const {stdout} = await probe('ffprobe', ['-v', 'error', '-protocol_whitelist', 'file',
+    const {stdout} = await probe(bundledMediaTool('ffprobe') || 'ffprobe', ['-v', 'error', '-protocol_whitelist', 'file',
       '-format_whitelist', 'mp3,flac,mov,aac,ogg,wav', '-show_entries', 'format=duration',
-      '-of', 'default=noprint_wrappers=1:nokey=1', file], {signal: disconnectSignal, timeout: 8000});
+      '-of', 'default=noprint_wrappers=1:nokey=1', file], {signal: disconnectSignal, timeout: 8000, windowsHide: true});
     const seconds = Number(stdout.trim());
     if (!(seconds > 0 && seconds <= source.trial.end - source.trial.start)) {
       throw Object.assign(new Error('音频长度与平台授权的试听区间不符'), {status: 403});

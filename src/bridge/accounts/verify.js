@@ -146,17 +146,17 @@ async function verifyStoredAccounts(services, {log = () => {}, allowDirect = fal
           uid, nick, status: checked.status, expired: false, verifiedAt: now, lastCheckReason: null,
         });
         results.push({...base, ...(refreshed ? {refreshed: true} : {}), uid, nick});
-        log('[verify] ' + name + '（' + (nick || p.label) + '）' + (refreshed ? 'Cookie 已自动刷新并重新验证通过' : 'Cookie 有效'));
+        log(refreshed ? '[verify] 已刷新并验证通过' : '[verify] 登录有效');
       } else if (checked.status === 'expired') {
         const reason = checked.reason || 'invalid';
         if (typeof accounts.updateProfile === 'function') accounts.updateProfile(name, p.id, {status: 'expired', expired: true, lastCheckReason: checked.reason || '登录态已失效'});
         else if (p.active) accounts.expireIfCurrent(accounts.snapshot(name), name);
         results.push({...base, reason});
-        log('[verify] ' + name + '（' + p.label + '）Cookie 已失效且无法自动刷新：' + reason);
+        log('[verify] 登录已失效，自动刷新失败');
       } else if (checked.status === 'unknown') {
         const reason = checked.reason || checked.code || 'transient';
         results.push({...base, reason});
-        log('[verify] ' + name + '（' + p.label + '）暂时无法确认（' + (checked.reason || checked.code || '网络波动') + '），保留现有登录态');
+        log('[verify] 校验暂时失败，保留现有登录状态');
       } else {
         results.push(base);
       }

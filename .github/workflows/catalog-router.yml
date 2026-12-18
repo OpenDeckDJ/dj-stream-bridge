@@ -11,6 +11,9 @@ on:
       - 'scripts/**'
       - 'test/**'
       - 'docs/plugin-host.md'
+      - 'LICENSE'
+      - 'licenses/**'
+      - 'THIRD-PARTY-NOTICES.txt'
       - 'package.json'
       - 'README.md'
       - '.github/workflows/catalog-router.yml'
@@ -26,7 +29,7 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -43,6 +46,16 @@ jobs:
       - if: runner.os == 'macOS'
         name: Verify public export
         run: ./scripts/export-public.sh "$RUNNER_TEMP/bridge-public" --verify
+      - if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc make diffutils tar gzip xz curl perl
+      - if: runner.os == 'Windows'
+        name: Build LGPL audio tools for Windows
+        shell: msys2 {0}
+        run: bash scripts/build-media.sh win32-x64
       - name: Package runnable release bundle (.app / single-file .exe)
         run: node scripts/package-release.js --out dist
       - name: Upload macOS / Windows release bundle
@@ -51,4 +64,5 @@ jobs:
           name: DJ-Music-Bridge-${{ runner.os }}-${{ runner.arch }}
           path: |
             dist/DJ-Music-Bridge-*.zip
+            dist/DJ-Music-Bridge-*-sources.tar.gz
           if-no-files-found: error

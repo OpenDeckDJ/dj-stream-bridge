@@ -9,6 +9,8 @@ const path = require('node:path');
 const {execFileSync} = require('node:child_process');
 const {pipeline} = require('node:stream/promises');
 const {collectPlaylistSnapshot, sliceSnapshot} = require('../../host/catalog/cache');
+const {bundledMediaTool} = require('../../host/catalog/media-tools');
+const {recordDiagnostic} = require('../../host/diagnostics');
 
 const AVAILABILITY = new Set(['full', 'preview', 'unavailable', 'unknown']);
 const KNOWN_CLIENTS = new Set(['rekordbox', 'serato', 'djay', 'virtualdj', 'traktor']);
@@ -129,6 +131,8 @@ function assertBitrate(source, {minBitrate, allowLow} = {}) {
 function resolveFfmpeg(explicit) {
   if (explicit) return explicit;
   if (process.env.FFMPEG) return process.env.FFMPEG;
+  const bundled = bundledMediaTool('ffmpeg');
+  if (bundled) return bundled;
   for (const candidate of ['/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg']) {
     try { if (fs.existsSync(candidate)) return candidate; } catch {}
   }
@@ -141,7 +145,7 @@ function detectAacEncoder(ffmpegBin) {
   if (encoderCache.has(ffmpegBin)) return encoderCache.get(ffmpegBin);
   let codec = 'aac';
   try {
-    const out = execFileSync(ffmpegBin, ['-hide_banner', '-encoders'], {encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore']});
+    const out = execFileSync(ffmpegBin, ['-hide_banner', '-encoders'], {encoding: 'utf8', timeout: 2000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore']});
     if (/\baac_at\b/.test(out)) codec = 'aac_at';
   } catch {}
   encoderCache.set(ffmpegBin, codec);
@@ -325,7 +329,7 @@ function prefixPlaylistRow(row, tag) {
   return next;
 }
 
-function createGatewayHelpers({services, primary, catalog, libraryCache, cacheScope = ''}) {
+function createGatewayHelpers({services, primary, catalog, libraryCache, cacheScope = '', logPath}) {
   const authKind = () => (typeof services.authKindOf === 'function' ? services.authKindOf(primary) : 'cookie');
   const uidFrom = (a) => {
     if (!a) return null;
@@ -365,13 +369,10 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
     if (p?.hasOverride && p.pbKey) return 'pb:' + p.pbKey;
     return (typeof services.accountRevisionOf === 'function' ? (services.accountRevisionOf(primary) || '') : '') || pb.id || uidFrom(pb) || '';
   };
-  const playbackCacheScope = (level) => {
-    const p = policy();
-    if (p?.hasOverride && p.playbackProfile?.id) {
-      const safe = String(p.playbackProfile.id).replace(/[^A-Za-z0-9_-]/g, '_');
-      return level + '-' + safe;
-    }
-    return level;
+  const playbackCacheScope = (level, allowLow) => {
+    const revision = playbackRevision();
+    const account = revision ? Buffer.from(String(revision)).toString('base64url') : 'guest';
+    return level + (allowLow ? '-low-' : '-') + account;
   };
   const requireWriter = async () => {
     if ((services.accounts || typeof services.accountFor === 'function') && !accountUid()) {
@@ -388,23 +389,46 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
       offset, limit, signal, load,
     });
   };
+  const catalogEvent = (action, status, fields) => {
+    if (logPath) recordDiagnostic(path.dirname(logPath), {
+      kind: 'catalog', source: cacheScope === 'sc' ? 'soundcloud' : cacheScope, action, status, ...fields,
+    });
+  };
+  const fetchLibraryPage = async (uid, page) => {
+    const {limit, offset} = page;
+    const started = Date.now();
+    try {
+      const result = await catalog.userPlaylists(uid, page);
+      const total = result.totalNumberOfItems ?? result.total;
+      const count = result.items.length;
+      const invalid = (result.offset != null && Number(result.offset) !== offset) || (!count && offset < total);
+      catalogEvent('page', invalid ? 'invalid' : 'ok', {limit, offset, count, total, durationMs: Date.now() - started});
+      return result;
+    } catch (err) {
+      catalogEvent('page', 'failed', {limit, offset, code: err.code, httpStatus: err.status, durationMs: Date.now() - started});
+      throw err;
+    }
+  };
   const cachedUserPlaylists = (uid, limit, offset, signal, {withAccount = false} = {}) => {
+    const toPage = (snapshot) => {
+      const page = sliceSnapshot(snapshot, limit, offset);
+      // A complete local snapshot can drive continuation links even when the provider omits its total.
+      if (cacheScope === 'sc' && page.total == null) page.total = snapshot.items.length;
+      catalogEvent('playlists', 'ok', {limit, offset, count: page.items.length, total: snapshot.items.length});
+      return page;
+    };
     const p = policy();
     const list = libraryAccounts();
     if (list.length > 1) {
       const loadMerged = async (inner) => {
-        const settled = await Promise.allSettled(list.map(async (acc) => {
+        const libraries = await Promise.all(list.map(async (acc) => {
           const accUid = uidFrom(acc);
-          if (!accUid) return {acc, items: []};
-          const snap = await runAsAccount(acc, () => collectPlaylistSnapshot((page) => catalog.userPlaylists(accUid, page), {signal: inner, pageSize: 100}), true);
+          if (!accUid) throw Object.assign(new Error('歌单账号暂未就绪'), {code: 'LOGIN_REQUIRED'});
+          const snap = await runAsAccount(acc, () => collectPlaylistSnapshot((page) => fetchLibraryPage(accUid, page), {signal: inner, pageSize: 100}), true);
           return {acc, items: snap.items || []};
         }));
         const seen = new Set(), items = [];
-        let succeeded = 0, firstErr = null;
-        for (const res of settled) {
-          if (res.status !== 'fulfilled') { firstErr ||= res.reason; continue; }
-          succeeded += 1;
-          const {acc, items: rows} = res.value;
+        for (const {acc, items: rows} of libraries) {
           const tag = p?.mergeLabel !== false ? (acc.label || acc.nick || acc.uid || acc.id) : '';
           for (const row of rows) {
             const rawId = row?.id ?? row?.uuid;
@@ -417,7 +441,6 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
             items.push(tag ? prefixPlaylistRow(row, tag) : row);
           }
         }
-        if (!succeeded && firstErr) throw firstErr;
         return {items, total: items.length, totalNumberOfItems: items.length};
       };
       const read = libraryCache && typeof libraryCache.read === 'function'
@@ -427,12 +450,12 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
           offset: 0, limit: 1, signal, load: loadMerged,
         })
         : loadMerged(signal);
-      return Promise.resolve(read).then((snapshot) => sliceSnapshot(snapshot, limit, offset));
+      return Promise.resolve(read).then(toPage);
     }
     const single = list[0] || null;
     const effectiveUid = (p?.hasOverride && uidFrom(single)) || uid;
     const useAcct = withAccount || Boolean(p?.hasOverride && single);
-    const fetchPage = (page) => (useAcct ? runAsAccount(single, () => catalog.userPlaylists(effectiveUid, page), true) : catalog.userPlaylists(effectiveUid, page));
+    const fetchPage = (page) => (useAcct ? runAsAccount(single, () => fetchLibraryPage(effectiveUid, page), true) : fetchLibraryPage(effectiveUid, page));
     const tagOwners = (snapshot) => {
       if (single?.id && Array.isArray(snapshot?.items)) {
         for (const row of snapshot.items) {
@@ -450,7 +473,7 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
         load: (inner) => collectPlaylistSnapshot(fetchPage, {signal: inner, pageSize: 100}).then(tagOwners),
       })
       : collectPlaylistSnapshot(fetchPage, {signal, pageSize: 100}).then(tagOwners);
-    return Promise.resolve(read).then((snapshot) => sliceSnapshot(snapshot, limit, offset));
+    return Promise.resolve(read).then(toPage);
   };
   const cachedPlaylistWindow = async (id, limit, offset, signal, {withAccount = false, fallbackQuery = 'tracks'} = {}) => {
     const WINDOW = 500;

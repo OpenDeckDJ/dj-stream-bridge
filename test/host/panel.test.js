@@ -9,6 +9,7 @@ const path = require('node:path');
 const tls = require('node:tls');
 const {test} = require('node:test');
 const {createPanelServer} = require('../../src/host/panel/server');
+const {recordDiagnostic, readDiagnostics} = require('../../src/host/diagnostics');
 const {createPlatformIntegration} = require('../../src/host/system/integration');
 const {createRecoveryEngine} = require('../../src/host/system/recovery');
 
@@ -326,6 +327,135 @@ test('诊断包去掉登录机密、私钥和带参数的媒体地址', async (t
   assert.equal(exported.text.includes(cookieValue), false);
   assert.equal(exported.text.includes(tokenValue), false);
   assert.equal(exported.text.includes('PRIVATE KEY'), false);
+});
+
+test('桌面日志使用写权限、固定目录和唯一文件名，只导出安全快照和单份事件', async (t) => {
+  const root = tempDir();
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  t.mock.method(os, 'platform', () => 'darwin');
+  t.mock.method(os, 'homedir', () => root);
+  const desktop = path.join(root, 'Desktop');
+  const stateDir = path.join(root, 'state');
+  fs.mkdirSync(desktop);
+  const privateText = 'PRIVATE_MARKER';
+  const panel = await openPanel({
+    stateDir,
+    integration: {
+      inspect: async () => ({
+        clients: [
+          {clientId: 'djay', displayName: privateText, version: '5.2.1', running: true},
+          {clientId: 'traktor', version: privateText, pluginState: privateText},
+          {clientId: privateText},
+        ],
+        certificate: {status: 'pass', fingerprint: privateText},
+        plugin: {state: 'missing', path: privateText},
+      }),
+      health: async () => ({checks: [
+        {id: 'catalog', status: 'fail', reason: privateText},
+        {id: privateText, status: 'pass'}, {id: 'entry', status: privateText},
+      ]}),
+    },
+    async onInstallPlugin(item) {
+      if (item.content === 'same') return {id: privateText, unchanged: true};
+      if (item.content === 'new') return {id: privateText, replaced: true, hostReloaded: true};
+      throw Object.assign(new Error('rename /Users/' + privateText + '/plugin.js'), {code: 'EPERM', syscall: 'rename'});
+    },
+    accounts: {
+      list: () => [],
+      async addProfile() {
+        throw Object.assign(new Error('Cookie: ' + privateText), {code: privateText, syscall: privateText});
+      },
+    },
+    diagnostics: () => { throw new Error('桌面日志不应读取扩展诊断包'); },
+  });
+  t.after(() => panel.close());
+  const session = await sessionFor(panel);
+  const headers = writeHeaders(panel, session);
+  const post = (route, body = {}, method = 'POST') => request(panel.port, {
+    method, path: '/panel/v1/' + route, headers, body: JSON.stringify(body),
+  });
+  const route = 'diagnostics/desktop';
+  const denied = await request(panel.port, {method: 'POST', path: '/panel/v1/' + route, headers: {...headers, 'x-panel-csrf': ''}});
+  assert.equal(denied.json.error.code, 'BAD_CSRF');
+  assert.equal((await post(route, {path: root, fileName: 'forced.txt'})).status, 422);
+  assert.equal((await post(route + '?fileName=forced.txt')).status, 422);
+  assert.deepEqual(fs.readdirSync(desktop), []);
+
+  await post('discovery/scan', {select: ['djay']});
+  await post('health/run');
+  await post('audio', {quality: 'exhigh', allowLowBitrate: true}, 'PUT');
+  assert.equal((await post('audio', {quality: privateText}, 'PUT')).status, 422);
+  const profile = await post('accounts/private-provider/profiles', {profileId: privateText, cookie: privateText});
+  assert.equal(profile.status, 500);
+  const saved = await post('plugins/install', {files: [{content: 'new'}, {content: 'same'}]});
+  assert.equal(saved.json.data.installed[1].unchanged, true);
+  const failure = await post('plugins/install', {fileName: privateText, content: 'https://example.invalid/?token=' + privateText});
+  assert.equal(failure.status, 422);
+  recordDiagnostic(stateDir, {kind: 'playback', action: 'transcode', status: 'failed', format: 'mp3', code: 'EPERM', syscall: 'spawn', durationMs: 24});
+
+  const first = await post(route);
+  assert.equal(first.status, 200);
+  assert.deepEqual(Object.keys(first.json.data), ['fileName']);
+  const {fileName} = first.json.data;
+  assert.match(fileName, /^DJ-Music-Bridge-[\w.-]+\.txt$/);
+  const log = fs.readFileSync(path.join(desktop, fileName), 'utf8');
+  assert.ok(log.includes(require('../../package.json').version));
+  assert.ok(log.includes(process.platform));
+  assert.match(log, /导出时间.*\d{4}-\d\d-\d\dT/);
+  assert.match(log, /djay .*version=5\.2\.1 .*running=true .*selected=true/);
+  assert.match(log, /catalog +fail/);
+  assert.match(log, /quality=exhigh .*allowLowBitrate=true/);
+  const events = log.split(/\r?\n/);
+  const installs = events.filter((line) => line.includes('action=plugin_install'));
+  assert.equal(installs.length, 3);
+  assert.match(installs[0], /status=pass/);
+  assert.match(installs[0], /hostReloaded=true/);
+  assert.match(installs[1], /status=skipped/);
+  assert.match(installs[1], /unchanged=true/);
+  assert.match(installs[2], /status=fail/);
+  assert.match(installs[2], /code=EPERM/);
+  assert.match(installs[2], /syscall=rename/);
+  assert.ok(events.some((line) => line.includes('action=audio') && line.includes('status=fail')));
+  assert.ok(events.some((line) => line.includes('action=profile_update') && line.includes('status=fail')));
+  const playback = events.filter((line) => line.includes('action=transcode'));
+  assert.equal(playback.length, 1);
+  assert.match(playback[0], /durationMs=24/);
+  assert.doesNotMatch(log, /PRIVATE_MARKER|private-provider|https?:|\/Users\/|token=|cookie|forced\.txt/i);
+  assert.ok(!log.includes(root));
+  const second = await post(route);
+  assert.notEqual(second.json.data.fileName, fileName);
+  assert.equal(fs.readdirSync(desktop).length, 2);
+  const history = await readDiagnostics(stateDir);
+  assert.equal(history.filter((e) => e.action === 'desktop' && e.status === 'pass').length, 2);
+});
+
+test('Windows 桌面日志跟随系统重定向和中文目录，失败提示不包含路径', async (t) => {
+  const root = tempDir();
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  t.mock.method(os, 'platform', () => 'win32');
+  const redirected = path.join(root, '云端空间', '重定向的桌面');
+  fs.mkdirSync(redirected, {recursive: true});
+  let desktop = redirected;
+  const lookup = t.mock.method(require('node:child_process'), 'execFile', (exe, args, options, done) => done(null, desktop));
+  const panel = await openPanel();
+  t.after(() => panel.close());
+  const headers = writeHeaders(panel, await sessionFor(panel));
+  const save = () => request(panel.port, {method: 'POST', path: '/panel/v1/diagnostics/desktop', headers});
+  const saved = await save();
+  assert.equal(saved.status, 200);
+  const [exe, args, options] = lookup.mock.calls[0].arguments;
+  assert.match(exe, /powershell\.exe$/i);
+  assert.match(args.at(-1), /DesktopDirectory/);
+  assert.match(args.at(-1), /UTF8Encoding/);
+  assert.equal(options.encoding, 'utf8');
+  assert.deepEqual(fs.readdirSync(redirected), [saved.json.data.fileName]);
+  desktop = path.join(root, '失效的私人目录');
+  const missing = await save();
+  assert.equal(missing.status, 500);
+  assert.match(missing.json.error.message, /桌面/);
+  assert.doesNotMatch(missing.text, /失效的私人目录|dj-panel-/);
+  desktop = '';
+  assert.equal((await save()).status, 500);
 });
 
 test('清理缓存保留正在播放的文件，恢复和二次卸载都不动用户笔记', async (t) => {
@@ -747,7 +877,7 @@ test('改名后的插件可按导出 name 正常识别加载，面板拖拽上�
     pluginsDir,
     onInstallPlugin: async (item) => {
       const {installPluginBuffer} = require('../../src/host/plugins');
-      const saved = installPluginBuffer(pluginsDir, item);
+      const saved = await installPluginBuffer(pluginsDir, item);
       const hostReloaded = await loader.reloadPlugin(saved.id);
       return {...saved, hostReloaded};
     },
@@ -777,4 +907,107 @@ test('改名后的插件可按导出 name 正常识别加载，面板拖拽上�
   });
   assert.equal(bad.status, 422);
   assert.equal(loader.plugins.current.get('amber').provider.version, 'v2');
+});
+
+test('代理提示默认开启，确认后保存在本机，重新打开面板时沿用', async (t) => {
+  const stateDir = tempDir();
+  let panel = await openPanel({stateDir});
+  t.after(async () => {
+    await panel.close();
+    fs.rmSync(stateDir, {recursive: true, force: true});
+  });
+  let session = await sessionFor(panel);
+  const showNotice = async () => (await request(panel.port, {
+    path: '/panel/v1/bootstrap', headers: {cookie: session.cookie},
+  })).json.data.showProxyNotice;
+  assert.equal(await showNotice(), true);
+  const dismiss = {method: 'POST', path: '/panel/v1/proxy-notice/dismiss'};
+  assert.equal((await request(panel.port, {...dismiss, headers: {cookie: session.cookie}})).status, 403);
+  assert.equal((await request(panel.port, {...dismiss, headers: writeHeaders(panel, session)})).status, 200);
+  await panel.close();
+  panel = await openPanel({stateDir});
+  session = await sessionFor(panel);
+  assert.equal(await showNotice(), false);
+});
+
+test('自动启动只使用就绪的已保存配置，按域名授权，失败等重试，手动停止后保持停止', async (t) => {
+  const stateDir = tempDir();
+  let running = false, starts = 0, external = false, signedIn = false, healthy = false, installed = true;
+  let domains = ['library.example'];
+  const status = () => ({
+    supported: true, needsGateway: true, managedByPanel: running, hostsManaged: running, running, external, port: 443,
+  });
+  const options = {
+    stateDir,
+    networkPlan: () => ({needsHosts: true, needsCert: true, interceptDomains: domains}),
+    bindings: {
+      snapshot: () => ({revision: 1, clients: [{client: 'djay', slots: [{slot: 'one', providerId: 'blue'}]}]}),
+      providers: () => installed ? [{id: 'blue'}] : [],
+    },
+    accounts: {list: () => [{providerId: 'red', signedIn: true}, {providerId: 'blue', signedIn}]},
+    integration: {
+      inspect: async () => ({clients: [{clientId: 'djay'}, {clientId: 'virtualdj'}], certificate: {systemTrusted: true}}),
+      health: async () => ({checks: [{id: 'catalog', status: 'pass'}, {id: 'certificate', status: healthy ? 'pass' : 'fail'}]}),
+    },
+    gateway: {
+      status,
+      async start({requireTrusted}) {
+        assert.equal(requireTrusted, true);
+        starts++;
+        if (starts === 1) throw Object.assign(new Error('busy'), {code: 'GATEWAY_START_FAILED'});
+        await new Promise((resolve) => setImmediate(resolve));
+        running = true;
+        return {status: 'pass', gateway: status()};
+      },
+      async stop() { running = false; return {status: 'pass', gateway: status()}; },
+    },
+  };
+  let panel = await openPanel(options);
+  t.after(async () => {
+    await panel.close();
+    await readDiagnostics(stateDir);
+    fs.rmSync(stateDir, {recursive: true, force: true});
+  });
+  let session = await sessionFor(panel);
+  const post = async (route, body = {}) => (await request(panel.port, {
+    method: 'POST', path: '/panel/v1/' + route, headers: writeHeaders(panel, session), body: JSON.stringify(body),
+  })).json;
+  const auto = (body) => post('gateway/start', {automatic: true, ...body});
+  assert.deepEqual((await post('discovery/scan')).data.selected, ['djay']);
+  assert.equal((await auto()).data.status, 'skipped');
+  signedIn = true;
+  assert.equal((await auto()).data.status, 'skipped');
+  healthy = true;
+  installed = false;
+  assert.equal((await auto()).data.status, 'skipped');
+  installed = true;
+  await post('discovery/scan', {select: ['virtualdj']});
+  assert.equal((await auto()).data.status, 'skipped');
+  await post('discovery/scan', {select: ['djay']});
+  assert.deepEqual((await auto()).data.confirmationDomains, domains);
+  assert.equal(starts, 0);
+  assert.equal((await auto({consent: domains})).error.code, 'GATEWAY_START_FAILED');
+  assert.equal((await auto()).error.code, 'GATEWAY_START_FAILED');
+  assert.equal(starts, 1);
+  const results = await Promise.all([auto({retry: true}), auto({retry: true})]);
+  assert.ok(results.every((r) => r.data.gateway.running));
+  assert.equal(starts, 2);
+  await post('gateway/stop');
+  assert.equal((await auto()).data.status, 'skipped');
+  await panel.close();
+  panel = await openPanel(options);
+  session = await sessionFor(panel);
+  await post('discovery/scan');
+  external = true;
+  assert.equal((await auto()).error.code, 'PORT_IN_USE');
+  external = false;
+  assert.equal((await auto({retry: true})).data.gateway.running, true);
+  assert.equal(starts, 3);
+  running = false;
+  domains = ['other.example'];
+  assert.deepEqual((await auto()).data.confirmationDomains, domains);
+  assert.equal(starts, 3);
+  const events = await readDiagnostics(stateDir);
+  assert.ok(events.some((e) => e.action === 'gateway_auto_start' && e.code === 'PORT_IN_USE'));
+  assert.doesNotMatch(JSON.stringify(events), /library\.example|other\.example/);
 });

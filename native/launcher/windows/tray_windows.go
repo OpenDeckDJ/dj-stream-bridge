@@ -4,6 +4,8 @@ package main
 
 import (
 	"encoding/binary"
+	"fmt"
+	"runtime"
 	"syscall"
 	"unsafe"
 )
@@ -141,7 +143,7 @@ type trayCallbacks struct {
 
 var (
 	activeTrayCB   trayCallbacks
-	activeTrayHwnd syscall.Handle
+	trayQuitting   bool
 	activeTrayNID  notifyIconDataW
 	activeTrayIcon syscall.Handle
 	ownsTrayIcon   bool
@@ -269,6 +271,7 @@ func showTrayContextMenu(hwnd syscall.Handle) {
 	procAppendMenuW.Call(menu, mfString, menuOpenPlugins, uintptr(unsafe.Pointer(utf16Ptr("打开插件目录"))))
 	procAppendMenuW.Call(menu, mfSeparator, 0, 0)
 	procAppendMenuW.Call(menu, mfString, menuRestoreNet, uintptr(unsafe.Pointer(utf16Ptr("停止网关并还原网络"))))
+	procAppendMenuW.Call(menu, mfSeparator, 0, 0)
 	procAppendMenuW.Call(menu, mfString, menuQuitApp, uintptr(unsafe.Pointer(utf16Ptr("退出 DJ Music Bridge"))))
 	procSetMenuDefaultItem.Call(menu, menuOpenPanel, 0)
 
@@ -279,7 +282,22 @@ func showTrayContextMenu(hwnd syscall.Handle) {
 	procPostMessageW.Call(uintptr(hwnd), 0, 0, 0)
 }
 
+func beginTrayQuit() {
+	if trayQuitting {
+		return
+	}
+	trayQuitting = true
+	activeTrayNID.uFlags = nifTip
+	copyUTF16(activeTrayNID.szTip[:], "DJ Music Bridge 正在停止后台服务…")
+	procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&activeTrayNID)))
+	// cmd.Wait posts wmQuitRequested once the backend has actually exited.
+	go activeTrayCB.onQuit()
+}
+
 func trayWndProc(hwnd syscall.Handle, message uint32, wParam, lParam uintptr) uintptr {
+	if trayQuitting && (message == wmTrayCallback || message == wmCommand) {
+		return 0
+	}
 	switch message {
 	case wmTrayCallback:
 		switch uint32(lParam) {
@@ -306,10 +324,7 @@ func trayWndProc(hwnd syscall.Handle, message uint32, wParam, lParam uintptr) ui
 				go activeTrayCB.onRestore()
 			}
 		case menuQuitApp:
-			if activeTrayCB.onQuit != nil {
-				activeTrayCB.onQuit()
-			}
-			procDestroyWindow.Call(uintptr(hwnd))
+			beginTrayQuit()
 		}
 		return 0
 	case wmQueryEndSess:
@@ -319,10 +334,10 @@ func trayWndProc(hwnd syscall.Handle, message uint32, wParam, lParam uintptr) ui
 			activeTrayCB.onQuit()
 		}
 		return 0
-	case wmClose, wmQuitRequested:
-		if activeTrayCB.onQuit != nil {
-			activeTrayCB.onQuit()
-		}
+	case wmClose:
+		beginTrayQuit()
+		return 0
+	case wmQuitRequested:
 		procDestroyWindow.Call(uintptr(hwnd))
 		return 0
 	case wmDestroy:
@@ -338,13 +353,15 @@ func trayWndProc(hwnd syscall.Handle, message uint32, wParam, lParam uintptr) ui
 	return ret
 }
 
-func requestTrayQuit() {
-	if activeTrayHwnd != 0 {
-		procPostMessageW.Call(uintptr(activeTrayHwnd), wmQuitRequested, 0, 0)
-	}
+func requestTrayQuit(hwnd syscall.Handle) {
+	procPostMessageW.Call(uintptr(hwnd), wmQuitRequested, 0, 0)
 }
 
-func runTrayLoop(cb trayCallbacks) {
+func runTrayLoop(cb trayCallbacks, ready chan<- syscall.Handle) error {
+	// A window and its message queue belong to the thread that created it.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	defer close(ready)
 	activeTrayCB = cb
 	hInstRaw, _, _ := procGetModuleHandleW.Call(0)
 	hInst := syscall.Handle(hInstRaw)
@@ -362,36 +379,49 @@ func runTrayLoop(cb trayCallbacks) {
 		hIconSm:       icon,
 		lpszClassName: className,
 	}
-	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+	if atom, _, err := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc))); atom == 0 {
+		return fmt.Errorf("注册托盘窗口失败：%w", err)
+	}
 
-	hwndRaw, _, _ := procCreateWindowExW.Call(
+	hwndRaw, _, err := procCreateWindowExW.Call(
 		0,
 		uintptr(unsafe.Pointer(className)),
 		uintptr(unsafe.Pointer(utf16Ptr("DJ Music Bridge"))),
 		0, 0, 0, 0, 0,
 		0, 0, uintptr(hInst), 0,
 	)
-	activeTrayHwnd = syscall.Handle(hwndRaw)
+	if hwndRaw == 0 {
+		return fmt.Errorf("创建托盘窗口失败：%w", err)
+	}
+	hwnd := syscall.Handle(hwndRaw)
 
 	activeTrayNID = notifyIconDataW{
 		cbSize:           uint32(unsafe.Sizeof(notifyIconDataW{})),
-		hWnd:             activeTrayHwnd,
+		hWnd:             hwnd,
 		uID:              1,
 		uFlags:           nifIcon | nifMessage | nifTip | nifInfo,
 		uCallbackMessage: wmTrayCallback,
 		hIcon:            icon,
 		dwInfoFlags:      niifInfo,
 	}
-	copyUTF16(activeTrayNID.szTip[:], "DJ Music Bridge - 运行中")
+	copyUTF16(activeTrayNID.szTip[:], "DJ Music Bridge 运行中 · 右键可退出")
 	copyUTF16(activeTrayNID.szInfoTitle[:], "DJ Music Bridge 已启动")
 	copyUTF16(activeTrayNID.szInfo[:], "右键托盘图标可打开控制面板、插件目录或退出并还原网络。")
-	procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&activeTrayNID)))
+	if ok, _, _ := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&activeTrayNID))); ok == 0 {
+		procDestroyWindow.Call(hwndRaw)
+		return fmt.Errorf("无法显示 DJ Music Bridge 托盘图标，请检查 Windows 通知区域后重试。")
+	}
+	ready <- hwnd
 
 	var m msg
 	for {
-		ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
-		if int32(ret) <= 0 {
-			break
+		ret, _, err := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
+		if int32(ret) == -1 {
+			procDestroyWindow.Call(hwndRaw)
+			return fmt.Errorf("读取托盘消息失败：%w", err)
+		}
+		if ret == 0 {
+			return nil
 		}
 		procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
 		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))

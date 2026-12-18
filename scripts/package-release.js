@@ -41,16 +41,67 @@ function copyTree(src, dest) {
   fs.cpSync(src, dest, {recursive: true, force: true});
 }
 
-function gitShortSha() {
-  try { return execFileSync('git', ['rev-parse', '--short', 'HEAD'], {cwd: root, encoding: 'utf8'}).trim(); }
-  catch { return 'unknown'; }
+const commit = execFileSync('git', ['rev-parse', '--short', 'HEAD'], {cwd: root, encoding: 'utf8'}).trim();
+const sourceName = `DJ-Music-Bridge-${commit}-sources.tar.gz`;
+const mediaRoot = path.join(root, '.cache', 'media');
+const mediaDir = path.join(mediaRoot, process.platform + '-' + archLabel);
+
+function archiveSources() {
+  const prefix = 'DJ-Music-Bridge-' + commit + '/';
+  const sources = ['ffmpeg-8.1.4.tar.xz', 'lame-3.100.tar.gz'];
+  const archive = path.join(outDir, sourceName);
+  run('git', ['archive', '--format=tar.gz', '--output=' + archive, '--prefix=' + prefix + '.cache/media/sources/',
+    ...sources.map((file) => '--add-file=.cache/media/sources/' + file), '--prefix=' + prefix, 'HEAD']);
+  console.log('对应源码 ' + archive);
+}
+
+function stageRuntimeTools(runtime, resources, nodeBin) {
+  const ext = isWin ? '.exe' : '';
+  const output = (bin, args) => execFileSync(bin, args, {encoding: 'utf8', windowsHide: true}).trim();
+  const nodeVersion = output(nodeBin, ['--version']);
+  const goRoot = output('go', ['env', 'GOROOT']);
+  const goVersion = output('go', ['env', 'GOVERSION']);
+  const licenses = path.join(resources, 'licenses');
+  const standalone = path.join(runtime, 'node' + ext);
+  copyFile(nodeBin, standalone, 0o755);
+  for (const name of ['ffmpeg', 'ffprobe']) {
+    const file = path.join(mediaDir, name + ext);
+    if (isMac && !isStandaloneMacBinary(file)) throw new Error(name + ' 依赖未随包提供的动态库');
+    copyFile(file, path.join(runtime, name + ext), 0o755);
+  }
+  run(standalone, [path.join(root, 'scripts/verify-media.js'), runtime]);
+
+  copyTree(path.join(mediaDir, 'licenses'), licenses);
+  copyFile(path.join(root, 'LICENSE'), path.join(licenses, 'MPL-2.0.txt'));
+  copyFile(path.join(goRoot, 'LICENSE'), path.join(licenses, 'Go-LICENSE.txt'));
+  if (isWin) copyTree(path.join(root, 'licenses'), licenses);
+  const nodeLicense = path.join(root, '.cache', 'node-runtime', 'LICENSE-' + nodeVersion);
+  if (!fs.existsSync(nodeLicense)) {
+    fs.mkdirSync(path.dirname(nodeLicense), {recursive: true});
+    const local = path.join(path.dirname(nodeBin), 'LICENSE');
+    if (isWin && fs.existsSync(local)) copyFile(local, nodeLicense);
+    else {
+      run('curl', ['-fsSL', '--retry', '3', `https://raw.githubusercontent.com/nodejs/node/${nodeVersion}/LICENSE`, '-o', nodeLicense + '.part']);
+      fs.renameSync(nodeLicense + '.part', nodeLicense);
+    }
+  }
+  if (!fs.readFileSync(nodeLicense, 'utf8').includes('Node.js is licensed')) throw new Error('Node.js 许可文件无效');
+  copyFile(nodeLicense, path.join(licenses, 'Node-LICENSE.txt'));
+  const ffmpeg = path.join(runtime, 'ffmpeg' + ext);
+  fs.writeFileSync(path.join(licenses, 'FFmpeg-buildconf.txt'), output(ffmpeg, ['-hide_banner', '-buildconf']) + '\n');
+  const notices = fs.readFileSync(path.join(root, 'THIRD-PARTY-NOTICES.txt'), 'utf8');
+  const text = isWin ? notices : notices.replace(/Windows builds[\s\S]*?\n\n/, '');
+  const versions = `DJ Music Bridge ${commit} | Node.js ${nodeVersion} | Go ${goVersion}\n`;
+  fs.writeFileSync(path.join(resources, 'THIRD-PARTY-NOTICES.txt'), text + '\n' + versions + sourceName + '\n');
+  copyTree(licenses, path.join(stageDir, 'licenses'));
+  copyFile(path.join(resources, 'THIRD-PARTY-NOTICES.txt'), path.join(stageDir, 'THIRD-PARTY-NOTICES.txt'));
 }
 
 function sha256File(file) {
   return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 }
 
-function isStandaloneMacNode(bin) {
+function isStandaloneMacBinary(bin) {
   try {
     const out = execFileSync('otool', ['-L', bin], {encoding: 'utf8'});
     const lines = out.split('\n').slice(1).map((l) => l.trim()).filter(Boolean);
@@ -59,13 +110,13 @@ function isStandaloneMacNode(bin) {
 }
 
 function ensureMacStandaloneNode() {
-  if (isStandaloneMacNode(process.execPath)) {
+  if (isStandaloneMacBinary(process.execPath)) {
     console.log('复用本机独立 Node 运行时：' + process.execPath);
     return process.execPath;
   }
   const cacheDir = path.join(root, '.cache', 'node-runtime');
   const cachedBin = path.join(cacheDir, `node-${NODE_LTS_VERSION}-darwin-${archLabel}`);
-  if (fs.existsSync(cachedBin) && isStandaloneMacNode(cachedBin)) {
+  if (fs.existsSync(cachedBin) && isStandaloneMacBinary(cachedBin)) {
     console.log('复用已缓存官方独立 Node 运行时：' + cachedBin);
     return cachedBin;
   }
@@ -95,7 +146,7 @@ function ensureMacStandaloneNode() {
   try {
     run('tar', ['-xzf', tarPath, '-C', extractDir, `node-${NODE_LTS_VERSION}-darwin-${archLabel}/bin/node`]);
     const extracted = path.join(extractDir, `node-${NODE_LTS_VERSION}-darwin-${archLabel}`, 'bin', 'node');
-    if (!isStandaloneMacNode(extracted)) throw new Error('下载的 Node 二进制未通过独立性检查');
+    if (!isStandaloneMacBinary(extracted)) throw new Error('下载的 Node 二进制未通过独立性检查');
     copyFile(extracted, cachedBin, 0o755);
   } finally {
     fs.rmSync(extractDir, {recursive: true, force: true});
@@ -112,6 +163,7 @@ function stageAppRuntime(appDir) {
     name: pkg.name,
     version: pkg.version,
     private: true,
+    license: pkg.license,
     type: pkg.type,
     engines: pkg.engines,
     scripts: {
@@ -140,7 +192,9 @@ function stageAppRuntime(appDir) {
     platform: process.platform,
     os: osLabel,
     arch: archLabel,
-    commit: gitShortSha(),
+    commit,
+    license: pkg.license,
+    sourceArchive: sourceName,
     builtAt: new Date().toISOString(),
     packaging: isMac ? 'macos-app' : 'windows-single-exe',
     nativeArtifacts: {
@@ -254,19 +308,19 @@ function writeGuide(dest) {
   const lines = isMac ? [
     `DJ Music Bridge（macOS ${archLabel} 独立应用版 v${pkg.version}）`,
     '',
-    '无需安装 Node.js，开箱即用：',
+    '已内置 Node.js、FFmpeg 和 FFprobe。',
     '1. 将「DJ Music Bridge.app」拖入「应用程序（Applications）」或任意文件夹，双击运行。',
     '   （首次若提示“无法验证开发者”，请右键点击 App → 选择“打开”即可。）',
     '2. 启动后会自动在浏览器打开控制面板，顶部菜单栏会出现「DJ Bridge」图标。',
     '3. 点击控制面板或菜单栏中的「打开插件目录」，将你的单文件音乐平台插件（*.js）放入后刷新即可绑定。',
-    '4. 退出应用（菜单栏 → 退出 或 Cmd+Q）会自动停止 443 网关并恢复系统 hosts。',
+    '4. 右键点按 Dock 图标并选择「退出」，或按 Cmd+Q。应用会停止 443 网关并还原系统 hosts。',
     '5. 若软件异常崩溃或无法启动，双击同目录的「紧急还原系统网络.command」即可一键把系统网络恢复原状。',
     '',
   ] : [
     `DJ Music Bridge（Windows ${archLabel} 单文件版 v${pkg.version}）`,
     '',
-    '无需安装 Node.js，单文件开箱即用：',
-    '1. 直接双击「DJ Music Bridge.exe」运行（首次启动会自动静默解压内置环境，约 1–2 秒）。',
+    '已内置 Node.js、FFmpeg 和 FFprobe。',
+    '1. 双击「DJ Music Bridge.exe」运行，首次启动会解压内置环境。',
     '2. 启动后会自动在浏览器打开控制面板，桌面右下角托盘会出现「DJ Music Bridge」图标。',
     '3. 点击控制面板或右键托盘菜单中的「打开插件目录」，将你的单文件音乐平台插件（*.js）放入后刷新即可绑定。',
     '   （提示：若在 DJ Music Bridge.exe 同目录手动新建 plugins 文件夹，程序会自动启用便携模式。）',
@@ -274,6 +328,14 @@ function writeGuide(dest) {
     '5. 若软件异常崩溃或无法启动，双击同目录的「紧急还原系统网络.bat」即可一键把系统 hosts 与网络恢复原状。',
     '',
   ];
+  lines.push(
+    '按向导登录并保存槽位绑定。确认自动启动范围后，环境就绪时会自动启动。请留意系统权限提示。',
+    '遇到问题，点击面板右上角「导出日志到桌面」。关闭浏览器标签页后，应用仍在后台运行。',
+    '使用本软件时，不建议您使用任何其他的网络代理软件。需要同时使用时请参考项目首页教程。',
+    'https://github.com/OpenDeckDJ/dj-stream-bridge',
+    '',
+  );
+  lines.push('本程序使用独立的 FFmpeg 和 ffprobe（LGPL 2.1+）及 LAME。许可全文见 licenses，版本与说明见 THIRD-PARTY-NOTICES.txt。', '对应源码和构建脚本见同版 ' + sourceName);
   fs.writeFileSync(dest, isWin ? ('\uFEFF' + lines.join('\r\n') + '\r\n') : (lines.join('\n') + '\n'));
 }
 
@@ -336,14 +398,14 @@ function buildMacBundle() {
 
   // 2. Compile native Cocoa menu bar + Dock launcher binary
   run('clang', [
-    '-fobjc-arc', '-O2', '-Wall', '-Wextra', '-Wno-unused-parameter',
+    '-fobjc-arc', '-mmacosx-version-min=12.0', '-O2', '-Wall', '-Wextra', '-Wno-unused-parameter',
     '-framework', 'Cocoa',
     path.join(root, 'native', 'launcher', 'macos', 'main.m'),
     '-o', path.join(macOSDir, 'DJ Music Bridge'),
   ]);
 
   // 3. Embed standalone official Node 22 binary & app runtime
-  copyFile(standaloneNode, path.join(runtimeDir, 'node'), 0o755);
+  stageRuntimeTools(runtimeDir, resourcesDir, standaloneNode);
   stageAppRuntime(appDir);
 
   // 4. Ad-hoc sign bundle so Apple Silicon runs cleanly without SIGKILL
@@ -367,8 +429,8 @@ function buildWinBundle() {
   fs.rmSync(launcherBuild, {recursive: true, force: true});
 
   try {
-    // 1. Stage self-contained runtime payload (node.exe + app + routepeer.exe + DJMusicBridge.dll)
-    copyFile(process.execPath, path.join(payloadStage, 'node.exe'));
+    // 1. Stage the self-contained runtime and application.
+    stageRuntimeTools(payloadStage, payloadStage, process.execPath);
     stageAppRuntime(payloadStage);
 
     // 2. Copy Go launcher source & generate app.ico + payload.zip
@@ -422,7 +484,14 @@ function buildWinBundle() {
   }
 }
 
+if (!isMac && !isWin) throw new Error('仅支持 macOS 与 Windows 打包');
+if (execFileSync('git', ['status', '--porcelain'], {cwd: root, encoding: 'utf8'}).trim()) {
+  throw new Error('请先提交源码变更，确保二进制与对应源码来自同一提交');
+}
 if (!noBuild) {
+  if (!fs.existsSync(path.join(mediaDir, isWin ? 'ffmpeg.exe' : 'ffmpeg'))) {
+    run('bash', ['scripts/build-media.sh', process.platform + '-' + archLabel]);
+  }
   if (!fs.existsSync(routePeerPath)) run(process.execPath, [path.join(root, 'native/routepeer/build.js')]);
   if (!fs.existsSync(vdjSource)) run(process.execPath, [path.join(root, 'native/virtualdj/build.js')]);
 }
@@ -434,8 +503,8 @@ fs.rmSync(stageDir, {recursive: true, force: true});
 fs.mkdirSync(stageDir, {recursive: true});
 
 let archiveFile;
+archiveSources();
 if (isMac) archiveFile = buildMacBundle();
-else if (isWin) archiveFile = buildWinBundle();
-else throw new Error('当前打包脚本仅支持 macOS（.app）与 Windows（单文件 .exe）');
+else archiveFile = buildWinBundle();
 
 console.log('已打包成品：' + archiveFile);

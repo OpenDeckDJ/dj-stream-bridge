@@ -63,7 +63,7 @@ function createGatewayController({root, stateDir, sharedDir, cliPath, host, serv
     const activePort = inProcess ? inProcess.port : (record?.port || entryPort);
     const listening = activePort > 0 ? await integration.isPortListening(activePort) : Boolean(inProcess);
     const managedByPanel = Boolean(inProcess || record);
-    const running = Boolean(inProcess || (record && listening) || listening);
+    const running = Boolean(inProcess || (record && listening));
     return {
       supported: true,
       running,
@@ -121,7 +121,7 @@ function createGatewayController({root, stateDir, sharedDir, cliPath, host, serv
     return {status: 'pass', stopped: true, gateway: await status()};
   }
 
-  async function startGateway() {
+  async function startGateway({requireTrusted = false} = {}) {
     const network = networkPlan();
     const domains = network?.interceptDomains || [];
     if (!domains.length) {
@@ -129,7 +129,7 @@ function createGatewayController({root, stateDir, sharedDir, cliPath, host, serv
     }
     await integration.ensureMaterials({domains});
     let cert = await integration.verifyCert();
-    if (!cert.systemTrusted) cert = await integration.installCert({domains});
+    if (!cert.systemTrusted && !requireTrusted) cert = await integration.installCert({domains});
     if (!cert.systemTrusted) throw Object.assign(new Error('本地根证书尚未通过系统信任，请先完成证书安装'), {status: 422, code: 'CERT_NOT_TRUSTED'});
 
     const current = await status();

@@ -8,7 +8,7 @@ const tabs = [
   ['maintain', '诊断与退出恢复'],
 ];
 
-const state = {tab: 'wizard', csrf: '', platform: '', log: '', clients: null, notice: null, qrCleanup: null};
+const state = {tab: 'wizard', csrf: '', platform: '', log: '', clients: null, notice: null, qrCleanup: null, autoDeclined: false};
 
 function el(tag, attrs, children) {
   const node = document.createElement(tag);
@@ -41,6 +41,114 @@ async function api(path, options) {
   const payload = await response.json();
   if (!payload.ok) throw new Error((payload.error && payload.error.message) || '操作失败');
   return payload.data;
+}
+
+async function showWelcome(showNotice) {
+  const dialog = document.querySelector('#welcome');
+  dialog.addEventListener('cancel', (event) => event.preventDefault());
+  dialog.showModal();
+  if (!showNotice) {
+    if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      await new Promise((resolve) => setTimeout(resolve, 750));
+    }
+    dialog.close();
+    return;
+  }
+  document.querySelector('#proxy-notice').hidden = false;
+  const button = document.querySelector('#welcome-accept');
+  const skip = document.querySelector('#welcome-skip');
+  const deadline = performance.now() + 3000;
+  await new Promise((resolve) => {
+    function tick() {
+      const remaining = deadline - performance.now();
+      if (remaining > 0) {
+        button.textContent = '确定使用（' + Math.ceil(remaining / 1000) + ' 秒）';
+        setTimeout(tick, Math.min(1000, Math.ceil(remaining)));
+        return;
+      }
+      button.textContent = '确定使用';
+      button.disabled = false;
+      document.querySelector('#welcome-choice').hidden = false;
+      button.focus();
+    }
+    tick();
+    button.onclick = async () => {
+      if (button.disabled) return;
+      button.disabled = true;
+      if (skip.checked) {
+        try { await api('/panel/v1/proxy-notice/dismiss', {method: 'POST'}); }
+        catch {
+          document.querySelector('#welcome-error').textContent = '偏好保存失败，请重试或取消勾选后继续。';
+          button.disabled = false;
+          return;
+        }
+      }
+      dialog.close();
+      resolve();
+    };
+  });
+}
+
+function bridgeNotice(tone, message, retry = false) {
+  const box = document.querySelector('#bridge-status');
+  box.className = 'notice ' + tone;
+  box.hidden = !message;
+  box.replaceChildren(message);
+  if (retry) box.append(el('button', {type: 'button', class: 'primary', onclick: async () => {
+    await autoStart(true);
+    await render();
+  }}, ['重试启动']));
+}
+
+async function autoStart(retry = false) {
+  if (state.autoDeclined) return;
+  const start = (body) => api('/panel/v1/gateway/start', {method: 'POST', body: {automatic: true, retry, ...body}});
+  bridgeNotice('warn', '正在检查桥接环境…');
+  try {
+    let result = await start();
+    if (result.confirmationDomains) {
+      const allow = window.confirm('允许 DJ 音乐桥在设置就绪后自动启动吗？\n\n'
+        + '启动时会为下列域名临时修改本机 hosts 并监听 443 端口，停止或退出后还原。系统可能要求管理员授权。\n\n'
+        + result.confirmationDomains.join('、'));
+      if (!allow) {
+        state.autoDeclined = true;
+        bridgeNotice('warn', '已取消自动启动。需要时可在「软件与槽位」手动启动。');
+        return;
+      }
+      bridgeNotice('warn', '正在启动音乐桥，请留意系统权限提示。');
+      result = await start({consent: result.confirmationDomains});
+    }
+    if (result.setup) {
+      bridgeNotice('warn', result.setup);
+      if (state.tab !== 'wizard') document.querySelector('#bridge-status').append(el('button', {
+        type: 'button', onclick: () => { state.tab = 'wizard'; render(); },
+      }, ['打开向导']));
+    } else {
+      bridgeNotice('good', result.status === 'pass' ? '音乐桥已启动，可以打开 DJ 软件了。' : '');
+    }
+  } catch (error) {
+    bridgeNotice('bad', '音乐桥启动失败。' + error.message, true);
+  }
+}
+
+async function exportLogsToDesktop(event) {
+  const button = event.currentTarget;
+  const status = document.querySelector('#export-status');
+  button.disabled = true;
+  status.className = 'pending';
+  status.textContent = '正在保存日志到桌面…';
+  try {
+    const {fileName} = await api('/panel/v1/diagnostics/desktop', {method: 'POST', body: {}});
+    status.className = 'pass';
+    status.textContent = '日志已保存到桌面：' + fileName;
+  } catch (error) {
+    status.className = 'bad';
+    status.textContent = '导出日志失败：' + (error instanceof TypeError || error instanceof SyntaxError
+      ? '无法读取本机控制面板的响应，请刷新后重试。'
+      : error.message);
+  } finally {
+    button.disabled = false;
+  }
 }
 
 function renderTabs() {
@@ -103,6 +211,7 @@ async function runStepHealth(plan, selected) {
   } else {
     setNotice('good', (notes.length ? notes.join('；') + '；' : '') + '本机自检已全部通过。');
   }
+  await autoStart();
   return health;
 }
 
@@ -110,6 +219,7 @@ async function renderWizard(forceScan = false) {
   if (forceScan || !state.clients) {
     const scanned = await api('/panel/v1/discovery/scan', {method: 'POST', body: {}});
     state.clients = scanned.clients || [];
+    await autoStart();
   }
   const plan = await api('/panel/v1/integration/plan');
   const clients = state.clients;
@@ -119,6 +229,7 @@ async function renderWizard(forceScan = false) {
   async function selectApps(ids) {
     const res = await api('/panel/v1/discovery/scan', {method: 'POST', body: {select: ids}});
     if (res && Array.isArray(res.clients)) state.clients = res.clients;
+    await autoStart();
     await renderWizard(false);
   }
 
@@ -126,6 +237,7 @@ async function renderWizard(forceScan = false) {
     const endpoint = plan.certTrusted ? '/panel/v1/integration/verify-cert' : '/panel/v1/integration/install-cert';
     const result = await api(endpoint, {method: 'POST', body: {}});
     if (result.systemTrusted) {
+      await autoStart();
       setNotice('good', result.already
         ? '本地根证书此前已安装并通过系统信任验证，可直接进入下一步。'
         : '本地根证书已通过系统信任验证，可进入下一步。');
@@ -158,11 +270,11 @@ async function renderWizard(forceScan = false) {
     if (plan.nextStep === 'login') {
       return el('button', {type: 'button', class: 'primary', onclick: () => { state.tab = 'accounts'; render(); }}, ['下一步：前往登录音乐账号 →']);
     }
-    return el('button', {type: 'button', class: 'primary', onclick: () => { state.tab = 'slots'; render(); }}, ['全部就绪：进入软件与槽位 →']);
+    return el('button', {type: 'button', class: 'primary', onclick: () => { state.tab = 'slots'; render(); }}, ['进入软件与槽位 →']);
   }
 
   const hintText = plan.nextStep === 'done'
-    ? '四步向导已全部就绪！随时可进入「软件与槽位」或「自检与缓存」查看详情。'
+    ? '向导已完成。可在「软件与槽位」查看或更改曲库绑定。'
     : (plan.reason || '勾选你正在用的 DJ 软件（即刻生效）。只使用 VirtualDJ Pro 时，可以跳过根证书。');
 
   view.replaceChildren(el('section', {class: 'card'}, [
@@ -229,7 +341,7 @@ function renderGatewayCard(gw) {
   if (!gw) return null;
   const statusPill = gw.running
     ? el('span', {class: 'pill live'}, ['运行中 · 端口 ' + gw.port + (gw.hostsManaged ? ' · hosts 已接管' : '')])
-    : el('span', {class: 'pill ' + (gw.needsGateway ? 'warn-pill' : 'muted-pill')}, [gw.needsGateway ? '未启动' : '待绑定槽位']);
+    : el('span', {class: 'pill ' + (gw.needsGateway ? 'warn-pill' : 'muted-pill')}, [gw.external ? '端口被占用' : gw.needsGateway ? '未启动' : '待绑定槽位']);
   const subtitle = !gw.supported
     ? (gw.reason || '当前模式不含第三方流媒体替换网关')
     : gw.running
@@ -267,6 +379,7 @@ function renderGatewayCard(gw) {
           }
           setNotice('warn', '正在准备证书、接管 hosts 并启动 443 替换网关（如弹出权限或安全软件拦截框，请点击允许/放行）…');
           const res = await api('/panel/v1/gateway/start', {method: 'POST', body: {}});
+          bridgeNotice('good', '');
           if (res.status === 'skipped') setNotice('warn', res.message || '尚未绑定需要接管的软件槽位');
           else setNotice('good', '443 替换网关已启动，hosts 已接管，现在可以打开 DJ 软件使用。');
           await render();
@@ -278,6 +391,7 @@ function renderGatewayCard(gw) {
         class: 'danger',
         onclick: safeAction(async () => {
           await api('/panel/v1/gateway/stop', {method: 'POST', body: {}});
+          bridgeNotice('good', '');
           setNotice('good', '已停止 443 替换网关并还原系统 hosts。');
           await render();
         }),
@@ -528,6 +642,7 @@ async function renderSlots() {
           });
           data.revision = saved.revision || data.revision + 1;
           setNotice('good', '已保存 ' + (client.displayName || client.client) + '：' + summary.join('；') + '（已实时生效）');
+          await autoStart();
           await render();
         })}, ['保存此软件配置']),
         el('button', {type: 'button', class: 'danger', onclick: safeAction(async () => {
@@ -566,13 +681,14 @@ async function renderSlots() {
       dropStatus.textContent = '正在校验并安装 ' + payloads.length + ' 个插件…';
       const res = await api('/panel/v1/plugins/install', {method: 'POST', body: {files: payloads}});
       const items = res.installed || [];
-      const summary = items.map((i) => (i.displayName || i.id) + '（' + (i.replaced ? '已更新替换' : '已安装') + ' → ' + i.fileName + '）').join('、');
+      const summary = items.map((i) => (i.displayName || i.id) + '（' + (i.unchanged ? '内容相同，已跳过' : i.replaced ? '已更新替换' : '已安装') + ' → ' + i.fileName + '）').join('、');
       const needRestart = items.some((i) => i.needsGatewayRestart);
       const reloaded = items.some((i) => i.gatewayReloaded);
       setNotice(
         needRestart ? 'warn' : 'good',
         summary + (reloaded ? '，替换网关已自动热重载生效！' : needRestart ? '。请点击下方「停止并重启替换网关」让 443 网关加载新版本。' : '。'),
       );
+      await autoStart();
       await render();
     }
 
@@ -685,6 +801,7 @@ async function renderAccounts() {
         if (refreshed) parts.push('已自动刷新 ' + refreshed + ' 个');
         if (expired) parts.push('已失效需重新提取 ' + expired + ' 个');
         setNotice(tone, '全部账号 Cookie 校验完成：' + parts.join('，') + '。');
+        await autoStart();
         await render();
       })}, ['一键校验并刷新全部 Cookie']),
     ]),
@@ -784,6 +901,7 @@ async function renderAccounts() {
                 sessionId = null;
                 const who = (s.profile && (s.profile.nick || s.profile.label)) || '新账号';
                 setNotice('good', (account.displayName || account.providerId) + ' 扫码登录成功：' + who + '（已保存至本机）！');
+                await autoStart();
                 await render();
               } else if (s.status === 'expired' || s.status === 'cancelled' || s.status === 'error') {
                 clearInterval(pollTimer);
@@ -880,6 +998,7 @@ async function renderAccounts() {
             });
             const name = (saved.profile && (saved.profile.nick || saved.profile.label)) || '账号';
             setNotice('good', (account.displayName || account.providerId) + ' · ' + name + ' 已通过校验并保存！');
+            await autoStart();
             await render();
           })}, ['校验并保存']),
           el('button', {type: 'button', onclick: () => { formBox.hidden = true; }}, ['取消']),
@@ -913,6 +1032,7 @@ async function renderAccounts() {
                 body: {profileId: profile.id},
               });
               setNotice('good', '已将 ' + (account.displayName || account.providerId) + ' 切换为：' + (profile.label || profile.nick || profile.id));
+              await autoStart();
               await render();
             })}, ['设为当前']) : null,
             el('button', {type: 'button', onclick: () => openForm(profile)}, ['更新 Cookie']),
@@ -954,6 +1074,7 @@ async function renderAccounts() {
             setNotice(expired ? 'warn' : 'good', (account.displayName || account.providerId) + ' 校验完成：'
               + (refreshed ? '自动刷新 ' + refreshed + ' 个，' : '')
               + (expired ? '有 ' + expired + ' 个已失效需更新 Cookie。' : '全部有效！'));
+            await autoStart();
             await render();
           })}, ['校验 / 刷新']),
         ]),
@@ -1060,6 +1181,10 @@ async function main() {
   const boot = await api('/panel/v1/bootstrap');
   state.csrf = boot.csrfToken;
   state.platform = (boot.environment && boot.environment.platform) || '';
+  await showWelcome(boot.showProxyNotice);
+  const exportButton = document.querySelector('#export-logs');
+  exportButton.addEventListener('click', exportLogsToDesktop);
+  exportButton.disabled = false;
   const source = new EventSource('/panel/v1/events');
   source.onmessage = (event) => {
     state.log += event.data + '\n';

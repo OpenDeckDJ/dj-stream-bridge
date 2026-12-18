@@ -88,3 +88,13 @@ JSON 响应使用 `Content-Type: application/json; charset=utf-8`、`Cache-Contr
 把产物放进对应的 `OnlineSources` 目录后重启 VirtualDJ。插件读取 `BRIDGE_PORT`，缺省连接 `127.0.0.1:17650`。
 
 Free 和 Home Plus 不能加载这个本地插件。这两档继续使用统一宿主的 443 入口，由宿主按已登记的客户端提供曲库，不需要把插件拷进 VirtualDJ 目录。
+
+## 许可证
+
+公开宿主的自有源码采用 MPL-2.0，全文见仓库根目录的 `LICENSE`。以下声明适用于这些源文件（Exhibit A）。
+
+> This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+曲库插件如由开发者独立编写、以单独文件提供，且未包含受 MPL 保护的宿主代码，可另行授权。公开仓库和官方核心包均不包含私有插件。
+
+第三方组件保留各自的许可条款。官方核心包使用独立运行的 `ffmpeg`、`ffprobe`（LGPL 2.1+）和用于 MP3 编码的 LAME（LGPL）。许可声明和全文见包内的 `THIRD-PARTY-NOTICES.txt` 和 `licenses/`。宿主和媒体组件的对应源码可在同一版本的发布页下载。

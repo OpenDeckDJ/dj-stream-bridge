@@ -3,11 +3,14 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const {randomUUID} = require('node:crypto');
+const {setTimeout: delay} = require('node:timers/promises');
 
 const MAX_PLUGIN_BYTES = 512 * 1024;
 const PLUGIN_NAME = /^[a-z0-9][a-z0-9-]{1,31}$/;
 const PLUGIN_FILE = /^[a-z0-9][a-z0-9-]{1,31}\.js$/;
 const loadedStamps = new Map();
+const pendingInstalls = new Map();
+const busyCodes = new Set(['EPERM', 'EBUSY', 'EACCES']);
 
 function pluginError(code, message) {
   return Object.assign(new Error(message), {code});
@@ -56,7 +59,10 @@ function loadPlugin(file, {slot = 1, fresh = false} = {}) {
   const resolved = path.resolve(file);
   let stat;
   try { stat = fs.statSync(resolved); }
-  catch { throw pluginError('PLUGIN_MISSING', '找不到插件文件：' + resolved); }
+  catch (error) {
+    if (busyCodes.has(error.code)) throw error;
+    throw pluginError('PLUGIN_MISSING', '找不到插件文件：' + resolved);
+  }
   if (!stat.isFile()) throw pluginError('PLUGIN_INVALID', '插件必须是单个文件：' + resolved);
   if (stat.size > MAX_PLUGIN_BYTES) throw pluginError('PLUGIN_INVALID', '插件文件超出大小限制：' + resolved);
   const bytes = fs.readFileSync(resolved);
@@ -186,66 +192,102 @@ function resolvePluginFile(dir, providerId) {
   return null;
 }
 
-function installPluginBuffer(pluginsDir, {fileName = 'plugin.js', content} = {}) {
-  if (typeof content !== 'string') throw pluginError('PLUGIN_INVALID', '缺少插件文件内容');
-  const bytes = Buffer.from(content, 'utf8');
-  assertPlaintext(String(fileName || 'plugin.js'), bytes);
+function validatePlugin(pluginsDir, bytes) {
   fs.mkdirSync(pluginsDir, {recursive: true});
   const tmp = path.join(pluginsDir, '.validate-' + randomUUID() + '.js');
-  let validated;
   try {
     fs.writeFileSync(tmp, bytes, {mode: 0o644});
-    validated = loadPlugin(tmp, {fresh: true});
+    return loadPlugin(tmp, {fresh: true});
+  } catch (error) {
+    if (error.syscall || error.code === 'PLUGIN_INVALID') throw error;
+    throw pluginError(error.code || 'PLUGIN_INVALID', '插件加载失败，请检查语法和依赖，确认插件可作为单个 .js 文件运行。');
   } finally {
     try { delete require.cache[require.resolve(tmp)]; } catch {}
     loadedStamps.delete(path.resolve(tmp));
     try { fs.rmSync(tmp, {force: true}); } catch {}
   }
+}
 
-  const existingSameId = [];
-  try {
-    for (const e of fs.readdirSync(pluginsDir, {withFileTypes: true})) {
-      if (!e.isFile() || e.name.startsWith('.') || !/\.js$/i.test(e.name)) continue;
-      const full = path.join(pluginsDir, e.name);
-      try {
-        const src = fs.readFileSync(full, 'utf8');
-        if (extractStaticName(src, e.name) === validated.name) existingSameId.push({file: full, fileName: e.name});
-      } catch {}
+async function replacePlugin(stage, target) {
+  const waits = [50, 100, 200, 400, 800];
+  for (let attempt = 0; ; attempt++) {
+    try { return await fs.promises.rename(stage, target); }
+    catch (error) {
+      if (!busyCodes.has(error.code) || attempt === waits.length) throw error;
+      await delay(waits[attempt]);
     }
-  } catch {}
+  }
+}
 
+async function savePlugin(pluginsDir, validated, bytes) {
   const targetName = validated.name + '.js';
   const targetPath = path.join(pluginsDir, targetName);
+  const existingSameId = [];
+  for (const e of fs.readdirSync(pluginsDir, {withFileTypes: true})) {
+    if (!e.isFile() || e.name.startsWith('.') || !/\.js$/i.test(e.name)) continue;
+    const file = path.join(pluginsDir, e.name);
+    try {
+      const src = fs.readFileSync(file);
+      if (extractStaticName(src.toString('utf8'), e.name) === validated.name) {
+        existingSameId.push({file, fileName: e.name, identical: src.equals(bytes)});
+      }
+    } catch {}
+  }
+
+  const previous = existingSameId.find(p => p.fileName === targetName) || existingSameId[0];
+  const result = {
+    id: validated.name, displayName: validated.displayName, size: bytes.length,
+    previousFileName: previous?.fileName || null,
+  };
+  if (previous?.identical && (previous.fileName === targetName || existingSameId.length === 1)) {
+    return {...result, fileName: previous.fileName, file: previous.file, replaced: false, unchanged: true};
+  }
   const stage = path.join(pluginsDir, '.stage-' + randomUUID() + '.tmp');
   try {
     fs.writeFileSync(stage, bytes, {mode: 0o644});
-    fs.renameSync(stage, targetPath);
-  } finally {
+    await replacePlugin(stage, targetPath);
+  } catch (error) {
     try { fs.rmSync(stage, {force: true}); } catch {}
+    throw error;
   }
   try { delete require.cache[require.resolve(targetPath)]; } catch {}
   loadedStamps.delete(path.resolve(targetPath));
 
-  let replaced = false;
-  let previousFileName = null;
   for (const prev of existingSameId) {
-    replaced = true;
-    previousFileName ||= prev.fileName;
-    if (path.resolve(prev.file) !== path.resolve(targetPath)) {
-      try { delete require.cache[require.resolve(prev.file)]; } catch {}
-      loadedStamps.delete(path.resolve(prev.file));
-      try { fs.rmSync(prev.file, {force: true}); } catch {}
-    }
+    if (prev.fileName === targetName) continue;
+    try { delete require.cache[require.resolve(prev.file)]; } catch {}
+    loadedStamps.delete(path.resolve(prev.file));
+    try {
+      // A case-insensitive volume may still expose the new file under the old spelling.
+      if (prev.fileName.toLowerCase() === targetName &&
+          fs.statSync(prev.file, {bigint: true}).ino === fs.statSync(targetPath, {bigint: true}).ino) continue;
+      fs.rmSync(prev.file, {force: true});
+    } catch {}
   }
-  return {
-    id: validated.name,
-    displayName: validated.displayName,
-    fileName: targetName,
-    file: targetPath,
-    replaced,
-    previousFileName,
-    size: bytes.length,
-  };
+  return {...result, fileName: targetName, file: targetPath, replaced: Boolean(previous), unchanged: false};
+}
+
+async function installPluginBuffer(pluginsDir, {fileName = 'plugin.js', content} = {}) {
+  if (typeof content !== 'string') throw pluginError('PLUGIN_INVALID', '缺少插件文件内容');
+  const bytes = Buffer.from(content, 'utf8');
+  assertPlaintext(path.win32.basename(String(fileName || 'plugin.js')), bytes);
+  try {
+    const validated = validatePlugin(pluginsDir, bytes);
+    const target = path.resolve(pluginsDir, validated.name + '.js');
+    const key = process.platform === 'win32' ? target.toLowerCase() : target;
+    const save = () => savePlugin(pluginsDir, validated, bytes);
+    const pending = pendingInstalls.get(key) || Promise.resolve();
+    const run = pending.then(save, save);
+    pendingInstalls.set(key, run);
+    try { return await run; }
+    finally { if (pendingInstalls.get(key) === run) pendingInstalls.delete(key); }
+  } catch (error) {
+    if (!error.syscall) throw error;
+    const message = busyCodes.has(error.code)
+      ? '插件文件被占用或没有写入权限，已有插件保持不变。请关闭占用文件的程序，检查插件目录的写入权限后重新拖入。'
+      : '插件安装失败，请检查插件目录的写入权限和剩余磁盘空间后重试。';
+    throw Object.assign(pluginError(error.code, message), {syscall: error.syscall});
+  }
 }
 
 module.exports = {

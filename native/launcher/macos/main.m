@@ -1,4 +1,5 @@
 #import <Cocoa/Cocoa.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/file.h>
@@ -70,9 +71,12 @@ static void gEnsureDir(NSString *dir) {
 }
 
 - (void)sendCommand:(NSString *)cmd {
-  if (!self.nodeTask || !self.nodeTask.isRunning || !self.stdinPipe) return;
+  if (self.shuttingDown || !self.nodeTask.isRunning || !self.stdinPipe) return;
   NSData *data = [[cmd stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
-  @try { [[self.stdinPipe fileHandleForWriting] writeData:data]; } @catch (NSException *ignored) {}
+  NSError *error = nil;
+  if (![self.stdinPipe.fileHandleForWriting writeData:data error:&error]) {
+    [self writeLog:[NSString stringWithFormat:@"发送后台指令失败：%@\n", error.localizedDescription]];
+  }
 }
 
 - (BOOL)acquireSingleInstanceLock {
@@ -101,14 +105,7 @@ static void gEnsureDir(NSString *dir) {
   return YES;
 }
 
-- (void)setupStatusBar {
-  self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
-  NSStatusBarButton *btn = self.statusItem.button;
-  if (btn) {
-    btn.title = @"DJ Bridge";
-    btn.toolTip = @"DJ Music Bridge 运行中";
-  }
-
+- (NSMenu *)openMenu {
   NSMenu *menu = [[NSMenu alloc] initWithTitle:@"DJ Music Bridge"];
   NSMenuItem *openItem = [[NSMenuItem alloc] initWithTitle:@"打开控制面板" action:@selector(openControlPanel:) keyEquivalent:@""];
   openItem.target = self;
@@ -117,15 +114,28 @@ static void gEnsureDir(NSString *dir) {
   NSMenuItem *pluginsItem = [[NSMenuItem alloc] initWithTitle:@"打开插件目录..." action:@selector(openPluginsFolder:) keyEquivalent:@""];
   pluginsItem.target = self;
   [menu addItem:pluginsItem];
+  return menu;
+}
 
+- (NSMenu *)applicationDockMenu:(NSApplication *)sender {
+  // AppKit already supplies the system Quit command for a regular Dock app.
+  return self.shuttingDown ? nil : [self openMenu];
+}
+
+- (void)setupStatusBar {
+  self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
+  self.statusItem.button.title = @"DJ Bridge";
+  self.statusItem.button.toolTip = @"DJ Music Bridge 运行中。右键点按 Dock 图标，选择「退出」可停止后台服务。";
+
+  NSMenu *menu = [self openMenu];
   [menu addItem:[NSMenuItem separatorItem]];
-
   NSMenuItem *restoreItem = [[NSMenuItem alloc] initWithTitle:@"停止网关并还原网络" action:@selector(restoreNetwork:) keyEquivalent:@""];
   restoreItem.target = self;
   [menu addItem:restoreItem];
 
-  NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"退出 DJ Music Bridge" action:@selector(quitApp:) keyEquivalent:@"q"];
-  quitItem.target = self;
+  [menu addItem:[NSMenuItem separatorItem]];
+  NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"退出 DJ Music Bridge" action:@selector(terminate:) keyEquivalent:@"q"];
+  quitItem.target = NSApp;
   [menu addItem:quitItem];
 
   self.statusItem.menu = menu;
@@ -139,8 +149,9 @@ static void gEnsureDir(NSString *dir) {
   NSMenuItem *openItem = [[NSMenuItem alloc] initWithTitle:@"打开控制面板" action:@selector(openControlPanel:) keyEquivalent:@"o"];
   openItem.target = self;
   [appMenu addItem:openItem];
-  NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"退出 DJ Music Bridge" action:@selector(quitApp:) keyEquivalent:@"q"];
-  quitItem.target = self;
+  [appMenu addItem:[NSMenuItem separatorItem]];
+  NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"退出 DJ Music Bridge" action:@selector(terminate:) keyEquivalent:@"q"];
+  quitItem.target = NSApp;
   [appMenu addItem:quitItem];
   appItem.submenu = appMenu;
   [NSApp setMainMenu:mainMenu];
@@ -193,6 +204,7 @@ static void gEnsureDir(NSString *dir) {
   task.environment = env;
 
   self.stdinPipe = [NSPipe pipe];
+  fcntl(self.stdinPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1);
   self.stdoutPipe = [NSPipe pipe];
   self.stderrPipe = [NSPipe pipe];
   task.standardInput = self.stdinPipe;
@@ -225,20 +237,8 @@ static void gEnsureDir(NSString *dir) {
   };
 
   task.terminationHandler = ^(NSTask *ended) {
-    weakSelf.stdoutPipe.fileHandleForReading.readabilityHandler = nil;
-    weakSelf.stderrPipe.fileHandleForReading.readabilityHandler = nil;
-    if (weakSelf.shuttingDown) return;
-    int code = ended.terminationStatus;
-    if (!weakSelf.panelReady || code != 0) {
-      NSString *errText = nil;
-      @synchronized (weakSelf.recentErrors) {
-        errText = [weakSelf.recentErrors stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-      }
-      if (!errText.length) errText = [NSString stringWithFormat:@"后台服务意外退出（退出码 %d）。", code];
-      [weakSelf showFatalAlert:@"DJ Music Bridge 启动失败" detail:errText];
-    } else {
-      dispatch_async(dispatch_get_main_queue(), ^{ [NSApp terminate:nil]; });
-    }
+    [weakSelf performSelectorOnMainThread:@selector(backendDidExit:) withObject:ended
+                           waitUntilDone:NO modes:@[NSRunLoopCommonModes, NSModalPanelRunLoopMode]];
   };
 
   NSError *launchErr = nil;
@@ -247,6 +247,26 @@ static void gEnsureDir(NSString *dir) {
     return;
   }
   self.nodeTask = task;
+}
+
+- (void)backendDidExit:(NSTask *)ended {
+  self.stdoutPipe.fileHandleForReading.readabilityHandler = nil;
+  self.stderrPipe.fileHandleForReading.readabilityHandler = nil;
+  if (self.shuttingDown) {
+    [NSApp replyToApplicationShouldTerminate:YES];
+    return;
+  }
+  int code = ended.terminationStatus;
+  if (self.panelReady && code == 0) {
+    [NSApp terminate:nil];
+    return;
+  }
+  NSString *errText = nil;
+  @synchronized (self.recentErrors) {
+    errText = [self.recentErrors stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+  }
+  if (!errText.length) errText = [NSString stringWithFormat:@"后台服务意外退出（退出码 %d）。", code];
+  [self showFatalAlert:@"DJ Music Bridge 启动失败" detail:errText];
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
@@ -290,33 +310,50 @@ static void gEnsureDir(NSString *dir) {
   [self sendCommand:@"restore"];
 }
 
-- (IBAction)quitApp:(id)sender {
-  [NSApp terminate:sender];
+- (void)signalBackend:(NSNumber *)signalNumber {
+  NSTask *task = self.nodeTask;
+  if (!task.isRunning || task.processIdentifier <= 1) return;
+  // Signal just the child, never its process group or an application it opened.
+  int sig = signalNumber.intValue;
+  if (kill(task.processIdentifier, sig) != 0 && errno != ESRCH) {
+    [self writeLog:[NSString stringWithFormat:@"停止后台服务失败：%s\n", strerror(errno)]];
+    if (sig == SIGKILL) {
+      self.shuttingDown = NO;
+      self.statusItem.button.enabled = YES;
+      self.statusItem.button.title = @"退出失败，请重试";
+      NSApp.dockTile.badgeLabel = nil;
+      [NSApp replyToApplicationShouldTerminate:NO];
+    }
+  }
+  if (sig == SIGTERM) {
+    [self performSelector:@selector(signalBackend:) withObject:@(SIGKILL) afterDelay:2.0
+                  inModes:@[NSRunLoopCommonModes, NSModalPanelRunLoopMode]];
+  }
 }
 
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+  if (self.shuttingDown) return NSTerminateLater;
+  if (!self.nodeTask.isRunning) return NSTerminateNow;
+  self.statusItem.button.title = @"正在退出…";
+  self.statusItem.button.enabled = NO;
+  sender.dockTile.badgeLabel = @"退出中";
+  [self sendCommand:@"shutdown"];
   self.shuttingDown = YES;
-  if (self.nodeTask && self.nodeTask.isRunning) {
-    [self sendCommand:@"shutdown"];
-    @try { [[self.stdinPipe fileHandleForWriting] closeFile]; } @catch (NSException *ignored) {}
-    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:8.0];
-    while (self.nodeTask.isRunning && [deadline timeIntervalSinceNow] > 0) {
-      usleep(50000);
-    }
-    if (self.nodeTask.isRunning) {
-      [self.nodeTask terminate];
-      NSDate *killDeadline = [NSDate dateWithTimeIntervalSinceNow:2.0];
-      while (self.nodeTask.isRunning && [killDeadline timeIntervalSinceNow] > 0) {
-        usleep(50000);
-      }
-    }
+  NSError *error = nil;
+  if (![self.stdinPipe.fileHandleForWriting closeAndReturnError:&error]) {
+    [self writeLog:[NSString stringWithFormat:@"关闭后台指令管道失败：%@\n", error.localizedDescription]];
   }
+  [self performSelector:@selector(signalBackend:) withObject:@(SIGTERM) afterDelay:8.0
+                inModes:@[NSRunLoopCommonModes, NSModalPanelRunLoopMode]];
+  return NSTerminateLater;
+}
+
+- (void)applicationWillTerminate:(NSNotification *)notification {
   if (self.lockFd >= 0) {
     flock(self.lockFd, LOCK_UN);
     close(self.lockFd);
     self.lockFd = -1;
   }
-  return NSTerminateNow;
 }
 
 @end

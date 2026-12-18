@@ -61,14 +61,24 @@ async function collectPlaylistSnapshot(loadPage, {pageSize = 100, signal} = {}) 
   const items = [];
   for (;;) {
     if (signal?.aborted) throw abortError();
-    const page = await loadPage({limit: pageSize, offset, signal});
-    const batch = Array.isArray(page?.items) ? page.items : [];
-    const t = page && (page.totalNumberOfItems ?? page.total);
-    if (t != null && Number.isFinite(Number(t))) reported = Number(t);
+    let page, batch;
+    for (let attempt = 0; ; attempt++) {
+      page = await loadPage({limit: pageSize, offset, signal});
+      batch = page?.items;
+      const t = page?.totalNumberOfItems ?? page?.total;
+      if (t != null && Number.isFinite(Number(t))) reported = Number(t);
+      const wrongPage = page?.offset != null && Number(page.offset) !== offset;
+      const prematureEnd = !batch?.length && reported != null && offset < reported;
+      if (Array.isArray(batch) && !wrongPage && !prematureEnd) break;
+      if (signal?.aborted) throw abortError();
+      if (attempt) throw Object.assign(new Error('歌单分页未完整返回，请刷新重试'), {code: 'UPSTREAM_ERROR', status: 502});
+    }
     if (!batch.length) break;
     items.push(...batch);
     offset += batch.length;
-    if ((reported != null && offset >= reported) || (reported == null && batch.length < pageSize) || offset > 20000) break;
+    const effectiveLimit = page.limit > 0 ? Math.min(pageSize, page.limit) : pageSize;
+    if (reported != null ? offset >= reported : batch.length < effectiveLimit) break;
+    if (offset >= 20000) throw Object.assign(new Error('歌单分页超出读取上限'), {code: 'UPSTREAM_ERROR', status: 502});
   }
   const deduped = dedupePlaylists(items), total = reported == null ? null : deduped.length;
   return {items: deduped, totalNumberOfItems: total, total, limit: deduped.length, offset: 0};

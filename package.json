@@ -1,6 +1,7 @@
 {
   "name": "dj-music-bridge",
   "version": "1.0.0",
+  "license": "MPL-2.0",
   "private": true,
   "type": "commonjs",
   "engines": {

@@ -13,6 +13,8 @@ const {createSlotAccountsStore} = require('../accounts/slot-accounts');
 const {createRecoveryEngine} = require('../system/recovery');
 const {createPlatformIntegration} = require('../system/integration');
 const {createPanelServer} = require('./server');
+const {recordDiagnostic} = require('../diagnostics');
+const {bundledMediaTool} = require('../catalog/media-tools');
 
 const CLIENTS = ['djay', 'rekordbox', 'serato', 'traktor', 'virtualdj'];
 const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
@@ -413,7 +415,8 @@ async function runMaintenance(argv) {
   try { fs.mkdirSync(pluginsDir, {recursive: true}); } catch {}
 
   async function installPlugin(payload) {
-    const saved = installPluginBuffer(pluginsDir, payload);
+    const saved = await installPluginBuffer(pluginsDir, payload);
+    if (saved.unchanged) return saved;
     let hostReloaded = false;
     let gatewayReloaded = false;
     let needsGatewayRestart = false;
@@ -431,27 +434,46 @@ async function runMaintenance(argv) {
     return {...saved, hostReloaded, gatewayReloaded, needsGatewayRestart};
   }
 
-  let closing = false;
+  await recordDiagnostic(stateDir, {
+    kind: 'panel', action: 'start', status: host ? 'pass' : 'fail',
+    ffmpegBundled: Boolean(bundledMediaTool('ffmpeg')), ffprobeBundled: Boolean(bundledMediaTool('ffprobe')),
+  });
+
+  const startupVerification = accountsManager.verify().then((results) => {
+    const failedCount = results.filter((r) => ['expired', 'unknown', 'error', 'fail'].includes(r.status)).length;
+    recordDiagnostic(stateDir, {kind: 'panel', action: 'verify', status: failedCount ? 'fail' : 'pass', count: results.length, failedCount});
+  }, (error) => {
+    recordDiagnostic(stateDir, {kind: 'panel', action: 'verify', status: 'fail', code: error.code});
+    console.error('启动时账号自检失败，请在面板中重新校验。');
+  });
+  let closing;
   const panel = await createPanelServer({
+    startupVerification,
     port: options.port, stateDir, recovery, integration, registry, networkPlan, gateway, slotAccounts,
     bindings: bindingApi(host?.bindings, root), accounts: accountsManager, audioSettings, cacheRoot: path.join(root, '.state', 'cache'),
     pluginsDir, onOpenPluginsDir: () => openFolder(pluginsDir),
     onInstallPlugin: installPlugin,
     onShutdown: async () => shutdown(),
   });
-  accountsManager.verify?.().catch((e) => console.error('[verify] 启动自检失败：' + e.message));
 
-  async function shutdown() {
-    if (closing) return;
-    closing = true;
+  // The launcher sends shutdown and closes stdin. Both must await the same cleanup.
+  function shutdown() {
+    closing ??= closeResources();
+    return closing;
+  }
+  async function closeResources() {
     accountsManager.close?.();
     await panel.close();
     await gateway.stop({onlyIfManaged: true}).catch((e) => console.error('停止替换网关失败：' + e.message));
     await host?.close?.();
     try { services?.close?.(); } catch {}
-    await recovery.restore(null, {scope: 'session'});
+    const report = await recovery.restore(null, {scope: 'session'});
+    await recordDiagnostic(stateDir, {kind: 'panel', action: 'shutdown', status: report.failed.length ? 'fail' : 'pass', failedCount: report.failed.length});
   }
-  const stop = () => shutdown().catch((e) => console.error(e.message)).finally(() => process.exit(0));
+  const stop = () => shutdown().then(() => process.exit(0), (error) => {
+    console.error(error.message);
+    process.exit(1);
+  });
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
   if (process.env.BRIDGE_APP_MODE === '1' && process.stdin) {
@@ -465,14 +487,15 @@ async function runMaintenance(argv) {
         buf = buf.slice(nl + 1);
         if (cmd === 'open') openPanel(panel.mintOpenUrl());
         else if (cmd === 'restore') {
-          gateway.stop().catch(() => {}).finally(() => recovery.restore(null, {scope: 'session'}).catch(() => {}));
+          panel.stopBridge().catch((error) => console.error('停止网关失败：' + error.message))
+            .finally(() => recovery.restore(null, {scope: 'session'}).catch((error) => console.error('还原失败：' + error.message)));
         } else if (cmd === 'shutdown') stop();
       }
     });
     process.stdin.on('end', () => stop());
     process.stdin.resume();
   }
-  console.log('控制面板 ' + panel.url);
+  console.log('控制面板 ' + (options.open ? panel.url.split('?')[0] : panel.url));
   if (options.open) openPanel(panel.url);
   return panel;
 }

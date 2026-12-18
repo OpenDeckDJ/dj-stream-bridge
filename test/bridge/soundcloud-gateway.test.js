@@ -8,7 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const {test} = require('node:test');
 const {createServices} = require('../../src/bridge/service');
-const {createSoundCloudGateway, inspectMp3SampleRate, mp3ByteRanges} = require('../../src/bridge/gateways/soundcloud');
+const {createSoundCloudGateway, inspectMp3SampleRate, djayPlaylist} = require('../../src/bridge/gateways/soundcloud');
 
 function scriptedSpawn(onSpawn) {
   return (_bin, args) => {
@@ -147,7 +147,9 @@ test('Serato fMP4 HLS rewriting, Range/HEAD/416, and ffmpeg failure cleanup', as
 
 test('djay.m3u8 emits relative stream.mp3 byte ranges and serves cached 206 without re-resolving', async (t) => {
   const spawnImpl = scriptedSpawn((child, args) => {
-    fs.writeFileSync(args[args.length - 1], Buffer.alloc(8192, 0x62));
+    const mp3 = Buffer.alloc(1044 * 850, 0x62);
+    for (let i = 0; i < mp3.length; i += 1044) mp3.writeUInt32BE(0xfffbe000, i);
+    fs.writeFileSync(args[args.length - 1], mp3);
     child.emit('close', 0);
   });
   const {base, playbacks} = await startSc(t, {spawnImpl});
@@ -157,7 +159,9 @@ test('djay.m3u8 emits relative stream.mp3 byte ranges and serves cached 206 with
   assert.equal(m3u8.status, 200);
   assert.equal(m3u8.text.includes('#EXT-X-MAP'), false);
   assert.equal(m3u8.text.includes('http'), false);
-  assert.match(m3u8.text, /#EXT-X-BYTERANGE:8192@0\nstream\.mp3/);
+  assert.match(m3u8.text, /#EXT-X-BYTERANGE:887400@0\nstream\.mp3/);
+  assert.equal(m3u8.text.match(/#EXTINF:/g).length, 1);
+  assert.equal((await req(base + '/v2/tracks/' + id + '/p/amber/djay.m3u8')).text, m3u8.text);
   assert.equal(playbacks(), 1);
 
   const range = await req(base + '/v2/tracks/' + id + '/p/amber/stream.mp3', {headers: {Range: 'bytes=0-15'}});
@@ -170,17 +174,19 @@ test('two platforms sharing one audioDir keep isolated caches and O(1) ID maps',
   const sharedAudio = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-sc-shared-'));
   t.after(() => fs.rmSync(sharedAudio, {recursive: true, force: true}));
   const mkSpawn = (byte) => scriptedSpawn((child, args) => {
-    fs.writeFileSync(args[args.length - 1], Buffer.alloc(6000, byte));
+    const audio = Buffer.alloc(1044 * 8, byte);
+    for (let i = 0; i < audio.length; i += 1044) audio.writeUInt32BE(0xfffbe000, i);
+    fs.writeFileSync(args[args.length - 1], audio);
     child.emit('close', 0);
   });
   const a = await startSc(t, {providerName: 'alpha', audioDir: sharedAudio, spawnImpl: mkSpawn(0x41)});
   const b = await startSc(t, {providerName: 'beta', audioDir: sharedAudio, spawnImpl: mkSpawn(0x42)});
   const idA = (await req(a.base + '/v2/search/tracks?q=x')).body.collection[0].id;
   const idB = (await req(b.base + '/v2/search/tracks?q=x')).body.collection[0].id;
-  await req(a.base + '/v2/tracks/' + idA + '/p/alpha/djay.m3u8');
-  await req(b.base + '/v2/tracks/' + idB + '/p/beta/djay.m3u8');
-  const sA = await req(a.base + '/v2/tracks/' + idA + '/p/alpha/stream.mp3', {headers: {Range: 'bytes=0-3'}});
-  const sB = await req(b.base + '/v2/tracks/' + idB + '/p/beta/stream.mp3', {headers: {Range: 'bytes=0-3'}});
+  assert.equal((await req(a.base + '/v2/tracks/' + idA + '/p/alpha/djay.m3u8')).status, 200);
+  assert.equal((await req(b.base + '/v2/tracks/' + idB + '/p/beta/djay.m3u8')).status, 200);
+  const sA = await req(a.base + '/v2/tracks/' + idA + '/p/alpha/stream.mp3', {headers: {Range: 'bytes=4-7'}});
+  const sB = await req(b.base + '/v2/tracks/' + idB + '/p/beta/stream.mp3', {headers: {Range: 'bytes=4-7'}});
   assert.equal(sA.text, 'AAAA');
   assert.equal(sB.text, 'BBBB');
 });
@@ -265,7 +271,7 @@ test('SoundCloud numeric IDs persist in sharedDir across gateway restarts withou
   assert.equal(play.body.track.id, numericId);
 });
 
-test('inspectMp3SampleRate detects 44.1kHz vs 48kHz and mp3ByteRanges aligns to MP3 frame boundaries', (t) => {
+test('djay reads the complete track as one continuous MP3 including ID3 and computes frame duration', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-sc-mp3-'));
   t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
 
@@ -288,19 +294,11 @@ test('inspectMp3SampleRate detects 44.1kHz vs 48kHz and mp3ByteRanges aligns to 
   assert.equal(inspectMp3SampleRate(f44), 44100);
   assert.equal(inspectMp3SampleRate(f48), 48000);
 
-  const ranges = mp3ByteRanges(f44, 2500);
-  assert.ok(ranges.length >= 3);
-  assert.equal(ranges[0].offset, 0);
-  let cursor = 0;
-  for (let i = 0; i < ranges.length; i += 1) {
-    assert.equal(ranges[i].offset, cursor);
-    if (i > 0) {
-      assert.equal(buf44[ranges[i].offset], 0xff);
-      assert.equal(buf44[ranges[i].offset + 1], 0xfb);
-    }
-    cursor += ranges[i].length;
-  }
-  assert.equal(cursor, buf44.length);
+  const playlist = djayPlaylist(buf44);
+  assert.match(playlist, /#EXTINF:0\.209,/);
+  assert.ok(playlist.includes('#EXT-X-BYTERANGE:' + buf44.length + '@0'));
+  assert.equal(playlist.match(/stream\.mp3/g).length, 1);
+  assert.throws(() => djayPlaylist(Buffer.alloc(16)), {code: 'INCOMPLETE_AUDIO'});
 });
 
 test('SoundCloud enforces positive 31-bit IDs, handles /connect, pagination via total, stale playlists, and signed int32 recovery', async (t) => {
@@ -366,4 +364,31 @@ test('SoundCloud enforces positive 31-bit IDs, handles /connect, pagination via 
   const staleTracks = await req(base + '/playlists/soundcloud:playlists:3467690904/tracks');
   assert.equal(staleTracks.status, 200);
   assert.deepEqual(staleTracks.body, {collection: [], next_href: null});
+});
+
+test('a cold playlist load recovers a missing page and follows all links without an upstream total', async (t) => {
+  const rows = Array.from({length: 237}, (_, id) => ({id: String(id + 1), title: 'List ' + id, trackCount: 1}));
+  for (const knownTotal of [true, false]) {
+    const offsets = [];
+    const {base} = await startSc(t, {customProvider: {
+      getUserPlaylists(_uid, {limit, offset}) {
+        offsets.push(offset);
+        if (!knownTotal) limit = 37;
+        const gap = knownTotal && offset === 100 && offsets.length === 2;
+        return {offset, limit, total: knownTotal ? rows.length : null, items: gap ? [] : rows.slice(offset, offset + limit)};
+      },
+    }});
+    const ids = new Set();
+    let next = '/me/playlists?limit=25', pages = 0;
+    while (next) {
+      const page = await req(base + next);
+      assert.equal(page.status, 200);
+      for (const item of page.body.collection) ids.add(item.id);
+      next = page.body.next_href && '/me/playlists' + new URL(page.body.next_href).search;
+      assert.ok(++pages <= 10);
+    }
+    assert.equal(pages, 10);
+    assert.equal(ids.size, 237);
+    assert.deepEqual(offsets, knownTotal ? [0, 100, 100, 200] : [0, 37, 74, 111, 148, 185, 222]);
+  }
 });

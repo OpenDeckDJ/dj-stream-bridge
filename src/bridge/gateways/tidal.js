@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const https = require('node:https');
 const {spawn} = require('node:child_process');
+const {errorMonitor} = require('node:events');
 const {Readable} = require('node:stream');
 const {pipeline} = require('node:stream/promises');
 const {sendAudio} = require('../../host/catalog/media');
@@ -14,6 +15,7 @@ const {createCatalogCache} = require('../../host/catalog/cache');
 const {commitCatalogWrite, providerStatus} = require('../../host/catalog/write');
 const {DEFAULT_CUK, issueTidalJwt} = require('./kuvo');
 const {createAudioSettingsStore} = require('../../host/catalog/audio-settings');
+const {createPlaybackDiagnostics} = require('./playback-diagnostics');
 const shared = require('./shared');
 
 const {pageOf: page, emptyPage, assertBitrate, resolveFfmpeg, detectAacEncoder, pruneAudioCache,
@@ -116,7 +118,7 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
   const primary = resolvePrimaryProvider(services, providerName);
   const {catalog, provider} = services.servicesFor(primary);
   const libraryCache = services.catalogCache || createCatalogCache();
-  const gw = createGatewayHelpers({services, primary, catalog, libraryCache, cacheScope: 'tidal'});
+  const gw = createGatewayHelpers({services, primary, catalog, libraryCache, logPath, cacheScope: 'tidal'});
   const audioSettings = services.audioSettings || createAudioSettingsStore();
   const loginGate = createLoginGate({services, provider: primary});
   const chartIdOf = (name) => (typeof services.chartIdOf === 'function' ? services.chartIdOf(name) : (provider.chartPlaylistId || null));
@@ -144,6 +146,7 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
 
   const json = (res, status, body) => (res.setHeader('X-DJ-Music-Bridge', primary), shared.sendJson(res, status, body));
   const log = createFileLogger(logPath, 'TIDAL_GATEWAY_LOG');
+  const {record, observeFfmpeg} = createPlaybackDiagnostics(logPath, 'tidal');
   const wantsFlac = (req) => (req._bridgeClient ? req._bridgeClient !== 'djay' : !/djay/i.test(String(req.headers['user-agent'] || '')));
   const requestedQuality = (req) => {
     const raw = String(new URL(req.url, 'https://api.tidal.com').searchParams.get('audioquality') || '').toUpperCase();
@@ -204,6 +207,7 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
   }
 
   async function playbackSource(id, level) {
+    const started = Date.now();
     const account = gw.playbackAccount();
     const run = (fn) => (typeof services.withAccount === 'function' ? services.withAccount(account ? {...account, provider: primary} : null, fn) : fn());
     let source;
@@ -214,10 +218,17 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
       const allowLow = audioSettings.allowLow();
       source = await run(() => provider.resolvePlayback(catalog.resolveTrackId(id), {authenticated: Boolean(account), level, allowLow}));
     } catch (error) {
+      record(error?.code === 'PLAYBACK_LOW_BITRATE' ? 'bitrate' : 'source', 'failed', {started, quality: level, error});
       if (account && ['UPSTREAM_RISK_CONTROL', 'ACCESS_DENIED', 'LOGIN_REQUIRED'].includes(error?.code)) markAccountInvalid();
       throw error;
     }
-    assertBitrate(source, {allowLow: audioSettings.allowLow()});
+    const allowLow = audioSettings.allowLow();
+    try { assertBitrate(source, {allowLow}); }
+    catch (error) {
+      record(source ? 'bitrate' : 'source', 'failed', {started, quality: level, allowLow, audio: source, error});
+      throw error;
+    }
+    record('source', source?.url ? 'ok' : 'missing', {started, quality: level, allowLow, audio: source});
     return source;
   }
 
@@ -263,10 +274,11 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
         maxAgeMs: Number(process.env.TIDAL_GATEWAY_CACHE_DAYS || 7) * 24 * 3600 * 1000,
       });
       if (r.removed) log('[cache] removed ' + r.removed + ' files, freed ' + Math.round(r.freed / 1024) + 'KB');
-    } catch (error) { log('[cache] prune failed: ' + error.message); }
+    } catch (error) { record('cache_write', 'failed', {started: now, error}); }
   }
 
   function startTranscode(source, id, container = 'flac') {
+    const started = Date.now();
     maybePrune();
     const target = path.join(audioDir, id + '.' + container);
     const temp = target + '.part', sidecar = target + '.json', key = id + '.' + container;
@@ -277,11 +289,13 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
     const job = {promise: null, listeners: new Set(), target};
     job.promise = new Promise((resolve, reject) => {
       const directWrite = container === 'm4a';
-      const ff = spawn(ffmpegBin, directWrite
+      const output = {format: container, bitrate: container === 'flac' ? undefined : 320000};
+      const ff = observeFfmpeg(output, () => spawn(ffmpegBin, directWrite
         ? ['-loglevel', 'error', '-i', source.url, '-vn', ...codecArgs, '-f', 'mp4', temp]
         : ['-loglevel', 'error', '-i', source.url, '-vn', ...codecArgs, '-f', container === 'flac' ? 'flac' : 'mp3', 'pipe:1'],
-      {stdio: directWrite ? ['ignore', 'ignore', 'pipe'] : ['ignore', 'pipe', 'pipe']});
+      {windowsHide: true, stdio: directWrite ? ['ignore', 'ignore', 'pipe'] : ['ignore', 'pipe', 'pipe']}));
       const sink = directWrite ? null : fs.createWriteStream(temp, {mode: 0o600});
+      sink?.once(errorMonitor, (error) => record('cache_write', 'failed', {started, format: container, error}));
       job.attach = (res) => {
         job.listeners.add(res);
         ff.stdout.on('data', (chunk) => { if (!res.writableEnded) { try { res.write(chunk); } catch {} } });
@@ -300,8 +314,12 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
               fs.writeFileSync(sidecar, JSON.stringify({
                 provider: primary, rawId: safeRawTrackId(id), fingerprint, md5: source.md5 || null, size: source.size || null,
               }), {mode: 0o644});
+              record('cache_write', 'ok', {started, format: container, bytes: sink?.bytesWritten});
               return resolve(target);
-            } catch (error) { return reject(error); }
+            } catch (error) {
+              record('cache_write', 'failed', {started, format: container, error});
+              return reject(error);
+            }
           }
           fs.rmSync(temp, {force: true});
           reject(new Error('转码失败（ffmpeg exit ' + code + '）'));
@@ -314,17 +332,32 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
     return job;
   }
 
+  function cacheReady(file, fingerprint, format, report = true) {
+    const started = Date.now();
+    const ready = isAudioCacheReady(file, fingerprint);
+    if (report) record('cache_read', ready ? 'hit' : 'miss', {started, format});
+    return ready;
+  }
+
   function cachedFallback(id) {
+    const started = Date.now();
     const expectedRaw = safeRawTrackId(id);
     if (!expectedRaw) return null;
     for (const container of ['flac', 'm4a', 'mp3']) {
       const file = path.join(audioDir, id + '.' + container);
       try {
-        if (fs.statSync(file).size <= 4096) continue;
+        const bytes = fs.statSync(file).size;
+        if (bytes <= 4096) continue;
         const meta = JSON.parse(fs.readFileSync(file + '.json', 'utf8'));
-        if (meta?.provider === primary && String(meta.rawId || '') === expectedRaw) return {file, container};
-      } catch {}
+        if (meta?.provider === primary && String(meta.rawId || '') === expectedRaw) {
+          record('cache_fallback', 'hit', {started, format: container, bytes});
+          return {file, container};
+        }
+      } catch (error) {
+        if (error.code !== 'ENOENT') record('cache_read', 'failed', {started, format: container, error});
+      }
     }
+    record('cache_fallback', 'miss', {started});
     return null;
   }
 
@@ -336,21 +369,37 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
     const target = path.join(audioDir, key), temp = target + '.dl.part';
     const fingerprint = sourceFingerprint(source);
     const promise = (async () => {
+      const started = Date.now();
+      let action = 'cache_write';
       try {
         fs.mkdirSync(audioDir, {recursive: true, mode: 0o700});
+        action = 'download';
         const response = await fetch(source.url, {
           headers: {'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15'},
           signal: AbortSignal.timeout(120_000),
         });
-        if (!response.ok || !response.body) { await response.body?.cancel(); return null; }
+        if (!response.ok || !response.body) {
+          record('download', 'failed', {started, format: ext, httpStatus: response.status});
+          await response.body?.cancel();
+          return null;
+        }
         await pipeline(Readable.fromWeb(response.body), fs.createWriteStream(temp, {mode: 0o600}));
-        if (fs.statSync(temp).size <= 4096) { fs.rmSync(temp, {force: true}); return null; }
+        action = 'cache_write';
+        const bytes = fs.statSync(temp).size;
+        const valid = bytes > 4096;
+        record('download', valid ? 'ok' : 'invalid', {started, format: ext, httpStatus: response.status, bytes});
+        if (!valid) { fs.rmSync(temp, {force: true}); return null; }
         fs.renameSync(temp, target);
         fs.writeFileSync(target + '.json', JSON.stringify({
           provider: primary, rawId: safeRawTrackId(id), fingerprint, md5: source.md5 || null, size: source.size || null,
         }), {mode: 0o644});
+        record('cache_write', 'ok', {started, format: ext, bytes});
         return target;
-      } catch { fs.rmSync(temp, {force: true}); return null; }
+      } catch (error) {
+        record(error?.path === temp || error?.syscall === 'write' ? 'cache_write' : action, 'failed', {started, format: ext, error});
+        fs.rmSync(temp, {force: true});
+        return null;
+      }
       finally { downloadJobs.delete(key); }
     })();
     downloadJobs.set(key, promise);
@@ -371,6 +420,7 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
   }
 
   async function serveStream(req, res, id, quality) {
+    const started = Date.now();
     const effectiveQuality = quality || recallQuality(req, id);
     const level = sourceLevel(effectiveQuality, req);
     let source = cachedStreamSource(id, level);
@@ -387,10 +437,11 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
     if (plan.container === 'source') {
       const ext = sourceExt(source), cachedFile = path.join(audioDir, id + '.' + ext);
       const mime = source.mimeType || MIME[ext] || 'audio/mpeg';
-      if (isAudioCacheReady(cachedFile, fp)) return serveLocalFile(req, res, cachedFile, mime);
+      if (cacheReady(cachedFile, fp, ext, !req.headers.range)) return serveLocalFile(req, res, cachedFile, mime);
       if (req.method === 'GET') downloadSourceToCache(source, id, ext);
       try { return await sendAudio(source, req, res, {contentType: mime}); }
       catch (error) {
+        record('stream', 'failed', {started, format: ext, error});
         if (!res.headersSent) {
           const hit = cachedFallback(id);
           if (hit) return serveLocalFile(req, res, hit.file, MIME[hit.container]);
@@ -399,20 +450,23 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
       }
     }
     const container = plan.container, key = id + '.' + container, cachedFile = path.join(audioDir, key);
-    if (isAudioCacheReady(cachedFile, fp)) return serveLocalFile(req, res, cachedFile, MIME[container]);
+    if (cacheReady(cachedFile, fp, container, !req.headers.range)) return serveLocalFile(req, res, cachedFile, MIME[container]);
     if (plan.blocking) {
       try { return serveLocalFile(req, res, await (transcodeJobs.get(key) || startTranscode(source, id, container)).promise, MIME[container]); }
       catch (error) {
         const hit = cachedFallback(id);
         if (hit) return serveLocalFile(req, res, hit.file, MIME[hit.container]);
-        log('[stream] ' + id + ' 转码失败：' + error.message);
+        record('stream', 'failed', {started, format: container, httpStatus: 502, error});
         return json(res, 502, {error: '转码失败'});
       }
     }
     const running = transcodeJobs.get(key);
     if (running) {
       try { return serveLocalFile(req, res, await running.promise, MIME[container]); }
-      catch (error) { return json(res, 502, {error: error.message}); }
+      catch (error) {
+        record('stream', 'failed', {started, format: container, httpStatus: 502, error});
+        return json(res, 502, {error: error.message});
+      }
     }
     const job = startTranscode(source, id, container);
     res.writeHead(200, {'Content-Type': MIME[container] || 'audio/mpeg', 'Cache-Control': 'no-store'});
@@ -530,7 +584,7 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
       }
       return json(res, 405, {error: '不支持该请求方法', code: 'method_not_allowed'}), true;
     } catch (error) {
-      log('[playlist-write] ' + req.method + ' ' + p + ' ' + (error.code || error.message));
+      log('[playlist-write] ' + req.method + ' ' + (error.status || 502));
       if (error && (error.code === 'NOT_FOUND' || error.status === 404)) return json(res, 404, {error: '请求的资源不存在', code: 'not_found'}), true;
       const mapped = providerStatus(error);
       return json(res, mapped.status, {error: mapped.error, code: mapped.code}), true;
@@ -539,7 +593,7 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
 
   async function route(req, res) {
     const url = new URL(req.url, 'https://' + (req.headers.host || 'api.tidal.com'));
-    log((req.headers.host || '') + ' ' + req.method + ' ' + url.pathname + url.search);
+    log('[tidal] ' + req.method + ' ' + url.pathname.split('/')[1]);
     let p = url.pathname.replace(/^\/v\d+/, '');
     if (p.length > 1 && p.endsWith('/')) p = p.replace(/\/+$/, '');
     const q = url.searchParams;
@@ -839,10 +893,10 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
         const fp = sourceFingerprint(source);
         if (plan.container === 'source') {
           const ext = sourceExt(source);
-          if (!isAudioCacheReady(path.join(audioDir, id + '.' + ext), fp)) downloadSourceToCache(source, id, ext);
+          if (!cacheReady(path.join(audioDir, id + '.' + ext), fp, ext)) downloadSourceToCache(source, id, ext);
         } else {
           const key = id + '.' + plan.container;
-          if (!transcodeJobs.has(key) && !isAudioCacheReady(path.join(audioDir, key), fp)) startTranscode(source, id, plan.container);
+          if (!transcodeJobs.has(key) && !cacheReady(path.join(audioDir, key), fp, plan.container)) startTranscode(source, id, plan.container);
         }
       }
       return json(res, 200, {
@@ -874,8 +928,8 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
       await route(req, res);
     } catch (error) {
       if (res.headersSent) { res.end(); return; }
-      log('[error] ' + (error.code || '') + ' ' + error.message);
       const status = error.status || 502;
+      log('[error] ' + status);
       json(res, status, {error: status === 502 ? '上游服务或媒体暂时不可用' : error.message});
     }
   };

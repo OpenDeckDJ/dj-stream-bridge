@@ -58,6 +58,23 @@ func payloadVersionTag() string {
 	return hex.EncodeToString(sum[:])[:12]
 }
 
+func validateRuntime(dir string) error {
+	var missing []string
+	for _, name := range []string{"node.exe", "ffmpeg.exe", "ffprobe.exe", "cli.js"} {
+		info, err := os.Stat(filepath.Join(dir, name))
+		if err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("无法检查内置运行文件 %s：%w", name, err)
+		}
+		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("内置运行环境缺少文件或文件损坏：%s。请检查发行包是否完整及系统安全软件的拦截记录。", strings.Join(missing, "、"))
+	}
+	return nil
+}
+
 func ensureRuntimeExtracted() (string, error) {
 	if len(embeddedPayload) == 0 {
 		return "", fmt.Errorf("此可执行文件未包含内置运行环境（payload.zip 为空）")
@@ -70,15 +87,12 @@ func ensureRuntimeExtracted() (string, error) {
 	tag := payloadVersionTag()
 	targetDir := filepath.Join(runtimeRoot, tag)
 	readyFile := filepath.Join(targetDir, ".ready")
-	nodeExe := filepath.Join(targetDir, "node.exe")
-	cliJS := filepath.Join(targetDir, "cli.js")
-
-	if data, err := os.ReadFile(readyFile); err == nil && strings.TrimSpace(string(data)) == tag {
-		if _, err1 := os.Stat(nodeExe); err1 == nil {
-			if _, err2 := os.Stat(cliJS); err2 == nil {
-				return targetDir, nil
-			}
-		}
+	tagMatches := func() bool {
+		data, err := os.ReadFile(readyFile)
+		return err == nil && strings.TrimSpace(string(data)) == tag
+	}
+	if tagMatches() {
+		return targetDir, validateRuntime(targetDir)
 	}
 
 	if err := os.MkdirAll(runtimeRoot, 0o755); err != nil {
@@ -91,6 +105,10 @@ func ensureRuntimeExtracted() (string, error) {
 		_ = os.RemoveAll(stageDir)
 		return "", fmt.Errorf("解压内置运行环境失败：%w", err)
 	}
+	if err := validateRuntime(stageDir); err != nil {
+		_ = os.RemoveAll(stageDir)
+		return "", err
+	}
 	if err := os.WriteFile(filepath.Join(stageDir, ".ready"), []byte(tag+"\n"), 0o644); err != nil {
 		_ = os.RemoveAll(stageDir)
 		return "", err
@@ -98,9 +116,9 @@ func ensureRuntimeExtracted() (string, error) {
 
 	if err := os.Rename(stageDir, targetDir); err != nil {
 		// Another process or leftover folder may already exist; check if ready now.
-		if data, rErr := os.ReadFile(readyFile); rErr == nil && strings.TrimSpace(string(data)) == tag {
+		if tagMatches() {
 			_ = os.RemoveAll(stageDir)
-			return targetDir, nil
+			return targetDir, validateRuntime(targetDir)
 		}
 		_ = os.RemoveAll(targetDir)
 		if err2 := os.Rename(stageDir, targetDir); err2 != nil {
@@ -117,7 +135,7 @@ func ensureRuntimeExtracted() (string, error) {
 			}
 		}
 	}
-	return targetDir, nil
+	return targetDir, validateRuntime(targetDir)
 }
 
 func extractZip(data []byte, dest string) error {
@@ -201,7 +219,8 @@ func main() {
 		stdinWriter  io.WriteCloser
 		shuttingDown atomic.Bool
 		panelReady   atomic.Bool
-		childDone    = make(chan error, 1)
+		childDone    = make(chan struct{})
+		trayReady    = make(chan syscall.Handle, 1)
 		errBufMu     sync.Mutex
 		recentErrors strings.Builder
 	)
@@ -251,12 +270,13 @@ func main() {
 		showErrorBox("DJ Music Bridge 启动失败", err.Error())
 		os.Exit(1)
 	}
-	stdinWriter = inPipe
-
 	if err := cmd.Start(); err != nil {
 		showErrorBox("DJ Music Bridge 启动失败", "无法启动内置服务："+err.Error())
 		os.Exit(1)
 	}
+	stdinMu.Lock()
+	stdinWriter = inPipe
+	stdinMu.Unlock()
 
 	writeLog := func(s string) {
 		if logFile != nil {
@@ -293,21 +313,21 @@ func main() {
 
 	go func() {
 		waitErr := cmd.Wait()
-		childDone <- waitErr
-		if !shuttingDown.Load() {
-			if !panelReady.Load() || waitErr != nil {
-				errBufMu.Lock()
-				detail := strings.TrimSpace(recentErrors.String())
-				errBufMu.Unlock()
-				if detail == "" && waitErr != nil {
-					detail = waitErr.Error()
-				}
-				if detail == "" {
-					detail = "后台服务意外退出，请运行「紧急还原系统网络.bat」并重试。"
-				}
-				showErrorBox("DJ Music Bridge 运行异常", detail)
+		close(childDone)
+		if !shuttingDown.Load() && (!panelReady.Load() || waitErr != nil) {
+			errBufMu.Lock()
+			detail := strings.TrimSpace(recentErrors.String())
+			errBufMu.Unlock()
+			if detail == "" && waitErr != nil {
+				detail = waitErr.Error()
 			}
-			requestTrayQuit()
+			if detail == "" {
+				detail = "后台服务意外退出，请运行「紧急还原系统网络.bat」并重试。"
+			}
+			showErrorBox("DJ Music Bridge 运行异常", detail)
+		}
+		if hwnd, ok := <-trayReady; ok {
+			requestTrayQuit(hwnd)
 		}
 	}()
 
@@ -315,9 +335,9 @@ func main() {
 	shutdownBackend := func() {
 		stopOnce.Do(func() {
 			shuttingDown.Store(true)
-			sendCmd("shutdown")
 			stdinMu.Lock()
 			if stdinWriter != nil {
+				_, _ = io.WriteString(stdinWriter, "shutdown\n")
 				_ = stdinWriter.Close()
 				stdinWriter = nil
 			}
@@ -325,14 +345,15 @@ func main() {
 			select {
 			case <-childDone:
 			case <-time.After(8 * time.Second):
-				if cmd.Process != nil {
-					_ = cmd.Process.Kill()
+				if err := cmd.Process.Kill(); err != nil && err != os.ErrProcessDone {
+					writeLog("无法终止内置服务：" + err.Error() + "\n")
 				}
+				<-childDone
 			}
 		})
 	}
 
-	runTrayLoop(trayCallbacks{
+	err = runTrayLoop(trayCallbacks{
 		onOpenPanel: func() { sendCmd("open") },
 		onOpenPlugins: func() {
 			_ = os.MkdirAll(pluginsDir, 0o755)
@@ -344,6 +365,9 @@ func main() {
 		},
 		onRestore: func() { sendCmd("restore") },
 		onQuit:    shutdownBackend,
-	})
+	}, trayReady)
 	shutdownBackend()
+	if err != nil {
+		showErrorBox("DJ Music Bridge 托盘不可用", err.Error())
+	}
 }

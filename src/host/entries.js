@@ -77,7 +77,11 @@ function createEntryModuleRegistry(modules = []) {
     return [...allowed].sort();
   }
 
-  return {networkPlan, permittedDomains, slotMetaFor, slotForHost, hasSlot: (slot) => modules.some((mod) => mod.slot === slot)};
+  return {
+    networkPlan, permittedDomains, slotMetaFor, slotForHost,
+    hasSlot: (slot) => modules.some((mod) => mod.slot === slot),
+    hasEntry: (id) => modules.some((mod) => mod.id === id),
+  };
 }
 
 function discoverEntryModules(root = path.resolve(__dirname, '..', '..')) {
