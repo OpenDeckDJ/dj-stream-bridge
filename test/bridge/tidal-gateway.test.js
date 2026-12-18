@@ -6,6 +6,10 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const {test} = require('node:test');
+const {spawnSync} = require('node:child_process');
+const {resolveFfmpeg} = require('../../src/bridge/gateways/shared');
+const {mp3, flac, aac} = require('./fixtures/audio');
+const encoder = spawnSync(resolveFfmpeg(), ['-version'], {windowsHide: true}).status === 0;
 const {createServices} = require('../../src/bridge/service');
 const {createTidalGateway, pruneAudioCache} = require('../../src/bridge/gateways/tidal');
 const {createKuvoProxy, issueTidalJwt} = require('../../src/bridge/gateways/kuvo');
@@ -23,7 +27,7 @@ async function startGw(t, {client = 'serato', provider: customProvider, account 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-tidal-'));
   const audioDir = path.join(dir, 'audio');
   const audioSrv = http.createServer((req, res) => {
-    const buf = Buffer.alloc(8192, 0x41);
+    const buf = req.url === '/song.flac' ? flac : req.url === '/song.m4a' ? aac : mp3(req.url === '/standard' ? 128 : 320);
     res.writeHead(200, {'Content-Type': 'audio/mpeg', 'Content-Length': String(buf.length), 'Accept-Ranges': 'bytes'});
     res.end(buf);
   });
@@ -128,38 +132,37 @@ test('authorize handoff (Serato HTML, djay 302, VirtualDJ loopback 302, rekordbo
   assert.ok(sso.body.ex_access_token);
 });
 
-test('audio quality planning: djay passthrough MP3, Serato LC-AAC m4a, cached fallback, and pruneAudioCache', async (t) => {
-  let failPlayback = false;
-  const {base, audioDir} = await startGw(t, {
-    provider: {
-      resolvePlayback() {
-        if (failPlayback) throw Object.assign(new Error('rate limited'), {code: 'UPSTREAM_RISK_CONTROL'});
-        return {url: 'http://127.0.0.1:1/unused.mp3', mimeType: 'audio/mpeg', format: 'mp3', bitrate: 320000};
-      },
-    },
-  });
-  const seratoSearch = await req(base + '/v1/search/tracks?query=x');
-  const tid = seratoSearch.body.items[0].id;
-  // djay gets mp3 passthrough; Serato gets m4a (mp4a.40.2) for mp3 upstream
-  const djayInfo = await req(base + '/v1/tracks/' + tid + '/playbackinfopostpaywall?audioquality=HIGH', {headers: {'User-Agent': 'djay Pro/6.0'}});
-  const djayManifest = JSON.parse(Buffer.from(djayInfo.body.manifest, 'base64').toString('utf8'));
-  assert.equal(djayManifest.codecs, 'mp3');
+test('TIDAL uses the measured format and never substitutes a stale file for a denied source', async (t) => {
+  const {base, audioDir, provider, audioUrl, services} = await startGw(t);
+  const tid = (await req(base + '/v1/search/tracks?query=x')).body.items[0].id;
+  const url = base + '/v1/tracks/' + tid + '/playbackinfopostpaywall?audioquality=HIGH';
+  const djay = {headers: {'User-Agent': 'djay Pro/6.0'}};
+  const serato = {headers: {'User-Agent': 'Serato DJ Pro/5.2'}};
+  const manifest = res => JSON.parse(Buffer.from(res.body.manifest, 'base64').toString('utf8'));
+  const djayInfo = await req(url, djay);
+  assert.equal(manifest(djayInfo).codecs, 'mp3');
+  const seratoInfo = await req(url, serato);
+  if (encoder) {
+    assert.equal(manifest(seratoInfo).codecs, 'mp4a.40.2');
+    const audio = await req(base + new URL(manifest(seratoInfo).urls[0]).pathname, serato);
+    assert.equal(audio.headers.get('content-type'), 'audio/mp4');
+  } else assert.equal(seratoInfo.status, 502);
 
-  const seratoInfo = await req(base + '/v1/tracks/' + tid + '/playbackinfopostpaywall?audioquality=HIGH', {headers: {'User-Agent': 'Serato DJ Pro/5.2'}});
-  const seratoManifest = JSON.parse(Buffer.from(seratoInfo.body.manifest, 'base64').toString('utf8'));
-  assert.equal(seratoManifest.codecs, 'mp4a.40.2');
-
-  // Pre-seed cached m4a file with matching sidecar -> serves cached audio on upstream failure; mismatched sidecar is rejected
-  fs.writeFileSync(path.join(audioDir, tid + '.m4a'), Buffer.alloc(8192, 0x55));
+  // An LC source remains usable even when its extension or the claimed bitrate is wrong.
+  services.audioSettings.save({allowLowBitrate: true});
+  provider.resolvePlayback = () => ({url: new URL('/song.m4a', audioUrl).href, format: 'mp3', bitrate: 320000});
+  const lc = manifest(await req(url, serato));
+  assert.equal(lc.codecs, 'mp4a.40.2');
+  const stream = base + new URL(lc.urls[0]).pathname;
+  assert.deepEqual(Buffer.from(await (await fetch(stream, serato)).arrayBuffer()), aac);
+  fs.writeFileSync(path.join(audioDir, tid + '.m4a'), aac);
   fs.writeFileSync(path.join(audioDir, tid + '.m4a.json'), JSON.stringify({provider: 'amber', rawId: '101'}));
-  failPlayback = true;
-  const fallback = await req(base + '/stream/' + tid + '.m4a');
-  assert.equal(fallback.status, 200);
-  assert.equal(fallback.headers.get('content-type'), 'audio/mp4');
-
-  fs.writeFileSync(path.join(audioDir, tid + '.m4a.json'), JSON.stringify({provider: 'amber', rawId: '999'}));
-  const wrongSong = await req(base + '/stream/' + tid + '.m4a');
-  assert.ok(wrongSong.status >= 400);
+  provider.resolvePlayback = () => { throw Object.assign(new Error('rate limited'), {code: 'UPSTREAM_RISK_CONTROL'}); };
+  assert.equal((await req(url, serato)).status, 429);
+  assert.equal((await req(stream, serato)).status, 429);
+  provider.resolvePlayback = () => ({url: audioUrl, trial: {start: 0, end: 2}});
+  assert.equal((await req(url, djay)).status, 403);
+  assert.equal((await req(stream, djay)).status, 403);
 
   // pruneAudioCache drops expired & oversized files safely
   const now = Date.now();
@@ -171,6 +174,46 @@ test('audio quality planning: djay passthrough MP3, Serato LC-AAC m4a, cached fa
   const pruned = pruneAudioCache(audioDir, {maxBytes: 10000, maxAgeMs: 7 * 86400_000, now});
   assert.ok(pruned.removed >= 1);
   assert.equal(fs.existsSync(oldFile), false);
+});
+
+test('TIDAL rechecks the same address after a downgrade, including when switching back to strict quality', async t => {
+  let data = mp3(), offers = 0;
+  const cdn = http.createServer((_req, res) => res.end(data));
+  await new Promise(resolve => cdn.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => { cdn.close(resolve); cdn.closeAllConnections(); }));
+  const {base, services} = await startGw(t, {provider: {
+    resolvePlayback() {
+      offers++;
+      return {url: 'http://127.0.0.1:' + cdn.address().port + '/same.flac', bitrate: 320000, format: 'flac', mimeType: 'audio/flac'};
+    },
+  }});
+  const tid = (await req(base + '/v1/search/tracks?query=x')).body.items[0].id;
+  const url = base + '/v1/tracks/' + tid + '/playbackinfo';
+  const options = {headers: {'User-Agent': 'djay Pro'}};
+  const load = async (quality, allowLowBitrate, expected) => {
+    services.audioSettings.save({quality, allowLowBitrate});
+    const response = await req(url, options);
+    if (!expected) {
+      assert.equal(response.status, 403);
+      assert.equal(response.body.code, 'playback_low_bitrate');
+      return;
+    }
+    assert.equal(response.body.audioQuality, expected);
+    const manifest = JSON.parse(Buffer.from(response.body.manifest, 'base64').toString());
+    assert.equal(manifest.codecs, 'mp3');
+    const stream = await fetch(base + new URL(manifest.urls[0]).pathname, options);
+    assert.equal(stream.headers.get('content-type'), 'audio/mpeg');
+    assert.deepEqual(Buffer.from(await stream.arrayBuffer()), data);
+  };
+  await load('exhigh', false, 'HIGH');
+  data = mp3(128);
+  await load('exhigh', false, null);
+  await load('exhigh', true, 'LOW');
+  await load('standard', false, 'LOW');
+  await load('exhigh', false, null);
+  assert.equal(offers, 5);
+  data = Buffer.alloc(8192);
+  assert.equal((await req(url, options)).status, 502);
 });
 
 test('strictCatalog maps 401/403/429/502 without silence, preserves null total, and logs logout', async (t) => {
@@ -216,16 +259,12 @@ test('strictCatalog maps 401/403/429/502 without silence, preserves null total, 
 
 test('bridge audioSettings overrides DJ client quality (low request -> lossless FLAC, standard -> 128k allowed)', async (t) => {
   const seenLevels = [];
-  const {base, services} = await startGw(t, {
-    provider: {
-      resolvePlayback(_id, opts) {
-        seenLevels.push({level: opts.level, allowLow: opts.allowLow});
-        if (opts.level === 'lossless') return {url: 'http://127.0.0.1:1/u.flac', mimeType: 'audio/flac', format: 'flac', bitrate: 999000};
-        if (opts.level === 'standard') return {url: 'http://127.0.0.1:1/u.mp3', mimeType: 'audio/mpeg', format: 'mp3', bitrate: 128000};
-        return {url: 'http://127.0.0.1:1/u.mp3', mimeType: 'audio/mpeg', format: 'mp3', bitrate: 320000};
-      },
-    },
-  });
+  const {base, services, audioUrl, provider} = await startGw(t);
+  provider.resolvePlayback = (_id, opts) => {
+    seenLevels.push({level: opts.level, allowLow: opts.allowLow});
+    const name = opts.level === 'lossless' ? '/song.flac' : opts.level === 'standard' ? '/standard' : '/song.mp3';
+    return {url: new URL(name, audioUrl).href, mimeType: 'audio/mpeg', format: 'mp3', bitrate: 320000};
+  };
   const tid = (await req(base + '/v1/search/tracks?query=x')).body.items[0].id;
 
   // Default: quality=lossless, ignoreClientQuality=true -> even when djay asks LOW, upstream gets lossless & honest FLAC manifest
@@ -235,7 +274,7 @@ test('bridge audioSettings overrides DJ client quality (low request -> lossless 
   assert.equal(JSON.parse(Buffer.from(djayLow.body.manifest, 'base64').toString('utf8')).codecs, 'flac');
   assert.equal(seenLevels.at(-1).level, 'lossless');
 
-  // Switch live to standard -> 128k passes bitrate gate; djay gets LOW+mp3, Serato gets HIGH+m4a
+  // Switch live to standard -> 128k passes bitrate gate; djay gets LOW+mp3, Serato gets LOW+m4a
   services.audioSettings.save({quality: 'standard'});
   const djayStd = await req(base + '/v1/tracks/' + tid + '/playbackinfopostpaywall?audioquality=HI_RES', {headers: {'User-Agent': 'djay Pro/6.0'}});
   assert.equal(djayStd.status, 200);
@@ -244,9 +283,11 @@ test('bridge audioSettings overrides DJ client quality (low request -> lossless 
   assert.deepEqual(seenLevels.at(-1), {level: 'standard', allowLow: true});
 
   const seratoStd = await req(base + '/v1/tracks/' + tid + '/playbackinfopostpaywall?audioquality=HIGH', {headers: {'User-Agent': 'Serato DJ Pro/5.2'}});
-  assert.equal(seratoStd.status, 200);
-  assert.equal(seratoStd.body.audioQuality, 'HIGH');
-  assert.equal(JSON.parse(Buffer.from(seratoStd.body.manifest, 'base64').toString('utf8')).codecs, 'mp4a.40.2');
+  if (encoder) {
+    assert.equal(seratoStd.status, 200);
+    assert.equal(seratoStd.body.audioQuality, 'LOW');
+    assert.equal(JSON.parse(Buffer.from(seratoStd.body.manifest, 'base64').toString('utf8')).codecs, 'mp4a.40.2');
+  } else assert.equal(seratoStd.status, 502);
 
   // Turning off ignoreClientQuality restores following djay's requested quality
   services.audioSettings.save({quality: 'lossless', ignoreClientQuality: false});
@@ -255,7 +296,7 @@ test('bridge audioSettings overrides DJ client quality (low request -> lossless 
 });
 
 test('uncached FLAC relay enforces audio/flac Content-Type, reuses resolved source, and windows liked tracks', async (t) => {
-  const flacPayload = Buffer.concat([Buffer.from('fLaC'), Buffer.alloc(8192, 7)]);
+  const flacPayload = flac;
   const cdn = http.createServer((_req, res) => {
     // 模拟上游 CDN 把 FLAC 标成 audio/mpeg 的情况
     res.writeHead(200, {'Content-Type': 'audio/mpeg', 'Content-Length': flacPayload.length, 'Accept-Ranges': 'bytes'});

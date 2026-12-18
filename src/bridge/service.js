@@ -499,7 +499,7 @@ function catalogHandler(services) {
         return json(200, await services.withAccount({...account, provider: name}, () => catalog.userPlaylists(account.uid, {limit, offset})));
       }
       return await readCatalog({
-        req, res, json, url, route, catalog, provider,
+        req, res, json, url, route, catalog, provider, audioSettings: services.audioSettings,
         resolvePlayback: async (id) => {
           let account = null;
           if (services.authKindOf(name) === 'session') {

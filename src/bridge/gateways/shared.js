@@ -7,7 +7,7 @@ const http = require('node:http');
 const https = require('node:https');
 const path = require('node:path');
 const {execFileSync} = require('node:child_process');
-const {pipeline} = require('node:stream/promises');
+const {serveLocalFile} = require('../../host/catalog/media');
 const {collectPlaylistSnapshot, sliceSnapshot} = require('../../host/catalog/cache');
 const {bundledMediaTool} = require('../../host/catalog/media-tools');
 const {recordDiagnostic} = require('../../host/diagnostics');
@@ -88,46 +88,6 @@ function proxyCover(res, encoded, notFound = () => sendJson(res, 404, {error: 'n
   return req;
 }
 
-function parseRange(value, length) {
-  if (value === undefined) return {start: 0, end: length - 1, partial: false};
-  const m = /^bytes=(\d*)-(\d*)$/.exec(value);
-  if (!m || (!m[1] && !m[2])) return null;
-  const start = m[1] ? Number(m[1]) : Math.max(0, length - Number(m[2]));
-  const end = !m[1] || !m[2] ? length - 1 : Math.min(Number(m[2]), length - 1);
-  return Number.isSafeInteger(start) && start <= end && start < length ? {start, end, partial: true} : null;
-}
-
-function serveLocalFile(req, res, file, contentType) {
-  const length = fs.statSync(file).size;
-  const range = parseRange(req.headers.range, length);
-  if (!range) {
-    res.writeHead(416, {'Content-Range': 'bytes */' + length, 'Cache-Control': 'no-store'});
-    return res.end();
-  }
-  const headers = {
-    'Content-Type': contentType, 'Accept-Ranges': 'bytes',
-    'Content-Length': range.end - range.start + 1, 'Cache-Control': 'no-store',
-  };
-  if (range.partial) headers['Content-Range'] = 'bytes ' + range.start + '-' + range.end + '/' + length;
-  res.writeHead(range.partial ? 206 : 200, headers);
-  if (req.method === 'HEAD') return res.end();
-  const input = fs.createReadStream(file, {start: range.start, end: range.end});
-  return pipeline(input, res).catch((error) => {
-    input.destroy();
-    if (!res.closed && !res.destroyed && !res.writableEnded) throw error;
-  });
-}
-
-function assertBitrate(source, {minBitrate, allowLow} = {}) {
-  const min = Number(minBitrate ?? process.env.BRIDGE_MIN_BITRATE ?? 320000);
-  const relaxed = allowLow ?? process.env.BRIDGE_ALLOW_LOW_BITRATE === '1';
-  const bitrate = Number(source.bitrate || 0);
-  const lossless = /flac/i.test(source.mimeType || '') || source.format === 'flac';
-  if (relaxed || lossless || !bitrate || bitrate >= min) return;
-  throw Object.assign(new Error('音源只有 ' + Math.round(bitrate / 1000) + ' kbps，低于 ' + Math.round(min / 1000)
-    + ' kbps 下限（账号可能不是会员；调试可设 BRIDGE_ALLOW_LOW_BITRATE=1）'), {status: 403, code: 'PLAYBACK_LOW_BITRATE'});
-}
-
 function resolveFfmpeg(explicit) {
   if (explicit) return explicit;
   if (process.env.FFMPEG) return process.env.FFMPEG;
@@ -176,11 +136,20 @@ function pruneAudioCache(dir, {maxBytes = 2 * 1024 ** 3, maxAgeMs = 7 * 24 * 360
   return {removed, freed, kept: Math.max(0, survivors.length - removed)};
 }
 
-function isAudioCacheReady(file, fingerprint) {
+function readAudioCache(file, fingerprint) {
   try {
-    if (fs.statSync(file).size <= 4096) return false;
-    return JSON.parse(fs.readFileSync(file + '.json', 'utf8')).fingerprint === fingerprint;
-  } catch { return false; }
+    const {size, mtimeMs} = fs.statSync(file);
+    const meta = JSON.parse(fs.readFileSync(file + '.json', 'utf8'));
+    return size > 0 && meta.size === size && meta.mtimeMs === mtimeMs && meta.fingerprint === fingerprint ? meta : null;
+  } catch (error) {
+    if (error.code === 'ENOENT' || error instanceof SyntaxError) return null;
+    throw error;
+  }
+}
+
+function markAudioCache(file, fingerprint, audio) {
+  const {size, mtimeMs} = fs.statSync(file);
+  fs.writeFileSync(file + '.json', JSON.stringify({size, mtimeMs, fingerprint, audio}), {mode: 0o600});
 }
 
 function requestSignal(req, res) {
@@ -314,7 +283,7 @@ async function isTrackUnavailable(catalog, id, run) {
   if (typeof catalog.track !== 'function') return false;
   try {
     const row = await run(() => catalog.track(id));
-    return Boolean(row && row.availability === 'unavailable');
+    return row?.availability === 'unavailable' || row?.availability === 'preview';
   } catch (error) {
     return error?.code === 'PLAYBACK_UNAVAILABLE' || error?.code === 'playback_unavailable';
   }
@@ -509,8 +478,8 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
 }
 
 module.exports = {
-  sendJson, pageOf, emptyPage, coverUrl, proxyCover, parseRange, serveLocalFile,
-  assertBitrate, resolveFfmpeg, detectAacEncoder, pruneAudioCache, isAudioCacheReady,
+  sendJson, pageOf, emptyPage, coverUrl, proxyCover, serveLocalFile,
+  resolveFfmpeg, detectAacEncoder, pruneAudioCache, readAudioCache, markAudioCache,
   requestSignal, readJsonBody, normalizeBridgeClient, extractClientFromToken, clientFromOAuth,
   trackMeta, copyPlaylistMeta, resolvePrimaryProvider, createFileLogger,
   createLoginGate, maybeServeLoginGatePage, appLabelForRedirect, handoffPage, isTrackUnavailable, createGatewayHelpers,

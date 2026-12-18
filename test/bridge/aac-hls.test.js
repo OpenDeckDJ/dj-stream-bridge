@@ -6,6 +6,10 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const {test} = require('node:test');
+const {createHash} = require('node:crypto');
+const {mp3, flac} = require('./fixtures/audio');
+const {writeAacHls} = require('../../src/bridge/gateways/aac-fmp4');
+const {markAudioCache} = require('../../src/bridge/gateways/shared');
 const {createServices} = require('../../src/bridge/service');
 const {createEntryHandler} = require('../../src/bridge/gateways/server');
 const {readDiagnostics} = require('../../src/host/diagnostics');
@@ -24,7 +28,7 @@ async function fixture(t) {
     input.downloads++;
     await input.hold;
     if (input.partial) res.writeHead(206, {'Content-Range': 'bytes 0-3/' + audio.length});
-    res.end(input.bytes);
+    res.end(_req.url === '/normal' ? input.normal : input.bytes);
   });
   await new Promise(resolve => origin.listen(0, '127.0.0.1', resolve));
   const provider = {
@@ -60,7 +64,7 @@ async function fixture(t) {
       method, headers: {'User-Agent': 'Serato DJ Pro', ...(range ? {Range: 'bytes=' + range} : {})},
     });
   };
-  return {request, input, dir, services, provider};
+  return {request, input, dir, services, provider, origin: 'http://127.0.0.1:' + origin.address().port};
 }
 
 test('Serato entry shares prewarm, preserves edit and roll groups, and serves seekable AAC ranges without FFmpeg', async t => {
@@ -121,7 +125,7 @@ test('Serato entry shares prewarm, preserves edit and roll groups, and serves se
   assert.equal((await request(uri, full.length + '-')).status, 416);
   assert.equal((await request(uri.replace('stream-aac.', 'stream.'))).status, 404);
   assert.equal(await (await request(playlist)).text(), body);
-  assert.equal(input.downloads, 1);
+  assert.equal(input.downloads, 2);
   const events = await readDiagnostics(dir);
   assert.equal(events.filter(e => e.action === 'remux' && e.status === 'ok').length, 1);
   assert.ok(!events.some(e => e.action === 'transcode'));
@@ -131,11 +135,11 @@ test('Serato AAC fallback respects the configured bitrate, playback grant and cu
   const {request, input, services, dir, provider} = await fixture(t);
   services.audioSettings.save({allowLowBitrate: false});
   assert.equal((await request(playlist)).status, 502);
-  assert.equal(input.downloads, 0);
+  assert.equal(input.downloads, 1);
   assert.ok((await readDiagnostics(dir)).some(e => e.code === 'PLAYBACK_LOW_BITRATE'));
   input.bitrate = null;
   assert.equal((await request(playlist)).status, 502);
-  assert.equal(input.downloads, 1);
+  assert.equal(input.downloads, 2);
   input.bitrate = 256000;
   services.audioSettings.save({allowLowBitrate: true});
   input.format = 'aac';
@@ -148,55 +152,80 @@ test('Serato AAC fallback respects the configured bitrate, playback grant and cu
   input.error = input.trial = null;
   input.availability = 'unavailable';
   assert.equal((await request(playlist)).status, 403);
-  assert.equal(input.downloads, 2);
+  assert.equal(input.downloads, 3);
   input.availability = 'full';
   services.audioSettings.save({quality: 'standard'});
   assert.equal((await request(uri)).status, 404);
   delete provider.supportsAac;
   assert.equal((await request(playlist)).status, 200);
   assert.equal(Object.hasOwn(input.calls.at(-1), 'preferAac'), false);
-  assert.equal(input.downloads, 3);
+  assert.equal(input.downloads, 4);
 });
 
-function prepareEncoded(dir) {
+async function prepareEncoded(dir, source) {
   fs.mkdirSync(dir, {recursive: true});
-  fs.writeFileSync(path.join(dir, 'index.m3u8'), '#EXTM3U\n#EXT-X-MAP:URI="segment/stream.m4s",BYTERANGE="4@0"\n'
-    + '#EXTINF:1,\n#EXT-X-BYTERANGE:4@4\nsegment/stream.m4s\n#EXT-X-ENDLIST\n');
-  fs.writeFileSync(path.join(dir, 'stream.m4s'), 'previous');
+  const file = path.join(dir, 'stream.m4s');
+  const encoded = await writeAacHls(path.join(__dirname, 'fixtures/silence.m4a'), file, 'segment/stream.m4s');
+  fs.writeFileSync(path.join(dir, 'index.m3u8'), encoded.manifest);
+  markAudioCache(file, createHash('sha256').update(source).digest('hex'));
 }
 
-test('switching the encoder keeps the original and native HLS manifests and ranges separate', async t => {
+test('verified LC stays native with or without the encoder, regardless of the claimed format', async t => {
   const {request, input, dir} = await fixture(t);
+  input.format = 'mp3';
   const native = await (await request(playlist)).text();
   const uri = /#EXT-X-MAP:URI="([^"]+)"/.exec(native)[1];
-  const stream = uri.replace('stream-aac.', 'stream.');
-  const folder = path.dirname(fs.readdirSync(dir, {recursive: true}).find(file => file.endsWith('index-aac.m3u8')));
-  prepareEncoded(path.join(dir, folder));
+  assert.match(uri, /stream-aac\.m4s$/);
   fs.writeFileSync(process.env.FFMPEG, 'available', {mode: 0o700});
-  const encoded = await (await request(playlist)).text();
-  assert.equal(Object.hasOwn(input.calls.at(-1), 'preferAac'), false);
-  assert.ok(encoded.includes(stream));
-  assert.equal(await (await request(stream, '1-3')).text(), 'rev');
-  assert.equal(await (await request(uri, '4-7')).text(), 'ftyp');
-  fs.unlinkSync(process.env.FFMPEG);
   assert.equal(await (await request(playlist)).text(), native);
-  assert.equal(input.downloads, 1);
+  assert.equal(Object.hasOwn(input.calls.at(-1), 'preferAac'), false);
+  assert.equal(await (await request(uri, '4-7')).text(), 'ftyp');
+  assert.equal((await readDiagnostics(dir)).filter(e => e.action === 'remux' && e.status === 'ok').length, 1);
+  fs.unlinkSync(process.env.FFMPEG);
+  input.format = 'flac';
+  assert.equal(await (await request(playlist)).text(), native);
 });
 
-test('an unsuitable AAC offer can reuse only a complete, still playable FFmpeg cache for this account', async t => {
-  const {request, input, provider, dir, services} = await fixture(t);
+test('Apple AAC gapless timing trims both complete and partial padding packets in the track and manifest', async t => {
+  // 44,144 silent stereo samples at 44.1 kHz, encoded by afconvert -f m4af -d aac -b 128000.
+  const input = fs.readFileSync(path.join(__dirname, 'fixtures/apple-lc.m4a'));
+  const {dir} = await fixture(t);
+  const file = path.join(dir, 'input.m4a'), output = path.join(dir, 'stream.m4s');
+  const field = input.indexOf('iTunSMPB') + 24;
+  assert.match(input.toString('ascii', field, field + 44), /00000840 00000350/);
+  for (const padding of [848, 1024, 1407]) {
+    const samples = 47104 - 2112 - padding;
+    input.write(' ' + [0, 2112, padding, samples].map((n, i) => n.toString(16).padStart(i === 3 ? 16 : 8, '0')).join(' '), field);
+    fs.writeFileSync(file, input);
+    const {manifest} = await writeAacHls(file, output, 'stream.m4s');
+    const bytes = fs.readFileSync(output);
+    const priming = bytes.readUInt32BE(bytes.indexOf('elst') + 16);
+    assert.equal(priming, 2112);
+    const trun = bytes.indexOf('trun'), count = bytes.readUInt32BE(trun + 8);
+    assert.equal(count, Math.ceil((samples + priming) / 1024));
+    let duration = -priming;
+    for (let i = 0; i < count; i++) duration += bytes.readUInt32BE(trun + 16 + 8 * i);
+    assert.equal(duration, samples);
+    assert.equal(Math.round(Number(/EXTINF:([\d.]+)/.exec(manifest)[1]) * 44100), samples);
+  }
+});
+
+test('a cached conversion requires the same authorized media, account, policy and complete ranges', async t => {
+  const {request, input, provider, dir, services, origin} = await fixture(t);
   services.audioSettings.save({allowLowBitrate: false});
   const folder = path.join(dir, 'sc-local', 'hls-fmp4', 'local', 'exhigh-guest', '7');
-  prepareEncoded(folder);
+  input.normal = mp3();
+  await prepareEncoded(folder, input.normal);
   const preferred = provider.resolvePlayback;
-  const normal = {url: 'https://example.invalid/normal', bitrate: 320000, format: 'mp3'};
+  const normal = {url: origin + '/normal', bitrate: 320000, format: 'mp3'};
   provider.resolvePlayback = (id, opts) => opts.preferAac ? preferred(id, opts) : normal;
   const res = await request(playlist);
   assert.equal(res.status, 200);
   const uri = /#EXT-X-MAP:URI="([^"]+)"/.exec(await res.text())[1];
-  assert.equal(await (await request(uri, '1-3')).text(), 'rev');
+  assert.equal(await (await request(uri, '4-7')).text(), 'ftyp');
   input.error = Object.assign(new Error('no grant'), {code: 'ACCESS_DENIED'});
   assert.equal((await request(playlist)).status, 502);
+  assert.equal((await request(uri)).status, 404);
   input.error = null;
   input.trial = {start: 0, end: 5};
   assert.equal((await request(playlist)).status, 502);
@@ -204,18 +233,18 @@ test('an unsuitable AAC offer can reuse only a complete, still playable FFmpeg c
   input.trial = null;
   assert.equal((await request(playlist)).status, 502);
   normal.trial = null;
-  normal.bitrate = 128000;
+  input.normal = mp3(128);
   assert.equal((await request(playlist)).status, 502);
-  normal.bitrate = 320000;
-  input.format = 'mp3';
-  input.bitrate = 320000;
+  input.normal = mp3(320, 48000);
+  assert.equal((await request(playlist)).status, 502);
+  input.normal = mp3();
+  normal.bitrate = 128000;
   assert.equal((await request(playlist)).status, 200);
   fs.truncateSync(path.join(folder, 'stream.m4s'), 7);
   assert.equal((await request(playlist)).status, 502);
-  prepareEncoded(folder);
+  await prepareEncoded(folder, input.normal);
   services.slotAccountPolicy = () => ({playbackProfile: {id: 'another'}, hasOverride: true, pbKey: 'another'});
   assert.equal((await request(playlist)).status, 502);
-  assert.equal(input.downloads, 0);
 });
 
 test('partial, mislabeled, non-LC, encrypted and inconsistent sources do not publish a playlist or poison retries', async t => {
@@ -227,9 +256,8 @@ test('partial, mislabeled, non-LC, encrypted and inconsistent sources do not pub
     change(copy, at);
     return copy;
   };
-  for (input.format of ['mp3', 'flac']) assert.equal((await request(playlist)).status, 502);
-  assert.equal(input.downloads, 0);
-  input.format = 'm4a';
+  for (input.bytes of [mp3(), flac]) assert.equal((await request(playlist)).status, 502);
+  assert.equal(input.downloads, 2);
   input.partial = true;
   input.bytes = audio.subarray(0, 4);
   assert.equal((await request(playlist)).status, 502);

@@ -1,6 +1,7 @@
 'use strict';
 
-const {sendAudio} = require('./media');
+const {sendAudio, serveLocalFile} = require('./media');
+const {verifiedPlayback} = require('./audio-file');
 
 function catalogURL(req) {
   const authority = '127.0.0.1:' + req.socket.localPort;
@@ -48,7 +49,7 @@ function pagination(params, route) {
   return {limit, offset};
 }
 
-async function readCatalog({req, res, json, url, route, catalog, provider, resolvePlayback, account, accountContext}) {
+async function readCatalog({req, res, json, url, route, catalog, provider, resolvePlayback, audioSettings, account, accountContext}) {
   const params = url.searchParams;
   const {limit, offset} = pagination(params, route);
   if (['/search', '/search/tracks', '/search/playlists'].includes(route)) return json(200, await catalog.search(route, params));
@@ -85,9 +86,11 @@ async function readCatalog({req, res, json, url, route, catalog, provider, resol
     const source = await resolvePlayback(catalog.resolveTrackId(id), {
       authenticated: Boolean(accountContext?.authenticated),
     });
-    if (track[2] === 'audio') return await sendAudio(source, req, res);
-    const {url: privateUrl, ...metadata} = source;
-    return json(200, metadata);
+    return verifiedPlayback(source, audioSettings, (audio, file) => {
+      if (track[2] === 'audio') return file ? serveLocalFile(req, res, file, audio.mimeType) : sendAudio(audio, req, res);
+      const {url: privateUrl, ...metadata} = audio;
+      return json(200, metadata);
+    });
   }
   return json(404, {error: '未知接口'});
 }

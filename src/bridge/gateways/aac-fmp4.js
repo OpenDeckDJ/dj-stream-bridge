@@ -2,6 +2,7 @@
 
 // 单音轨、未加密的 AAC-LC M4A。只读索引和当前分段，压缩帧原样写入桌面 HLS 缓存。
 const fs = require('node:fs');
+const {gaplessTiming} = require('../../host/catalog/audio-file');
 const {pipeline} = require('node:stream/promises');
 
 const ROLL = 0x726f6c6c;
@@ -84,6 +85,7 @@ function checkConfig(esds, rate) {
     && hz[(config >> 7) & 15] === rate, 'expected AAC-LC with 1024-sample frames');
   // FFmpeg 写出的 0x2b7 同步扩展在这里显式关闭 SBR。
   check(end === pos + 2 || (end === pos + 5 && esds.readUIntBE(pos + 2, 3) === 0x56e500), 'unsupported AAC extension');
+  return channels;
 }
 
 function parseTrack(moov, mdat) {
@@ -104,7 +106,7 @@ function parseTrack(moov, mdat) {
   check(dref.length === 28 && dref.readUInt32BE(12) === 1 && child(dref, 'url ', 12, 16).readUInt32BE(8) === 1
     && mp4a.readUInt16BE(14) === 1, 'external data reference');
   check(rate && rate === mp4a.readUInt16BE(32), 'unsupported timescale');
-  checkConfig(child(mp4a, 'esds', 16, 36), rate);
+  const channels = checkConfig(child(mp4a, 'esds', 16, 36), rate);
 
   const stsz = child(stbl, 'stsz', 20);
   const count = stsz.readUInt32BE(16), fixedSize = stsz.readUInt32BE(12);
@@ -117,14 +119,25 @@ function parseTrack(moov, mdat) {
     && (runs === 2 || count === 1 || last === 1024), 'unsupported frame durations');
 
   // 保留编码器的起始填充帧。tfdt 采用解码时间，播放清单按编辑后的时间计长。
-  const edts = child(trak, 'edts', 8, 8, true);
-  let priming = 0;
+  let edts = child(trak, 'edts', 8, 8, true);
+  const ticks = (count - 1) * 1024 + last, scale = mvhd.readUInt32BE(20);
+  let priming = 0, padding = 0;
   if (edts) {
     const elst = child(edts, 'elst', 28);
     check(elst.length === 28 && !elst[8] && elst.readUInt32BE(12) === 1 && elst.readUInt32BE(24) === 0x10000, 'unsupported edit list');
     priming = elst.readUInt32BE(20);
-    const ticks = (count - 1) * 1024 + last - priming, scale = mvhd.readUInt32BE(20);
-    check(scale && ticks > 0 && Math.abs(ticks * scale / rate - elst.readUInt32BE(16)) <= 1, 'unsupported edit duration');
+    check(scale && ticks > priming && Math.abs((ticks - priming) * scale / rate - elst.readUInt32BE(16)) <= 1, 'unsupported edit duration');
+  } else {
+    // Apple 编码器也会把有效区间放在 iTunSMPB 中。已有编辑列表时不重复扣除。
+    const udta = child(moov, 'udta', 8, 8, true);
+    const at = udta?.indexOf('iTunSMPB');
+    if (at >= 8 && udta.toString('latin1', at - 8, at - 4) === 'name' && udta.toString('latin1', at + 12, at + 16) === 'data') {
+      const timing = gaplessTiming(udta.toString('latin1', at + 24, at + 68), ticks);
+      if (timing && scale) {
+        ({priming, padding} = timing);
+        edts = box('edts', box('elst', 0, 1, Math.round(timing.duration * scale / rate), priming, 0x10000));
+      }
+    }
   }
 
   const stco = table(stbl, 'stco', 4), stsc = table(stbl, 'stsc', 12);
@@ -159,8 +172,10 @@ function parseTrack(moov, mdat) {
           box('sgpd', 0x01000000, ROLL, 2, 1, Buffer.from([255, 255])))))),
     box('mvex', box('trex', 0, trackId, 1, 1024, 0, 0))),
   ]);
-  const bitrate = Math.round((offset - start) * 8 * rate / ((count - 1) * 1024 + last));
-  return {init, rate, trackId, count, frameSize, start, last, priming, bitrate};
+  const bitrate = Math.round((offset - start) * 8 * rate / ticks);
+  // 尾部填充可能跨过整帧。trun 和 EXTINF 共享同一结束采样点。
+  const end = ticks - padding, kept = Math.ceil(end / 1024);
+  return {init, rate, trackId, count: kept, frameSize, start, last: end - (kept - 1) * 1024, priming, bitrate, channels};
 }
 
 async function readTrack(file) {
@@ -182,6 +197,15 @@ async function readTrack(file) {
   }
   check(moov && mdat, 'missing movie or media');
   return parseTrack(moov, mdat);
+}
+
+async function inspectAac(input) {
+  const file = await fs.promises.open(input, 'r');
+  try {
+    const {rate, bitrate, count, last, priming, channels} = await readTrack(file);
+    return {format: 'm4a', mimeType: 'audio/mp4', codec: 'aac', profile: 'LC', sampleRate: rate, bitrate, channels,
+      duration: ((count - 1) * 1024 + last - priming) / rate};
+  } finally { await file.close(); }
 }
 
 async function writeAacHls(input, output, uri) {
@@ -226,8 +250,9 @@ async function writeAacHls(input, output, uri) {
       }
     }
     await pipeline(fragments(), fs.createWriteStream(output, {mode: 0o600}));
-    return {manifest: lines.join('\n') + '\n#EXT-X-ENDLIST\n', bitrate, sampleRate: rate};
+    return {manifest: lines.join('\n') + '\n#EXT-X-ENDLIST\n', bitrate, sampleRate: rate,
+      duration: ((count - 1) * 1024 + last - priming) / rate};
   } finally { await file.close(); }
 }
 
-module.exports = {writeAacHls};
+module.exports = {inspectAac, writeAacHls};

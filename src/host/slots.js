@@ -116,7 +116,7 @@ function slotHandler(client, slots, plugins, idMapPath, options = {}) {
       const wrap = services?.withAccount || withAccount;
       const run = (work) => (wrap && accountContext ? wrap(accountContext.account && typeof accountContext.account === 'object' ? {...accountContext.account, provider: name} : accountContext.account, work) : work());
       return await run(() => readCatalog({
-        req, res, json, url, route, provider, catalog: catalogs.get(name), accountContext,
+        req, res, json, url, route, provider, catalog: catalogs.get(name), accountContext, audioSettings,
         resolvePlayback: (id, auth) => provider.resolvePlayback(id, {
           authenticated: Boolean(auth?.authenticated),
           level: audioSettings.levelFor(),

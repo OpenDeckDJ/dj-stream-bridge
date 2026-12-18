@@ -1,11 +1,13 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const http = require('node:http');
 const {test} = require('node:test');
 const {slotHandler} = require('../../src/host/slots');
 const {createPlaybackTable} = require('../../src/host/catalog/playback');
 const ids = require('../../src/host/catalog/source-ids');
+const {mp3} = require('../bridge/fixtures/audio');
 
 async function listen(t, handler) {
   const server = http.createServer(handler);
@@ -68,6 +70,38 @@ test('stream-url propagates auth state, hides upstream URL, and audio honors GET
   assert.equal(partial.status, 206);
   assert.equal(await partial.text(), '0123');
   assert.equal((await fetch(stream.url, {headers: {Range: 'bytes=40-50'}})).status, 416);
+});
+
+test('stream-url and ranges share the verified audio, then a new load checks the same URL again', async (t) => {
+  const high = mp3(320), low = mp3(128);
+  let calls = 0;
+  const media = await listen(t, (_req, res) => {
+    res.writeHead(200, {'Content-Type': 'audio/flac'});
+    res.end(++calls === 1 ? high : low);
+  });
+  const provider = {
+    searchTracks: () => ({items: [], total: 0}),
+    resolvePlayback: () => ({url: media.url + '/same.flac', bitrate: 320000, mimeType: 'audio/flac'}),
+  };
+  const {base, playback} = await serve(t, {
+    plugins: new Map([['amber', {provider}]]), slots: new Map([['one', 'amber']]),
+  });
+  const entry = base + '/one/stream-url?uniqueId=' + encodeURIComponent(ids.uniqueId('one', 'amber', '42'));
+  const stream = await (await fetch(entry)).json();
+  assert.equal(stream.mimeType, 'audio/mpeg');
+  const head = await fetch(stream.url, {method: 'HEAD'});
+  assert.equal(Number(head.headers.get('content-length')), high.length);
+  const partial = await fetch(stream.url, {headers: {Range: 'bytes=0-7'}});
+  assert.equal(partial.status, 206);
+  assert.deepEqual(Buffer.from(await partial.arrayBuffer()), high.subarray(0, 8));
+  assert.deepEqual(Buffer.from(await (await fetch(stream.url)).arrayBuffer()), high);
+  assert.equal(calls, 1);
+  assert.equal((await fetch(entry)).status, 403);
+  assert.equal(calls, 2);
+  const record = playback.acquire(new URL(stream.url).pathname.split('/').at(-1));
+  playback.release(record.id);
+  playback.close();
+  assert.equal(fs.existsSync(record.audioFile), false);
 });
 
 test('playback instances isolate clients, survive slot hot-swap, and expire cleanly when idle', async (t) => {

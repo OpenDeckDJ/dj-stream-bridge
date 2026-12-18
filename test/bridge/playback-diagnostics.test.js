@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const {test} = require('node:test');
+const {mp3: fixtureMp3} = require('./fixtures/audio');
 const {readDiagnostics} = require('../../src/host/diagnostics');
 const {createSoundCloudGateway} = require('../../src/bridge/gateways/soundcloud');
 const {createTidalGateway} = require('../../src/bridge/gateways/tidal');
@@ -39,8 +40,9 @@ test('playback diagnostics distinguish source, encoder and cache outcomes withou
   const secret = 'private-fixture';
   const audio = {format: 'mp3', bitrate: 320000, url: 'https://example.invalid/' + secret};
   const provider = {
-    resolvePlayback: (_id, {level}) => level === 'exhigh' ? {...audio, bitrate: 128000} : audio,
+    resolvePlayback: (_id, {level}) => ({...audio, url: audio.url + '/' + level}),
   };
+  t.mock.method(globalThis, 'fetch', async url => new Response(fixtureMp3(url.endsWith('exhigh') ? 128 : 320, 48000)));
   const options = fixture(t, provider, {resolveTrackId: () => secret});
   const dir = options.audioDir;
   let attempt = 0;
@@ -75,10 +77,10 @@ test('playback diagnostics distinguish source, encoder and cache outcomes withou
   assert.equal((await request(tidal, '/stream/91234567.mp3')).status, 502);
   fs.writeFileSync(path.join(dir, '91234567.mp3'), Buffer.alloc(8192));
   fs.writeFileSync(path.join(dir, '91234567.mp3.json'), JSON.stringify({provider: 'fixture', rawId: secret}));
-  assert.equal((await request(tidal, '/stream/91234567.mp3')).status, 200);
+  assert.equal((await request(tidal, '/stream/91234567.mp3')).status, 502);
   const events = await playback(dir);
   assert.ok(events.some(e => e.source === 'tidal' && e.action === 'source' && e.status === 'failed'));
-  assert.deepEqual(events.filter(e => e.action === 'cache_fallback').map(e => e.status), ['miss', 'hit']);
+  assert.ok(!events.some(e => e.action === 'cache_fallback' && e.status === 'hit'));
   assert.doesNotMatch(JSON.stringify(events), /private-fixture|91234567|dj-playback-|https?:/);
 });
 

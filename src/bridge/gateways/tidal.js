@@ -6,11 +6,9 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const https = require('node:https');
-const {spawn} = require('node:child_process');
-const {errorMonitor} = require('node:events');
-const {Readable} = require('node:stream');
-const {pipeline} = require('node:stream/promises');
-const {sendAudio} = require('../../host/catalog/media');
+const {withAudioFile, inspectAudio, isLc} = require('../../host/catalog/audio-file');
+const {createEncoder} = require('./audio-source');
+const {inspectAac} = require('./aac-fmp4');
 const {createCatalogCache} = require('../../host/catalog/cache');
 const {commitCatalogWrite, providerStatus} = require('../../host/catalog/write');
 const {DEFAULT_CUK, issueTidalJwt} = require('./kuvo');
@@ -18,8 +16,8 @@ const {createAudioSettingsStore} = require('../../host/catalog/audio-settings');
 const {createPlaybackDiagnostics} = require('./playback-diagnostics');
 const shared = require('./shared');
 
-const {pageOf: page, emptyPage, assertBitrate, resolveFfmpeg, detectAacEncoder, pruneAudioCache,
-  isAudioCacheReady, serveLocalFile, requestSignal, readJsonBody, normalizeBridgeClient,
+const {pageOf: page, emptyPage, resolveFfmpeg, pruneAudioCache,
+  readAudioCache, markAudioCache, serveLocalFile, requestSignal, readJsonBody, normalizeBridgeClient,
   clientFromOAuth, proxyCover, trackMeta, copyPlaylistMeta, resolvePrimaryProvider,
   createFileLogger, createLoginGate, maybeServeLoginGatePage, appLabelForRedirect, handoffPage, isTrackUnavailable, createGatewayHelpers} = shared;
 
@@ -100,11 +98,6 @@ function playlistBody(row) {
   }, row);
 }
 
-const sourceExt = (s) => (/flac/i.test(s.mimeType || '') || s.format === 'flac' ? 'flac'
-  : /mp4|aac|m4a/i.test(s.mimeType || '') || s.format === 'm4a' ? 'm4a' : 'mp3');
-const sourceFingerprint = (s) => (s.md5 || s.size
-  ? [s.md5 || '', s.size || '', s.bitrate || '', s.format || ''].join('|')
-  : [s.bitrate || '', s.format || '', s.url ? s.url.slice(0, 64) : ''].join('|'));
 const unwrapTrack = (e) => trackBody(e && e.item ? e.item : e);
 const wrapTrack = (e) => ({...(e && e.item ? e : {type: 'track', cut: null}), item: unwrapTrack(e)});
 const debugFlags = () => {
@@ -141,7 +134,7 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
     return next;
   }
   const cukState = cukStore || {cuk: DEFAULT_CUK, get() { return this.cuk; }, set(v) { if (v && String(v).trim()) this.cuk = String(v).trim(); }};
-  const recentPlans = new Map(), transcodeJobs = new Map(), downloadJobs = new Map(), streamSources = new Map();
+  const recentPlans = new Map(), jobs = new Map(), streamSources = new Map();
   fs.mkdirSync(audioDir, {recursive: true, mode: 0o700});
 
   const json = (res, status, body) => (res.setHeader('X-DJ-Music-Bridge', primary), shared.sendJson(res, status, body));
@@ -222,45 +215,33 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
       if (account && ['UPSTREAM_RISK_CONTROL', 'ACCESS_DENIED', 'LOGIN_REQUIRED'].includes(error?.code)) markAccountInvalid();
       throw error;
     }
-    const allowLow = audioSettings.allowLow();
-    try { assertBitrate(source, {allowLow}); }
-    catch (error) {
-      record(source ? 'bitrate' : 'source', 'failed', {started, quality: level, allowLow, audio: source, error});
-      throw error;
-    }
-    record('source', source?.url ? 'ok' : 'missing', {started, quality: level, allowLow, audio: source});
     return source;
   }
 
-  function safeRawTrackId(id) {
-    try { return String(catalog.resolveTrackId(id)); } catch { return null; }
-  }
-
-  function manifestFor(id, source, target) {
-    const mimeType = target === 'source' ? (source.mimeType || MIME[sourceExt(source)] || 'audio/mpeg') : (MIME[target] || 'audio/mpeg');
-    const codecs = target === 'flac' || /flac/i.test(mimeType) ? 'flac'
-      : target === 'm4a' || /mp4|aac|m4a/i.test(mimeType) ? 'mp4a.40.2' : 'mp3';
-    const ext = codecs === 'flac' ? '.flac' : codecs === 'mp4a.40.2' ? '.m4a' : '.mp3';
+  function manifestFor(id, container) {
+    const codecs = container === 'flac' ? 'flac' : container === 'm4a' ? 'mp4a.40.2' : 'mp3';
     return Buffer.from(JSON.stringify({
-      mimeType, codecs, encryptionType: 'NONE', encryptionKey: '',
-      urls: ['https://api.tidal.com/stream/p/' + encodeURIComponent(primary) + '/' + id + ext],
+      mimeType: MIME[container], codecs, encryptionType: 'NONE', encryptionKey: '',
+      urls: ['https://api.tidal.com/stream/p/' + encodeURIComponent(primary) + '/' + id + '.' + container],
     })).toString('base64');
   }
 
-  function planFor(req, source, quality, level) {
-    const isFlac = sourceExt(source) === 'flac';
-    const lossless = quality === 'LOSSLESS' || quality === 'HI_RES';
+  function planFor(req, audio, quality) {
+    const flac = audio.format === 'flac' && audio.codec === 'flac';
+    const mp3 = audio.format === 'mp3';
+    const aac = audio.format === 'm4a' && isLc(audio);
     const forced = debugFlags().forceFormat;
-    if (forced === 'mp3') return {container: isFlac ? 'mp3' : 'source', declared: 'HIGH', blocking: false, forced: true};
-    if (forced === 'flac') return {container: isFlac ? 'source' : 'flac', declared: lossless ? 'HI_RES' : 'LOSSLESS', blocking: false, forced: true};
-    if (forced === 'aac' || forced === 'm4a') return {container: isFlac ? 'source' : 'm4a', declared: 'HIGH', blocking: !isFlac, forced: true};
-    // 无论客户端发来 LOW/HIGH/LOSSLESS，拿到真 FLAC 一律直通并如实声明 LOSSLESS/HI_RES；
-    // 拿到 MP3 时 djay 直通 MP3，Serato/rekordbox 自动硬编 LC-AAC M4A（两者均按 manifest 真实编码解码）。
-    if (isFlac) return {container: 'source', declared: quality === 'HI_RES' ? 'HI_RES' : 'LOSSLESS', blocking: false};
-    if (!wantsFlac(req)) {
-      return {container: 'source', declared: level === 'standard' || quality === 'LOW' ? 'LOW' : 'HIGH', blocking: false};
-    }
-    return {container: 'm4a', declared: 'HIGH', blocking: true};
+    let container;
+    if (forced === 'mp3' || forced === 'flac') container = forced;
+    else if (forced === 'aac' || forced === 'm4a') container = 'm4a';
+    else if (audio.lossless) container = 'flac';
+    else if (audio.codec === 'aac' || wantsFlac(req)) container = 'm4a';
+    else container = 'mp3';
+    const direct = (container === 'flac' && flac) || (container === 'mp3' && mp3) || (container === 'm4a' && aac);
+    const declared = container === 'flac' && audio.lossless
+      ? (quality === 'HI_RES' && audio.sampleRate > 48000 ? 'HI_RES' : 'LOSSLESS')
+      : (!audio.lossless && audio.bitrate < 320000 ? 'LOW' : 'HIGH');
+    return {container, direct, declared};
   }
 
   let pruneAt = 0;
@@ -277,201 +258,60 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
     } catch (error) { record('cache_write', 'failed', {started: now, error}); }
   }
 
-  function startTranscode(source, id, container = 'flac') {
-    const started = Date.now();
-    maybePrune();
-    const target = path.join(audioDir, id + '.' + container);
-    const temp = target + '.part', sidecar = target + '.json', key = id + '.' + container;
-    const fingerprint = sourceFingerprint(source);
-    const codecArgs = container === 'flac' ? ['-c:a', 'flac']
-      : container === 'm4a' ? ['-c:a', detectAacEncoder(ffmpegBin), '-b:a', '320k', '-movflags', '+faststart']
-        : ['-c:a', 'libmp3lame', '-b:a', '320k'];
-    const job = {promise: null, listeners: new Set(), target};
-    job.promise = new Promise((resolve, reject) => {
-      const directWrite = container === 'm4a';
-      const output = {format: container, bitrate: container === 'flac' ? undefined : 320000};
-      const ff = observeFfmpeg(output, () => spawn(ffmpegBin, directWrite
-        ? ['-loglevel', 'error', '-i', source.url, '-vn', ...codecArgs, '-f', 'mp4', temp]
-        : ['-loglevel', 'error', '-i', source.url, '-vn', ...codecArgs, '-f', container === 'flac' ? 'flac' : 'mp3', 'pipe:1'],
-      {windowsHide: true, stdio: directWrite ? ['ignore', 'ignore', 'pipe'] : ['ignore', 'pipe', 'pipe']}));
-      const sink = directWrite ? null : fs.createWriteStream(temp, {mode: 0o600});
-      sink?.once(errorMonitor, (error) => record('cache_write', 'failed', {started, format: container, error}));
-      job.attach = (res) => {
-        job.listeners.add(res);
-        ff.stdout.on('data', (chunk) => { if (!res.writableEnded) { try { res.write(chunk); } catch {} } });
-        res.on('close', () => { job.listeners.delete(res); if (!res.writableEnded) { try { res.end(); } catch {} } });
-      };
-      job.ff = ff;
-      if (sink) ff.stdout.pipe(sink);
-      ff.stderr.resume();
-      ff.on('error', (error) => { if (sink) sink.destroy(); reject(error); });
-      ff.on('close', (code) => {
-        const finish = () => {
-          for (const res of job.listeners) { if (!res.writableEnded) { try { res.end(); } catch {} } }
-          if (code === 0) {
-            try {
-              fs.renameSync(temp, target);
-              fs.writeFileSync(sidecar, JSON.stringify({
-                provider: primary, rawId: safeRawTrackId(id), fingerprint, md5: source.md5 || null, size: source.size || null,
-              }), {mode: 0o644});
-              record('cache_write', 'ok', {started, format: container, bytes: sink?.bytesWritten});
-              return resolve(target);
-            } catch (error) {
-              record('cache_write', 'failed', {started, format: container, error});
-              return reject(error);
+  const encode = createEncoder(ffmpegBin, observeFfmpeg);
+  const streamKey = (id, level) => gw.playbackCacheScope(level, audioSettings.allowLow()) + ':' + id;
+
+  async function preparePlayback(req, id, quality, level) {
+    const key = streamKey(id, level);
+    const jobKey = key + ':' + wantsFlac(req) + ':' + quality;
+    if (jobs.has(jobKey)) return jobs.get(jobKey);
+    streamSources.delete(key);
+    const job = (async () => {
+      const allowLow = audioSettings.allowLow();
+      const source = await playbackSource(id, level);
+      maybePrune();
+      return withAudioFile(source, {dir: audioDir, level, allowLow, record, inspectAac}, async audio => {
+        const started = Date.now();
+        const {container, declared, direct} = planFor(req, audio, quality);
+        const file = path.join(audioDir, primary + '-' + encodeURIComponent(key) + '.' + container);
+        const fingerprint = audio.fingerprint;
+        const hit = readAudioCache(file, fingerprint);
+        record('cache_read', hit ? 'hit' : 'miss', {started, format: container});
+        if (!hit) {
+          const temp = direct ? audio.file : audio.file + '.' + container + '.part';
+          try {
+            if (!direct) {
+              await encode(audio, container, temp);
+              const output = await inspectAudio(temp, inspectAac);
+              if (output.format !== container || (container === 'm4a' && !isLc(output))) {
+                throw Object.assign(new Error('转换后的音频格式无效'), {code: 'UNSUPPORTED_TYPE'});
+              }
             }
-          }
-          fs.rmSync(temp, {force: true});
-          reject(new Error('转码失败（ffmpeg exit ' + code + '）'));
-        };
-        if (sink) sink.end(finish); else finish();
+            fs.renameSync(temp, file);
+            markAudioCache(file, fingerprint);
+            record('cache_write', 'ok', {started, format: container, bytes: fs.statSync(file).size});
+          } finally { if (!direct) fs.rmSync(temp, {force: true}); }
+        }
+        if (key !== streamKey(id, level)) {
+          throw Object.assign(new Error('播放设置已变更'), {status: 403, code: 'PLAYBACK_UNAVAILABLE'});
+        }
+        return {file, container, declared, fingerprint, at: Date.now()};
       });
-    });
-    job.promise.catch(() => {}).finally(() => transcodeJobs.delete(key));
-    transcodeJobs.set(key, job);
-    return job;
-  }
-
-  function cacheReady(file, fingerprint, format, report = true) {
-    const started = Date.now();
-    const ready = isAudioCacheReady(file, fingerprint);
-    if (report) record('cache_read', ready ? 'hit' : 'miss', {started, format});
-    return ready;
-  }
-
-  function cachedFallback(id) {
-    const started = Date.now();
-    const expectedRaw = safeRawTrackId(id);
-    if (!expectedRaw) return null;
-    for (const container of ['flac', 'm4a', 'mp3']) {
-      const file = path.join(audioDir, id + '.' + container);
-      try {
-        const bytes = fs.statSync(file).size;
-        if (bytes <= 4096) continue;
-        const meta = JSON.parse(fs.readFileSync(file + '.json', 'utf8'));
-        if (meta?.provider === primary && String(meta.rawId || '') === expectedRaw) {
-          record('cache_fallback', 'hit', {started, format: container, bytes});
-          return {file, container};
-        }
-      } catch (error) {
-        if (error.code !== 'ENOENT') record('cache_read', 'failed', {started, format: container, error});
-      }
-    }
-    record('cache_fallback', 'miss', {started});
-    return null;
-  }
-
-  function downloadSourceToCache(source, id, ext) {
-    if (!source?.url || source.trial || !/^https?:\/\//i.test(source.url)) return null;
-    const key = id + '.' + ext;
-    if (downloadJobs.has(key)) return downloadJobs.get(key);
-    maybePrune();
-    const target = path.join(audioDir, key), temp = target + '.dl.part';
-    const fingerprint = sourceFingerprint(source);
-    const promise = (async () => {
-      const started = Date.now();
-      let action = 'cache_write';
-      try {
-        fs.mkdirSync(audioDir, {recursive: true, mode: 0o700});
-        action = 'download';
-        const response = await fetch(source.url, {
-          headers: {'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15'},
-          signal: AbortSignal.timeout(120_000),
-        });
-        if (!response.ok || !response.body) {
-          record('download', 'failed', {started, format: ext, httpStatus: response.status});
-          await response.body?.cancel();
-          return null;
-        }
-        await pipeline(Readable.fromWeb(response.body), fs.createWriteStream(temp, {mode: 0o600}));
-        action = 'cache_write';
-        const bytes = fs.statSync(temp).size;
-        const valid = bytes > 4096;
-        record('download', valid ? 'ok' : 'invalid', {started, format: ext, httpStatus: response.status, bytes});
-        if (!valid) { fs.rmSync(temp, {force: true}); return null; }
-        fs.renameSync(temp, target);
-        fs.writeFileSync(target + '.json', JSON.stringify({
-          provider: primary, rawId: safeRawTrackId(id), fingerprint, md5: source.md5 || null, size: source.size || null,
-        }), {mode: 0o644});
-        record('cache_write', 'ok', {started, format: ext, bytes});
-        return target;
-      } catch (error) {
-        record(error?.path === temp || error?.syscall === 'write' ? 'cache_write' : action, 'failed', {started, format: ext, error});
-        fs.rmSync(temp, {force: true});
-        return null;
-      }
-      finally { downloadJobs.delete(key); }
     })();
-    downloadJobs.set(key, promise);
-    return promise;
+    jobs.set(jobKey, job);
+    try { return await job; } finally { jobs.delete(jobKey); }
   }
 
-  const streamKey = (id, level) => (gw.playbackRevision() || gw.accountRevision() || gw.accountUid() || 'anon') + ':' + id + ':' + level;
-  function cachedStreamSource(id, level) {
-    const key = streamKey(id, level), hit = streamSources.get(key);
-    if (!hit) return null;
-    if (Date.now() - hit.at > 180_000) { streamSources.delete(key); return null; }
-    return hit.source;
-  }
-  function rememberStreamSource(id, level, source) {
-    if (!source) return;
-    streamSources.set(streamKey(id, level), {source, at: Date.now()});
-    if (streamSources.size > 128) streamSources.delete(streamSources.keys().next().value);
-  }
-
-  async function serveStream(req, res, id, quality) {
-    const started = Date.now();
+  async function serveStream(req, res, id, quality, ext) {
     const effectiveQuality = quality || recallQuality(req, id);
     const level = sourceLevel(effectiveQuality, req);
-    let source = cachedStreamSource(id, level);
-    if (!source) {
-      try { source = await playbackSource(id, level); rememberStreamSource(id, level, source); }
-      catch (error) {
-        const hit = cachedFallback(id);
-        if (hit) return serveLocalFile(req, res, hit.file, MIME[hit.container]);
-        return sendStrict(res, error);
-      }
+    const key = streamKey(id, level);
+    let item = streamSources.get(key);
+    if (!item || item.container !== ext || Date.now() - item.at > 180000 || !readAudioCache(item.file, item.fingerprint)) {
+      try { item = await preparePlayback(req, id, effectiveQuality, level); }
+      catch (error) { return sendStrict(res, error); }
     }
-    const plan = planFor(req, source, effectiveQuality, level);
-    const fp = sourceFingerprint(source);
-    if (plan.container === 'source') {
-      const ext = sourceExt(source), cachedFile = path.join(audioDir, id + '.' + ext);
-      const mime = source.mimeType || MIME[ext] || 'audio/mpeg';
-      if (cacheReady(cachedFile, fp, ext, !req.headers.range)) return serveLocalFile(req, res, cachedFile, mime);
-      if (req.method === 'GET') downloadSourceToCache(source, id, ext);
-      try { return await sendAudio(source, req, res, {contentType: mime}); }
-      catch (error) {
-        record('stream', 'failed', {started, format: ext, error});
-        if (!res.headersSent) {
-          const hit = cachedFallback(id);
-          if (hit) return serveLocalFile(req, res, hit.file, MIME[hit.container]);
-        }
-        throw error;
-      }
-    }
-    const container = plan.container, key = id + '.' + container, cachedFile = path.join(audioDir, key);
-    if (cacheReady(cachedFile, fp, container, !req.headers.range)) return serveLocalFile(req, res, cachedFile, MIME[container]);
-    if (plan.blocking) {
-      try { return serveLocalFile(req, res, await (transcodeJobs.get(key) || startTranscode(source, id, container)).promise, MIME[container]); }
-      catch (error) {
-        const hit = cachedFallback(id);
-        if (hit) return serveLocalFile(req, res, hit.file, MIME[hit.container]);
-        record('stream', 'failed', {started, format: container, httpStatus: 502, error});
-        return json(res, 502, {error: '转码失败'});
-      }
-    }
-    const running = transcodeJobs.get(key);
-    if (running) {
-      try { return serveLocalFile(req, res, await running.promise, MIME[container]); }
-      catch (error) {
-        record('stream', 'failed', {started, format: container, httpStatus: 502, error});
-        return json(res, 502, {error: error.message});
-      }
-    }
-    const job = startTranscode(source, id, container);
-    res.writeHead(200, {'Content-Type': MIME[container] || 'audio/mpeg', 'Cache-Control': 'no-store'});
-    job.attach(res);
-    return undefined;
+    return serveLocalFile(req, res, item.file, MIME[item.container]);
   }
 
   function authorize(req, res, url) {
@@ -877,36 +717,25 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
     if (info) {
       const id = decodeURIComponent(info[1]), quality = requestedQuality(req);
       const level = sourceLevel(quality, req);
-      let source;
-      try { source = await playbackSource(id, level); rememberStreamSource(id, level, source); }
-      catch (error) {
-        if (error?.code === 'PLAYBACK_UNAVAILABLE' || error?.code === 'playback_unavailable') return sendStrict(res, error);
-        const hit = cachedFallback(id);
-        if (!hit) return sendStrict(res, error);
-        source = {url: '', mimeType: MIME[hit.container], format: hit.container, bitrate: hit.container === 'flac' ? 999000 : 320000, cachedOnly: true};
-      }
+      let item;
+      try { item = await preparePlayback(req, id, quality, level); }
+      catch (error) { return sendStrict(res, error); }
       const track = trackBody(await catalog.track(id));
-      let plan = planFor(req, source, quality, level);
-      if (source.cachedOnly) plan = {container: source.format, declared: plan.declared, blocking: false};
       rememberPlan(req, id, quality);
-      if (!source.cachedOnly && source.url && /^https?:\/\//i.test(source.url)) {
-        const fp = sourceFingerprint(source);
-        if (plan.container === 'source') {
-          const ext = sourceExt(source);
-          if (!cacheReady(path.join(audioDir, id + '.' + ext), fp, ext)) downloadSourceToCache(source, id, ext);
-        } else {
-          const key = id + '.' + plan.container;
-          if (!transcodeJobs.has(key) && !cacheReady(path.join(audioDir, key), fp, plan.container)) startTranscode(source, id, plan.container);
-        }
-      }
+      streamSources.set(streamKey(id, level), item);
+      if (streamSources.size > 128) streamSources.delete(streamSources.keys().next().value);
       return json(res, 200, {
-        trackId: track.id, audioQuality: plan.declared, audioMode: 'STEREO', audioModes: ['STEREO'],
-        manifestMimeType: 'application/vnd.tidal.bts', manifest: manifestFor(id, source, plan.container), assetPresentation: 'FULL',
+        trackId: track.id, audioQuality: item.declared, audioMode: 'STEREO', audioModes: ['STEREO'],
+        manifestMimeType: 'application/vnd.tidal.bts', manifest: manifestFor(id, item.container), assetPresentation: 'FULL',
       });
     }
 
     const stream = /^\/stream\/(?:p\/[^/]+\/)?([^/]+)$/.exec(p);
-    if (stream) return serveStream(req, res, decodeURIComponent(stream[1]).replace(/\.(m4a|mp4|flac|mp3)$/i, ''), requestedQuality(req));
+    if (stream) {
+      const name = decodeURIComponent(stream[1]);
+      const ext = /\.(m4a|mp4|flac|mp3)$/i.exec(name);
+      return serveStream(req, res, ext ? name.slice(0, ext.index) : name, requestedQuality(req), ext?.[1].toLowerCase());
+    }
 
     const image = /^\/images\/(n[12]_.+?)(?:\/\d+x\d+\.[a-z0-9]+|\/)?$/i.exec(p) || /^\/images\/([^/]+)\//.exec(p);
     if (image) return proxyCover(res, image[1], () => json(res, 404, {error: 'no image'}));

@@ -124,13 +124,17 @@ npm run validate:plugin -- ./plugins/my-provider.js
 ./scripts/export-public.sh /path/to/empty-dir --verify
 ```
 
-### Serato 的 SoundCloud HLS 备用路径
+### 音源检查与 SoundCloud HLS
+
+每次装载重新取源。网关在授权范围内完整下载文件，检查音频帧、编码、采样率和有效码率，按源文件执行音质设置。试听、缺少授权或不完整的响应不会进入完整播放缓存。相同账号、音质策略、曲目和源文件内容可共用已有转换结果。同次装载的 `play`、`media`、清单和 Range 使用同一份文件。
+
+djay 根据初始清单路径选解码器。MP3 使用 `djay.m3u8`，AAC 使用 `djay.aac.m3u8`。Serato 使用 `hls.m3u8`。兼容的 AAC-LC 直接重新封装。需要转换时，先用 FFmpeg 写入 M4A，再按编辑列表或 iTunSMPB 中的有效采样区间分段。macOS 用系统解码器处理 M4A 中的 HE-AAC，保留 SBR 的输出采样率。
 
 当 FFmpeg 不可用时，若 `createProvider` 返回的对象声明了 `supportsAac: true`，宿主会给 `resolvePlayback` 传入 `preferAac: true`。插件应按所选档位请求原生 AAC，保留实际返回的格式、码率和试听信息。未声明的插件仍使用原有参数。如果已经返回 M4A，宿主同样会检查文件结构。预热和正式请求共用同一任务。
 
 `src/bridge/gateways/aac-fmp4.js` 处理通过 HTTP(S) 完整取得的未加密单音轨文件，支持单个 `mdat`、32 位 `stco`、连续音频块、单声道或双声道 AAC-LC、每帧 1,024 个采样及可选的短尾帧。索引可在音频前后，最大 8 MiB。保留单条等速编辑和起始填充，按 [RFC 8216 §3.3](https://www.rfc-editor.org/rfc/rfc8216.html#section-3.3) 生成初始化段和可按字节读取的分段。换封装缓存用 `stream-aac.m4s`，转码缓存用 `stream.m4s`。试听、受保护或结构不支持的输入不会生成新的换封装缓存。诊断中的 `remux` 记录换封装结果。
 
-若 AAC 格式不支持或码率过低，宿主会检查同一播放账号和音质下的 FFmpeg 缓存。只有清单和媒体文件完整，且按常规选源仍可取得满足码率要求的完整音源，才会复用该缓存。
+若 AAC 格式不支持或码率过低，宿主会检查同一播放账号和音质下的 FFmpeg 缓存。只有清单和媒体文件完整，且按常规选源仍可取得满足码率要求的完整音源，且内容与缓存的原始输入一致，才会复用该缓存。
 
 ---
 

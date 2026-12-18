@@ -102,7 +102,9 @@ Music accounts (音乐账号) lists the current account for each platform and th
 
 Open 设置与帮助 → 播放音质 to choose lossless, high or standard quality. Changes take effect on the next track. Settings and help also includes plugins, connection checks, cache management and system recovery.
 
-Serato's SoundCloud slot normally uses FFmpeg to generate HLS. If FFmpeg is missing, the bridge can repackage a supported, unencrypted AAC-LC M4A from the catalog while preserving its audio frames. To play 256 kbps AAC, select standard quality or allow sources below 320 kbps. Both settings apply to all catalogs. Converting MP3 or FLAC to AAC still requires FFmpeg.
+On each load the bridge checks the format, bitrate and sample rate of the returned audio. A 320 kbps request that yields a 128 kbps file follows the 128 kbps policy. To play lossy sources below 320 kbps, select standard quality or allow lower bitrates. Both settings apply to all catalogs.
+
+The SoundCloud slot in djay can play 44.1 kHz MP3 directly. Both djay and Serato can use compatible AAC-LC M4A files repackaged as HLS with the audio frames intact. The bundled tools handle HE-AAC to AAC-LC conversion, MP3 resampling and FLAC to AAC conversion.
 
 ---
 

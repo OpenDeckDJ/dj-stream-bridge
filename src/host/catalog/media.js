@@ -89,6 +89,27 @@ function byteRange(value, length) {
   return Number.isSafeInteger(start) && start <= end && start < length ? {start, end} : null;
 }
 
+function serveLocalFile(req, res, file, contentType) {
+  const length = fs.statSync(file).size;
+  const range = byteRange(req.headers.range, length);
+  if (!range) {
+    res.writeHead(416, {'Content-Range': 'bytes */' + length, 'Cache-Control': 'no-store'});
+    return res.end();
+  }
+  const headers = {
+    'Content-Type': contentType, 'Accept-Ranges': 'bytes',
+    'Content-Length': range.end - range.start + 1, 'Cache-Control': 'no-store',
+  };
+  if (req.headers.range !== undefined) headers['Content-Range'] = 'bytes ' + range.start + '-' + range.end + '/' + length;
+  res.writeHead(req.headers.range !== undefined ? 206 : 200, headers);
+  if (req.method === 'HEAD') return res.end();
+  const input = fs.createReadStream(file, {start: range.start, end: range.end});
+  return pipeline(input, res).catch((error) => {
+    input.destroy();
+    if (!res.closed && !res.destroyed && !res.writableEnded) throw error;
+  });
+}
+
 async function sendTrial(source, req, res, disconnectSignal, {connectTimeoutMs, idleTimeoutMs}) {
   const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'dj-bridge-preview-'));
   const file = path.join(dir, 'preview');
@@ -258,4 +279,4 @@ async function sendAudio(source, req, res, options = {}) {
   }
 }
 
-module.exports = {sendAudio, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS};
+module.exports = {sendAudio, serveLocalFile, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS};

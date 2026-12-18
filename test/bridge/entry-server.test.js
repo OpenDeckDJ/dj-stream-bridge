@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const {test} = require('node:test');
 const {createServices} = require('../../src/bridge/service');
+const {flac} = require('./fixtures/audio');
 const {
   createEntryHandler, hostAllowed, detectClientFromRequest,
   splitSlotBindings, clientFromExecPath,
@@ -135,7 +136,7 @@ test('deterministic token client binding, self-describing media/cover URLs, and 
         return res.end(Buffer.from('JPEGDATA'));
       }
       if (req.url === '/audio.flac') {
-        const buf = Buffer.alloc(8192, 0x42);
+        const buf = flac;
         const m = /^bytes=(\d+)-(\d+)$/.exec(String(req.headers.range || ''));
         if (m) {
           const s = Number(m[1]), e = Number(m[2]);
@@ -253,7 +254,7 @@ test('deterministic token client binding, self-describing media/cover URLs, and 
   // 5. Self-describing /stream/p/<provider>/ and /v2/tracks/.../p/<provider>/ work in live mode without UA/auth
   const scStream = await sendReq(port, {host: 'api-partners.soundcloud.com', url: '/v2/tracks/1/p/beta/stream', headers: {'user-agent': 'CoreAudio/1.0', Range: 'bytes=0-3'}});
   assert.equal(scStream.status, 206);
-  assert.equal(scStream.text, 'BBBB');
+  assert.equal(scStream.text, 'fLaC');
   const rbSearch = await sendReq(port, {host: 'api.tidal.com', url: '/v1/search/tracks?query=x', headers: {'user-agent': '', authorization: 'Bearer ' + rbTok.body.access_token}});
   const tid = rbSearch.body.items[0].id;
   const rbInfo = await sendReq(port, {host: 'api.tidal.com', url: '/v1/tracks/' + tid + '/playbackinfopostpaywall?audioquality=LOSSLESS', headers: {'user-agent': '', authorization: 'Bearer ' + rbTok.body.access_token}});
@@ -262,7 +263,7 @@ test('deterministic token client binding, self-describing media/cover URLs, and 
   const streamPath = new URL(manifest.urls[0]).pathname;
   const tidalStream = await sendReq(port, {host: 'api.tidal.com', url: streamPath, headers: {'user-agent': 'CoreAudio/1.0', Range: 'bytes=0-3'}});
   assert.equal(tidalStream.status, 206);
-  assert.equal(tidalStream.text, 'BBBB');
+  assert.equal(tidalStream.text, 'fLaC');
 
   // 6. SoundCloud (raw shape) and TIDAL (TIDAL shape) sharing one provider & catalogCache never poison each other's uuid/id
   services.accounts.saveProvider('beta', {uid: '888', cookie: 'uid=888; token=ok'});
@@ -284,6 +285,9 @@ test('B2B slot account routing: VIP playback delegation, merged multi-account pl
 
   const calls = {playlists: [], tracks: [], playback: []};
   let services;
+  const audio = http.createServer((_req, res) => res.end(flac));
+  await new Promise(resolve => audio.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => { audio.close(resolve); audio.closeAllConnections(); }));
   const makeB2BProvider = (name) => ({
     name,
     authKind: 'cookie',
@@ -331,7 +335,7 @@ test('B2B slot account routing: VIP playback delegation, merged multi-account pl
     async resolvePlayback(id) {
       const cookie = services.credentialsFor(name);
       calls.playback.push({id, cookie});
-      return {url: 'http://127.0.0.1:9/vip.flac', format: 'flac', mimeType: 'audio/flac', bitrateKbps: 1411};
+      return {url: 'http://127.0.0.1:' + audio.address().port + '/vip.flac', format: 'flac', mimeType: 'audio/flac', bitrateKbps: 1411};
     },
   });
 

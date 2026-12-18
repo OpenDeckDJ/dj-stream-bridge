@@ -1,6 +1,7 @@
 'use strict';
 
 const {randomBytes} = require('node:crypto');
+const fs = require('node:fs');
 
 const IDLE_MS = 30 * 60 * 1000;
 
@@ -17,6 +18,7 @@ function createPlaybackTable({idleMs = IDLE_MS, now = Date.now} = {}) {
       if (!items.has(record.id) || record.activeReaders > 0) return;
       if (now() - record.lastAccessAt >= idleMs) {
         items.delete(record.id);
+        if (record.audioFile) fs.rmSync(record.audioFile, {force: true});
         return;
       }
       arm(record);
@@ -24,7 +26,7 @@ function createPlaybackTable({idleMs = IDLE_MS, now = Date.now} = {}) {
     if (typeof record.timer.unref === 'function') record.timer.unref();
   }
 
-  function create({client, slot, bindingId, rawTrackId, source, providerName = null, accountRevision = null}) {
+  function create({client, slot, bindingId, rawTrackId, source, audioFile, providerName = null, accountRevision = null}) {
     let id;
     do { id = randomBytes(18).toString('base64url'); }
     while (items.has(id));
@@ -43,6 +45,11 @@ function createPlaybackTable({idleMs = IDLE_MS, now = Date.now} = {}) {
       activeReaders: 0,
       timer: null,
     };
+    // 在既有播放实例的有效期内，所有 Range 都读这次验过的文件。
+    if (audioFile) {
+      record.audioFile = audioFile.replace(/\.part$/, '');
+      fs.renameSync(audioFile, record.audioFile);
+    }
     items.set(id, record);
     arm(record);
     return record;
@@ -90,6 +97,7 @@ function createPlaybackTable({idleMs = IDLE_MS, now = Date.now} = {}) {
   function close() {
     for (const record of items.values()) {
       if (record.timer) clearTimeout(record.timer);
+      if (record.audioFile) fs.rmSync(record.audioFile, {force: true});
     }
     items.clear();
   }

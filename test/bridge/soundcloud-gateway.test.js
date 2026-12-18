@@ -9,6 +9,8 @@ const path = require('node:path');
 const {test} = require('node:test');
 const {createServices} = require('../../src/bridge/service');
 const {createSoundCloudGateway, inspectMp3SampleRate, djayPlaylist} = require('../../src/bridge/gateways/soundcloud');
+const {mp3, aac} = require('./fixtures/audio');
+const {inspectMp3} = require('../../src/host/catalog/mp3');
 
 function scriptedSpawn(onSpawn) {
   return (_bin, args) => {
@@ -22,16 +24,12 @@ function scriptedSpawn(onSpawn) {
   };
 }
 
-async function startSc(t, {providerName = 'amber', audioDir: customAudioDir, spawnImpl, account = {uid: '99', cookie: 'uin=99'}, customProvider} = {}) {
+async function startSc(t, {providerName = 'amber', audioDir: customAudioDir, spawnImpl, account = {uid: '99', cookie: 'uin=99'}, customProvider, media} = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-sc-'));
   const audioDir = customAudioDir || path.join(dir, 'audio');
   const audioSrv = http.createServer((req, res) => {
-    const buf = Buffer.from('0123456789abcdef');
-    if (req.headers.range === 'bytes=0-3') {
-      res.writeHead(206, {'Content-Type': 'audio/mpeg', 'Content-Length': '4', 'Content-Range': 'bytes 0-3/16', 'Accept-Ranges': 'bytes'});
-      return res.end(buf.subarray(0, 4));
-    }
-    res.writeHead(200, {'Content-Type': 'audio/mpeg', 'Content-Length': '16', 'Accept-Ranges': 'bytes'});
+    const buf = media ? media.bytes : mp3(320, 48000);
+    res.writeHead(200, {'Content-Type': 'audio/mpeg', 'Content-Length': String(buf.length), 'Accept-Ranges': 'bytes'});
     res.end(buf);
   });
   await new Promise((r) => audioSrv.listen(0, '127.0.0.1', r));
@@ -50,7 +48,10 @@ async function startSc(t, {providerName = 'amber', audioDir: customAudioDir, spa
     getPlaylistTracks: () => ({items: [{id: 't1', title: 'Track One', artists: [{id: 'ar1', name: 'DJ A'}], durationMs: 180000}], total: 1}),
     getUserPlaylists: () => ({items: [{id: 'pl-1', title: 'My SC Set', trackCount: 1, owned: true}], total: 1}),
     getLikedTracks: () => ({items: [{id: 't1', title: 'Liked One', artists: [{id: 'ar1', name: 'DJ A'}], durationMs: 180000}], total: 1}),
-    resolvePlayback: () => { playbacks += 1; return {url: audioUrl, mimeType: 'audio/mpeg', format: 'mp3', bitrate: 320000}; },
+    resolvePlayback: () => {
+      playbacks++;
+      return {url: audioUrl, mimeType: 'audio/mpeg', format: 'mp3', bitrate: 320000, ...media?.claims};
+    },
     ...customProvider,
   };
   const services = createServices('serato', {stateDir: path.join(dir, 'state'), providers: {[providerName]: provider}});
@@ -106,24 +107,20 @@ test('OAuth, Go+ features, search pagination, personal library, and rekordbox di
   // Direct stream relays Range 206
   const stream = await req(base + '/v2/tracks/' + numericId + '/p/amber/stream', {headers: {Range: 'bytes=0-3'}});
   assert.equal(stream.status, 206);
-  assert.equal(stream.text, '0123');
+  assert.equal(stream.text, mp3(320, 48000).subarray(0, 4).toString());
 });
 
 test('Serato fMP4 HLS rewriting, Range/HEAD/416, and ffmpeg failure cleanup', async (t) => {
   let failOnce = true;
   const spawnImpl = scriptedSpawn((child, args) => {
     const out = args[args.length - 1];
-    const segIdx = args.indexOf('-hls_segment_filename');
-    const seg = segIdx >= 0 ? args[segIdx + 1] : null;
     if (failOnce) {
       failOnce = false;
       fs.writeFileSync(out, 'partial');
-      if (seg) fs.writeFileSync(seg, 'partial');
       child.emit('close', 1);
       return;
     }
-    fs.writeFileSync(seg, Buffer.from('0123456789'));
-    fs.writeFileSync(out, '#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MAP:URI="stream.part.m4s",BYTERANGE="4@0"\n#EXTINF:10.0,\nstream.part.m4s\n#EXT-X-ENDLIST\n');
+    fs.writeFileSync(out, aac);
     child.emit('close', 0);
   });
   const {base} = await startSc(t, {spawnImpl});
@@ -139,14 +136,16 @@ test('Serato fMP4 HLS rewriting, Range/HEAD/416, and ffmpeg failure cleanup', as
   const head = await req(base + '/v2/tracks/' + id + '/p/amber/stream.m4s', {method: 'HEAD'});
   assert.equal(head.status, 200);
   assert.equal(head.text, '');
-  const part = await req(base + '/v2/tracks/' + id + '/p/amber/stream.m4s', {headers: {Range: 'bytes=2-5'}});
+  const part = await req(base + '/v2/tracks/' + id + '/p/amber/stream.m4s', {headers: {Range: 'bytes=4-7'}});
   assert.equal(part.status, 206);
-  assert.equal(part.text, '2345');
-  assert.equal((await req(base + '/v2/tracks/' + id + '/p/amber/stream.m4s', {headers: {Range: 'bytes=99-120'}})).status, 416);
+  assert.equal(part.text, 'ftyp');
+  assert.equal((await req(base + '/v2/tracks/' + id + '/p/amber/stream.m4s', {headers: {Range: 'bytes=99999-'}})).status, 416);
 });
 
-test('djay.m3u8 emits relative stream.mp3 byte ranges and serves cached 206 without re-resolving', async (t) => {
+test('djay rechecks each playlist, reuses the conversion and serves ranges without re-resolving', async (t) => {
+  let encodes = 0;
   const spawnImpl = scriptedSpawn((child, args) => {
+    encodes++;
     const mp3 = Buffer.alloc(1044 * 850, 0x62);
     for (let i = 0; i < mp3.length; i += 1044) mp3.writeUInt32BE(0xfffbe000, i);
     fs.writeFileSync(args[args.length - 1], mp3);
@@ -162,12 +161,69 @@ test('djay.m3u8 emits relative stream.mp3 byte ranges and serves cached 206 with
   assert.match(m3u8.text, /#EXT-X-BYTERANGE:887400@0\nstream\.mp3/);
   assert.equal(m3u8.text.match(/#EXTINF:/g).length, 1);
   assert.equal((await req(base + '/v2/tracks/' + id + '/p/amber/djay.m3u8')).text, m3u8.text);
-  assert.equal(playbacks(), 1);
+  assert.equal(playbacks(), 2);
+  assert.equal(encodes, 1);
 
   const range = await req(base + '/v2/tracks/' + id + '/p/amber/stream.mp3', {headers: {Range: 'bytes=0-15'}});
   assert.equal(range.status, 206);
   assert.equal(range.text.length, 16);
-  assert.equal(playbacks(), 1);
+  assert.equal(playbacks(), 2);
+});
+
+test('djay selects its decoder from the announced path and only shares media within one load', async t => {
+  const media = {bytes: mp3(), claims: {format: 'flac', mimeType: 'audio/flac', bitrate: 999000}};
+  const {base, services, playbacks} = await startSc(t, {media});
+  const headers = {'User-Agent': 'djay Pro/6.0.2'};
+  const get = endpoint => fetch(base + new URL(endpoint, base).pathname, {headers});
+  services.audioSettings.save({quality: 'exhigh'});
+  for (const entry of ['/tracks/7/play', '/media/7/hls']) {
+    for (const data of [mp3(), aac, mp3(128)]) {
+      media.bytes = data;
+      const before = playbacks();
+      const announcement = await (await get(entry)).json();
+      const url = announcement.media?.hls ?? announcement.url;
+      assert.ok(url.endsWith(data === aac ? '/djay.aac.m3u8' : '/djay.m3u8'));
+      if (announcement.media) {
+        assert.equal(announcement.media.hls_hq, url);
+        assert.equal(announcement.media.hls_sq, url);
+        assert.equal(announcement.track.hls_hq, url);
+        if (data === aac) {
+          assert.equal(announcement.track.duration, 11250);
+          assert.equal(announcement.track.transcoding.preset, 'aac_2k');
+          assert.deepEqual(announcement.track.media.transcodings, [announcement.track.transcoding]);
+        } else assert.equal(announcement.track.transcoding.preset, data.length === mp3().length ? 'mp3_320k' : 'mp3_128k');
+        // 平台在同一次装载中途换档，清单和 Range 仍应指向 play 选定的媒体。
+        media.bytes = data === aac ? mp3() : aac;
+        assert.equal((await (await get('/media/7/hls')).json()).url, url);
+      }
+      const manifest = await (await get(url)).text();
+      if (data === aac) {
+        const segment = /#EXT-X-MAP:URI="([^"]+)"/.exec(manifest)[1];
+        const bytes = Buffer.from(await (await get(segment)).arrayBuffer());
+        assert.equal(bytes.toString('ascii', 4, 8), 'ftyp');
+      } else {
+        assert.ok(manifest.includes('#EXT-X-BYTERANGE:' + data.length + '@0\nstream.mp3'));
+        const response = await get(new URL('stream.mp3', url));
+        assert.deepEqual(Buffer.from(await response.arrayBuffer()), data);
+      }
+      assert.equal(playbacks(), before + 1);
+      services.audioSettings.save({allowLowBitrate: true});
+    }
+    media.bytes = mp3(128);
+    services.audioSettings.save({allowLowBitrate: false});
+    assert.equal((await get(entry)).status, 403);
+    assert.equal((await get('/tracks/7/stream.mp3')).status, 403);
+    services.audioSettings.save({quality: 'standard'});
+    assert.equal((await get(entry)).status, 200);
+    services.audioSettings.save({quality: 'exhigh'});
+  }
+  services.audioSettings.save({allowLowBitrate: true});
+  media.bytes = aac;
+  for (const path of ['djay.m3u8', 'hls.m3u8']) assert.equal((await get('/tracks/7/' + path)).status, 415);
+  media.bytes = mp3();
+  assert.equal((await get('/tracks/7/djay.aac.m3u8')).status, 415);
+  media.claims.trial = {start: 0, end: 5};
+  assert.equal((await get('/tracks/7/play')).status, 403);
 });
 
 test('two platforms sharing one audioDir keep isolated caches and O(1) ID maps', async (t) => {
@@ -232,6 +288,10 @@ test('SoundCloud artwork proxy handles -large/-t500x500 rewriting and 500-track 
 
 test('SoundCloud numeric IDs persist in sharedDir across gateway restarts without audioDir', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-sc-persist-'));
+  t.mock.method(os, 'tmpdir', () => dir);
+  const audio = http.createServer((_req, res) => res.end(mp3()));
+  await new Promise(resolve => audio.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => { audio.close(resolve); audio.closeAllConnections(); }));
   const stateDir = path.join(dir, 'state');
   let srv1 = null, srv2 = null, s1 = null, s2 = null;
   t.after(async () => {
@@ -248,7 +308,7 @@ test('SoundCloud numeric IDs persist in sharedDir across gateway restarts withou
       if (id !== 'track-raw-99') throw Object.assign(new Error('not found'), {status: 404, code: 'NOT_FOUND'});
       return {id, title: 'Persist Me', artists: [{id: 'ar1', name: 'DJ'}], durationMs: 180000};
     },
-    resolvePlayback: () => ({url: 'http://127.0.0.1:1/unused.mp3', mimeType: 'audio/mpeg', format: 'mp3', bitrate: 320000}),
+    resolvePlayback: () => ({url: 'http://127.0.0.1:' + audio.address().port + '/track', mimeType: 'audio/mpeg', format: 'mp3', bitrate: 320000}),
   });
 
   s1 = createServices('serato', {stateDir, providers: {amber: makeProvider()}});
@@ -269,6 +329,21 @@ test('SoundCloud numeric IDs persist in sharedDir across gateway restarts withou
   const play = await req('http://127.0.0.1:' + srv2.address().port + '/tracks/soundcloud:tracks:' + numericId + '/play', {headers: {'User-Agent': 'djay Pro/6.0'}});
   assert.equal(play.status, 200);
   assert.equal(play.body.track.id, numericId);
+});
+
+test('VBR uses audio frames for bitrate and the gapless index for duration', () => {
+  const index = mp3(320, 44100, 1);
+  index.write('Xing', 36);
+  index.writeUInt32BE(1, 40);
+  index.writeUInt32BE(24, 44);
+  index.write('LAME', 48);
+  index.writeUIntBE((576 << 12) | 612, 69, 3);
+  const input = Buffer.concat([index, mp3(128), mp3(192)]);
+  const audio = inspectMp3(input);
+  assert.equal(audio.bitrate, 160000);
+  assert.equal(audio.sampleRate, 44100);
+  assert.equal(audio.duration, (24 * 1152 - 576 - 612) / 44100);
+  assert.equal(inspectMp3(input.subarray(0, -1)), null);
 });
 
 test('djay reads the complete track as one continuous MP3 including ID3 and computes frame duration', (t) => {

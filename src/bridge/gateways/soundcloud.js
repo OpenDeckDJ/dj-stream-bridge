@@ -5,20 +5,19 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const https = require('node:https');
-const {spawn: nodeSpawn} = require('node:child_process');
 const os = require('node:os');
 const nodePath = require('node:path');
-const {Readable} = require('node:stream');
-const {pipeline} = require('node:stream/promises');
-const {sendAudio} = require('../../host/catalog/media');
+const {withAudioFile, inspectAudio, isLc} = require('../../host/catalog/audio-file');
+const {createEncoder} = require('./audio-source');
+const {inspectMp3} = require('../../host/catalog/mp3');
 const {commitCatalogWrite, providerStatus} = require('../../host/catalog/write');
 const {createAudioSettingsStore} = require('../../host/catalog/audio-settings');
 const {createPlaybackDiagnostics} = require('./playback-diagnostics');
-const {writeAacHls} = require('./aac-fmp4');
+const {writeAacHls, inspectAac} = require('./aac-fmp4');
 const shared = require('./shared');
 
-const {sendJson: json, coverUrl, proxyCover, serveLocalFile, assertBitrate, resolveFfmpeg,
-  detectAacEncoder, requestSignal, readJsonBody, normalizeBridgeClient, clientFromOAuth,
+const {sendJson: json, coverUrl, proxyCover, serveLocalFile, resolveFfmpeg,
+  readAudioCache, markAudioCache, requestSignal, readJsonBody, normalizeBridgeClient, clientFromOAuth,
   trackMeta, copyPlaylistMeta, resolvePrimaryProvider, createFileLogger,
   createLoginGate, maybeServeLoginGatePage, appLabelForRedirect, handoffPage, isTrackUnavailable, createGatewayHelpers} = shared;
 
@@ -60,63 +59,16 @@ function nextHref(url, limit, offset, total, count) {
   return 'https://' + originHost + url.pathname + '?' + params.toString();
 }
 
-const MP3_BITRATES = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0];
-const MP3_SAMPLERATES = [44100, 48000, 32000, 0];
-
-function id3v2Length(buf) {
-  if (buf.length < 10 || buf[0] !== 0x49 || buf[1] !== 0x44 || buf[2] !== 0x33) return 0;
-  const footer = (buf[5] & 0x10) ? 10 : 0;
-  return 10 + footer + (((buf[6] & 0x7f) << 21) | ((buf[7] & 0x7f) << 14) | ((buf[8] & 0x7f) << 7) | (buf[9] & 0x7f));
-}
-
-function parseMp3Frame(buf, pos) {
-  if (pos + 4 > buf.length || buf[pos] !== 0xff || (buf[pos + 1] & 0xe0) !== 0xe0) return null;
-  const ver = (buf[pos + 1] >> 3) & 3;
-  const layer = (buf[pos + 1] >> 1) & 3;
-  const brIdx = (buf[pos + 2] >> 4) & 0xf;
-  const srIdx = (buf[pos + 2] >> 2) & 3;
-  const pad = (buf[pos + 2] >> 1) & 1;
-  if (ver !== 3 || layer !== 1 || brIdx === 0 || brIdx === 15 || srIdx === 3) return null;
-  const bitrate = MP3_BITRATES[brIdx] * 1000;
-  const sampleRate = MP3_SAMPLERATES[srIdx];
-  const length = Math.floor((144 * bitrate) / sampleRate) + pad;
-  if (length < 24 || pos + length > buf.length) return null;
-  return {sampleRate, bitrate, length, duration: 1152 / sampleRate};
-}
-
 function inspectMp3SampleRate(file) {
-  let fd;
-  try {
-    fd = fs.openSync(file, 'r');
-    const head = Buffer.alloc(16);
-    if (fs.readSync(fd, head, 0, 16, 0) < 10) return null;
-    const start = id3v2Length(head);
-    const probe = Buffer.alloc(16384);
-    const n = fs.readSync(fd, probe, 0, probe.length, start);
-    const slice = probe.subarray(0, n);
-    for (let i = 0; i + 4 <= slice.length; i += 1) {
-      const f = parseMp3Frame(slice, i);
-      if (f && (i + f.length + 4 > slice.length || parseMp3Frame(slice, i + f.length))) return f.sampleRate;
-    }
-    return null;
-  } catch { return null; }
-  finally { if (fd !== undefined) { try { fs.closeSync(fd); } catch {} } }
+  return inspectMp3(fs.readFileSync(file))?.sampleRate ?? null;
 }
 
-// djay may reset the MP3 decoder at each HLS boundary. A frame can depend on
-// earlier data in the bit reservoir, so keep the track continuous and seek via Range.
-function djayPlaylist(buf) {
-  let pos = id3v2Length(buf), duration = 0;
-  while (pos + 4 <= buf.length) {
-    const frame = parseMp3Frame(buf, pos);
-    if (!frame) { pos += 1; continue; }
-    duration += frame.duration;
-    pos += frame.length;
-  }
-  if (!duration) throw Object.assign(new Error('无法读取 MP3 音频帧'), {code: 'INCOMPLETE_AUDIO'});
-  return ['#EXTM3U', '#EXT-X-VERSION:4', '#EXT-X-TARGETDURATION:' + Math.ceil(duration),
-    '#EXT-X-MEDIA-SEQUENCE:0', '#EXTINF:' + duration.toFixed(3) + ',',
-    '#EXT-X-BYTERANGE:' + buf.length + '@0', 'stream.mp3', '#EXT-X-ENDLIST', ''].join('\n');
+// djay 在 HLS 边界可能重置解码器。整首保留为单段，通过 Range 定位。
+function djayPlaylist(input, info = inspectMp3(input)) {
+  if (!info) throw Object.assign(new Error('无法读取 MP3 音频帧'), {code: 'INCOMPLETE_AUDIO'});
+  return ['#EXTM3U', '#EXT-X-VERSION:4', '#EXT-X-TARGETDURATION:' + Math.ceil(info.duration),
+    '#EXT-X-MEDIA-SEQUENCE:0', '#EXTINF:' + info.duration.toFixed(3) + ',',
+    '#EXT-X-BYTERANGE:' + (Buffer.isBuffer(input) ? input.length : input) + '@0', 'stream.mp3', '#EXT-X-ENDLIST', ''].join('\n');
 }
 
 function hasFfmpeg(bin) {
@@ -135,26 +87,21 @@ function hasFfmpeg(bin) {
   });
 }
 
-const isMp4 = source => /mp4|m4a/i.test(source.mimeType || '') || ['m4a', 'mp4'].includes(source.format);
-
-// 备用路径只能复用先前完整发布的转码结果，清单的每个区间都必须对应同一份媒体。
-function cachedFfmpegHls(dir) {
-  const playlist = nodePath.join(dir, 'index.m3u8');
-  const file = fs.statSync(nodePath.join(dir, 'stream.m4s'), {throwIfNoEntry: false});
-  if (!file?.isFile() || !fs.existsSync(playlist)) return null;
-  const text = fs.readFileSync(playlist, 'utf8');
-  const init = /^#EXT-X-MAP:URI="segment\/stream\.m4s",BYTERANGE="(\d+)@0"$/m.exec(text);
-  if (!init || !text.startsWith('#EXTM3U') || !text.trimEnd().endsWith('#EXT-X-ENDLIST')) return null;
+// 缓存命中还需检查初始化段和所有媒体区间是否完整、连续。
+function completeHls(playlist, file, mediaName) {
+  if (!fs.existsSync(playlist)) return false;
+  const text = fs.readFileSync(playlist, 'utf8').replaceAll('segment/' + mediaName, 'media');
+  const init = /^#EXT-X-MAP:URI="media",BYTERANGE="(\d+)@0"$/m.exec(text);
+  if (!init || !text.startsWith('#EXTM3U') || !text.trimEnd().endsWith('#EXT-X-ENDLIST')) return false;
   let offset = Number(init[1]);
-  for (const [, length, start] of text.matchAll(/^#EXT-X-BYTERANGE:(\d+)@(\d+)\r?\nsegment\/stream\.m4s$/gm)) {
-    if (Number(start) !== offset || !Number(length)) return null;
+  for (const [, length, start] of text.matchAll(/^#EXT-X-BYTERANGE:(\d+)@(\d+)\r?\nmedia$/gm)) {
+    if (Number(start) !== offset || !Number(length)) return false;
     offset += Number(length);
   }
-  return offset > Number(init[1]) && offset === file.size ? {playlist, mediaName: 'stream.m4s'} : null;
+  return offset > Number(init[1]) && offset === fs.statSync(file).size;
 }
 
 function createSoundCloudGateway({services, providerName, audioDir, log: logPath = process.env.SOUNDCLOUD_GATEWAY_LOG, spawnImpl} = {}) {
-  const spawn = spawnImpl || nodeSpawn;
   const ffmpegBin = resolveFfmpeg();
   const primary = resolvePrimaryProvider(services, providerName);
   const {catalog, provider} = services.servicesFor(primary, true);
@@ -316,236 +263,153 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     }, row);
   }
 
-  const hlsJobs = new Map(), mp3Jobs = new Map();
+  const jobs = new Map(), published = new Map();
   const cacheBase = audioDir || nodePath.join(os.tmpdir(), 'dj-bridge-hls');
   const hlsRoot = nodePath.join(cacheBase, 'hls-fmp4', primary);
   const mp3Root = nodePath.join(cacheBase, 'sc-mp3', primary);
-
-  const MEDIA_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15';
-  const mp3Output = {format: 'mp3', bitrate: 320000, sampleRate: 44100};
-  const hlsOutput = {format: 'hls', bitrate: 256000};
-
-  const runFfmpeg = (args, output) => new Promise((resolve, reject) => {
-    const ff = observeFfmpeg(output, () => spawn(ffmpegBin, args, {windowsHide: true, stdio: ['ignore', 'ignore', 'pipe']}));
-    ff.stderr.on('data', () => {});
-    ff.on('error', reject);
-    ff.on('close', (code) => (code === 0 ? resolve() : reject(new Error('ffmpeg ' + code))));
-  });
-
-  async function fetchAudio(source) {
-    const started = Date.now();
-    let response;
-    try {
-      response = await fetch(source.url, {headers: {'User-Agent': MEDIA_UA, Accept: '*/*'}, signal: AbortSignal.timeout(60_000)});
-      if (!response.ok || !response.body) {
-        await response.body?.cancel();
-        throw new Error('upstream ' + response.status);
-      }
-      const range = response.headers.get('content-range');
-      const fullRange = /^bytes 0-(\d+)\/(\d+)$/i.exec(range || '');
-      if ((response.status === 206 || range) && (!fullRange || Number(fullRange[1]) + 1 !== Number(fullRange[2]))) {
-        await response.body.cancel();
-        throw Object.assign(new Error('音源只返回了部分内容'), {code: 'INCOMPLETE_AUDIO'});
-      }
-      const bytes = fullRange ? Number(fullRange[2]) : Number(response.headers.get('content-length'));
-      return {response, started, expectedBytes: response.headers.has('content-encoding') ? 0 : bytes};
-    } catch (error) {
-      record('download', 'failed', {started, audio: source, httpStatus: response?.status, error});
-      throw error;
-    }
-  }
-
-  async function downloadFile(source, {response, started, expectedBytes}, file, mode) {
-    try {
-      const input = Readable.fromWeb(response.body);
-      const sink = fs.createWriteStream(file, {mode});
-      await pipeline(input, sink);
-      if (expectedBytes && expectedBytes !== sink.bytesWritten) {
-        throw Object.assign(new Error('音源下载中途断开'), {code: 'INCOMPLETE_AUDIO'});
-      }
-      record('download', 'ok', {started, audio: source, httpStatus: response.status, bytes: sink.bytesWritten});
-    } catch (error) {
-      record(error?.path === file || error?.syscall === 'write' ? 'cache_write' : 'download', 'failed', {started, audio: source, error});
-      throw error;
-    }
-  }
-
-  async function withMp4File(source, tmpDir, prepare) {
-    const tmpIn = nodePath.join(tmpDir, 'src-' + crypto.randomBytes(4).toString('hex') + '.m4a');
-    try {
-      await downloadFile(source, await fetchAudio(source), tmpIn, 0o600);
-      return await prepare(tmpIn);
-    } finally { fs.rmSync(tmpIn, {force: true}); }
-  }
-
-  async function runFfmpegFromSource(source, buildArgs, tmpDir, output) {
-    if (spawnImpl || !/^https?:\/\//i.test(String(source?.url || ''))) {
-      return runFfmpeg(buildArgs(source.url), output);
-    }
-    if (isMp4(source)) return withMp4File(source, tmpDir, input => runFfmpeg(buildArgs(input), output));
-    const {response, started, expectedBytes} = await fetchAudio(source);
-    const ff = observeFfmpeg(output, () => spawn(ffmpegBin, buildArgs('pipe:0'), {windowsHide: true, stdio: ['pipe', 'ignore', 'pipe']}));
-    ff.stderr.on('data', () => {});
-    ff.stdin.on('error', () => {});
-    const exitPromise = new Promise((resolve, reject) => {
-      ff.on('error', reject);
-      ff.on('close', (code) => (code === 0 ? resolve() : reject(new Error('ffmpeg ' + code))));
-    });
-    const feed = pipeline(Readable.fromWeb(response.body), ff.stdin).then(() => {
-      const bytes = ff.stdin.bytesWritten;
-      if (expectedBytes && bytes !== expectedBytes) {
-        throw Object.assign(new Error('音源下载中途断开'), {code: 'INCOMPLETE_AUDIO'});
-      }
-      record('download', 'ok', {started, audio: source, httpStatus: response.status, bytes});
-    });
-    const [input, encoder] = await Promise.allSettled([feed, exitPromise]);
-    if (input.status === 'rejected') record('download', 'failed', {started, audio: source, error: input.reason});
-    if (encoder.status === 'rejected') throw encoder.reason;
-    if (input.status === 'rejected') throw input.reason;
-  }
+  const encode = createEncoder(ffmpegBin, observeFfmpeg, spawnImpl);
 
   function ensureCacheDir(dir, format) {
-    try { fs.mkdirSync(dir, {recursive: true}); }
+    try { fs.mkdirSync(dir, {recursive: true, mode: 0o700}); }
     catch (error) { record('cache_write', 'failed', {format, error}); throw error; }
   }
 
-  async function ensureHls(id, opts) {
-    const scope = gw.playbackCacheScope(opts.level, opts.allowLow);
-    const encoder = Boolean(spawnImpl) || hasFfmpeg(ffmpegBin);
-    const jobKey = scope + ':' + encoder + ':' + id;
-    if (hlsJobs.has(jobKey)) return hlsJobs.get(jobKey);
-    const dir = nodePath.join(hlsRoot, scope, String(id));
-    const preferAac = !encoder && provider.supportsAac === true;
-    const job = (async () => {
-      const source = await resolveScSource(id, preferAac ? {...opts, preferAac: true} : opts, {fullOnly: !encoder});
-      const remux = !encoder && (isMp4(source) || source.format === 'aac') && /^https?:\/\//i.test(source.url);
-      if (preferAac && !remux) throw Object.assign(new Error('曲库未返回可换封装的 M4A'), {code: 'UNSUPPORTED_TYPE'});
-      const mediaName = remux ? 'stream-aac.m4s' : 'stream.m4s';
-      const playlist = nodePath.join(dir, remux ? 'index-aac.m3u8' : 'index.m3u8');
-      const mediaFile = nodePath.join(dir, mediaName);
-      const started = Date.now();
-      const hit = fs.existsSync(playlist) && fs.existsSync(mediaFile);
-      record('cache_read', hit ? 'hit' : 'miss', {started, format: 'hls'});
-      if (hit) return {playlist, mediaName};
-      ensureCacheDir(dir, 'hls');
-      const tmpPl = playlist + '.part', tmpSeg = mediaFile.replace(/\.m4s$/, '.part.m4s');
-      let writing = false;
-      try {
-        let manifest;
-        if (remux) {
-          const aac = await withMp4File(source, dir, input => writeAacHls(input, tmpSeg, 'segment/' + mediaName));
-          if (!source.bitrate) assertBitrate({bitrate: aac.bitrate}, opts);
-          manifest = aac.manifest;
-          record('remux', 'ok', {started, format: 'aac', bitrate: aac.bitrate, sampleRate: aac.sampleRate});
-        } else {
-          await runFfmpegFromSource(source, (input) => ['-y', '-loglevel', 'error', '-i', input, '-vn',
-            '-c:a', spawnImpl ? 'aac' : detectAacEncoder(ffmpegBin), '-b:a', '256k', '-f', 'hls',
-            '-hls_time', '10', '-hls_playlist_type', 'vod', '-hls_segment_type', 'fmp4',
-            '-hls_flags', 'single_file', '-hls_list_size', '0', '-hls_segment_filename', tmpSeg, tmpPl], dir, hlsOutput);
-          manifest = fs.readFileSync(tmpPl, 'utf8')
-            .replace(/URI="stream\.part\.m4s"/g, 'URI="segment/stream.m4s"')
-            .replace(/^stream\.part\.m4s$/gm, 'segment/stream.m4s');
-        }
-        writing = true;
-        fs.writeFileSync(tmpPl, manifest);
-        fs.renameSync(tmpSeg, mediaFile);
-        fs.renameSync(tmpPl, playlist);
-        record('cache_write', 'ok', {started, format: 'hls'});
-        return {playlist, mediaName};
-      } catch (error) {
-        if (writing) record('cache_write', 'failed', {started, format: 'hls', error});
-        else if (remux) record('remux', 'failed', {started, format: 'aac', error});
-        fs.rmSync(tmpPl, {force: true}); fs.rmSync(tmpSeg, {force: true}); throw error;
-      }
-    })().catch(async error => {
-      if (!preferAac || !['PLAYBACK_LOW_BITRATE', 'UNSUPPORTED_TYPE'].includes(error.code)) throw error;
-      const cached = cachedFfmpegHls(dir);
-      if (!cached) throw error;
-      // AAC 不合适时，按原策略确认这次仍可播放，再使用对应账号和音质的旧清单。
-      await resolveScSource(id, opts, {fullOnly: true});
-      if (gw.playbackCacheScope(opts.level, opts.allowLow) !== scope) throw error;
-      record('cache_fallback', 'hit', {format: 'hls'});
-      return cached;
-    });
-    hlsJobs.set(jobKey, job);
-    try { return await job; } finally { hlsJobs.delete(jobKey); }
-  }
-
-  const prepared = new Map();
-  function readyMp3(file, report = true) {
+  async function prepareHls(audio, dir, encoder, djay = false) {
     const started = Date.now();
+    const native = audio.format === 'm4a' && isLc(audio);
+    const suffix = djay ? '-djay' : native ? '-aac' : '';
+    const mediaName = 'stream' + suffix + '.m4s';
+    const playlist = nodePath.join(dir, 'index' + suffix + '.m3u8');
+    const file = nodePath.join(dir, mediaName);
+    const cached = readAudioCache(file, audio.fingerprint);
+    const hit = cached && (!djay || cached.audio) && completeHls(playlist, file, mediaName);
+    record('cache_read', hit ? 'hit' : 'miss', {started, format: 'hls'});
+    if (hit) return {playlist, mediaName, file, ...cached.audio};
+    if (!encoder && !native) throw Object.assign(new Error('此音源需要 FFmpeg'), {code: 'UNSUPPORTED_TYPE'});
+    const tmpPl = playlist + '.part', tmpSeg = file.replace(/\.m4s$/, '.part.m4s');
+    const intermediate = audio.file + '.m4a';
+    let writing = false;
     try {
-      const {size: bytes, mtimeMs} = fs.statSync(file);
-      let info = prepared.get(file);
-      if (!info || info.bytes !== bytes || info.mtimeMs !== mtimeMs) {
-        const sampleRate = bytes > 4096 ? inspectMp3SampleRate(file) : null;
-        if (sampleRate !== 44100) {
-          if (report) record('cache_read', 'invalid', {started, format: 'mp3', bytes, sampleRate});
-          return null;
+      let aac;
+      if (native) {
+        try {
+          aac = await writeAacHls(audio.file, tmpSeg, 'segment/' + mediaName);
+          record('remux', 'ok', {started, format: 'aac', bitrate: aac.bitrate, sampleRate: aac.sampleRate});
+        } catch (error) {
+          if (!encoder || error.code !== 'UNSUPPORTED_TYPE') throw error;
         }
-        info = {bytes, mtimeMs, sampleRate};
-        if (prepared.size >= 32) prepared.delete(prepared.keys().next().value);
-        prepared.set(file, info);
       }
-      if (report) record('cache_read', 'hit', {started, format: 'mp3', bytes, sampleRate: info.sampleRate});
-      return info;
+      if (!aac) {
+        // 先写带精确编辑列表的 M4A，再按实际采样位置分段，避免把编码器延迟算入曲长。
+        await encode(audio, 'hls', intermediate);
+        aac = await writeAacHls(intermediate, tmpSeg, 'segment/' + mediaName);
+      }
+      writing = true;
+      fs.writeFileSync(tmpPl, aac.manifest, {mode: 0o600});
+      if (!completeHls(tmpPl, tmpSeg, mediaName)) {
+        throw Object.assign(new Error('HLS 清单与音频长度不符'), {code: 'INCOMPLETE_AUDIO'});
+      }
+      fs.renameSync(tmpSeg, file);
+      fs.renameSync(tmpPl, playlist);
+      const output = {bitrate: aac.bitrate, sampleRate: aac.sampleRate, duration: aac.duration};
+      markAudioCache(file, audio.fingerprint, output);
+      record('cache_write', 'ok', {started, format: 'hls'});
+      return {playlist, mediaName, file, ...output};
     } catch (error) {
-      if (report) record('cache_read', error.code === 'ENOENT' ? 'miss' : 'failed', {started, format: 'mp3', error});
-      return false;
+      if (writing) record('cache_write', 'failed', {started, format: 'hls', error});
+      else if (native) record('remux', 'failed', {started, format: 'aac', error});
+      throw error;
+    } finally {
+      fs.rmSync(intermediate, {force: true});
+      fs.rmSync(tmpPl, {force: true});
+      fs.rmSync(tmpSeg, {force: true});
     }
   }
 
-  async function ensureMp3(id, source, level = 'exhigh', opts) {
+  async function prepareMp3(audio, dir, id) {
     const started = Date.now();
-    const dir = nodePath.join(mp3Root, level);
-    ensureCacheDir(dir, 'mp3');
-    const target = nodePath.join(dir, String(id) + '.mp3');
-    const jobKey = level + ':' + id;
-    if (readyMp3(target)) return target;
-    if (mp3Jobs.has(jobKey)) return mp3Jobs.get(jobKey);
-    const encodeArgs = ['-ar', '44100', '-ac', '2', '-c:a', 'libmp3lame', '-b:a', '320k'];
-    const job = (async () => {
-      source ??= await resolveScSource(id, opts);
-      const isMp3 = /mpeg|mp3/i.test(source.mimeType || '') || source.format === 'mp3';
-      const temp = target + '.part';
-      const resampled = target + '.44k.part';
-      let cacheAction;
-      try {
-        if (!spawnImpl && isMp3 && /^https?:\/\//i.test(String(source?.url || ''))) {
-          await downloadFile(source, await fetchAudio(source), temp, 0o644);
-          cacheAction = 'cache_read';
-          const bytes = fs.statSync(temp).size;
-          const sampleRate = bytes > 4096 ? inspectMp3SampleRate(temp) : null;
-          record('cache_read', sampleRate ? 'ok' : 'invalid', {format: 'mp3', sampleRate, bytes});
-          cacheAction = null;
-          if (bytes <= 4096) throw new Error('empty audio');
-          // djay Pro 的 ARHLSMP3Decoder 仅稳定解码 44.1 kHz MP3；98% 的 44.1kHz 曲目直接落盘，仅对 48kHz 等异采样率曲目重采样。
-          if (sampleRate !== 44100) {
-            await runFfmpeg(['-y', '-loglevel', 'error', '-i', temp, '-vn', ...encodeArgs, '-f', 'mp3', resampled], mp3Output);
-            cacheAction = 'cache_write';
-            fs.rmSync(temp, {force: true});
-            fs.renameSync(resampled, target);
-          } else {
-            cacheAction = 'cache_write';
-            fs.renameSync(temp, target);
-          }
-        } else {
-          await runFfmpegFromSource(source, (input) => ['-y', '-loglevel', 'error', '-i', input, '-vn', ...encodeArgs, '-f', 'mp3', temp], dir, mp3Output);
-          cacheAction = 'cache_write';
-          fs.renameSync(temp, target);
-        }
-        record('cache_write', 'ok', {started, format: 'mp3'});
-        return target;
-      } catch (error) {
-        if (cacheAction) record(cacheAction, 'failed', {started, format: 'mp3', error});
-        fs.rmSync(temp, {force: true});
-        fs.rmSync(resampled, {force: true});
-        throw error;
+    const file = nodePath.join(dir, String(id) + '.mp3');
+    const direct = audio.format === 'mp3' && audio.sampleRate === 44100;
+    const hit = readAudioCache(file, audio.fingerprint);
+    record('cache_read', hit ? 'hit' : 'miss', {started, format: 'mp3', sampleRate: audio.sampleRate});
+    const temp = file + '.part';
+    try {
+      if (!hit && !direct) await encode(audio, 'mp3', temp);
+      const input = hit ? file : direct ? audio.file : temp;
+      const output = direct ? audio : await inspectAudio(input);
+      if (output.format !== 'mp3' || output.sampleRate !== 44100) {
+        throw Object.assign(new Error('MP3 缓存格式无效'), {code: 'INCOMPLETE_AUDIO'});
       }
+      const bytes = fs.statSync(input).size;
+      if (!hit) {
+        fs.renameSync(input, file);
+        markAudioCache(file, audio.fingerprint);
+        record('cache_write', 'ok', {started, audio: output, bytes});
+      }
+      return {file, mediaName: 'stream.mp3', bytes, bitrate: output.bitrate, sampleRate: output.sampleRate, duration: output.duration,
+        playlist: djayPlaylist(bytes, output)};
+    } finally { fs.rmSync(temp, {force: true}); }
+  }
+
+  const mediaKey = (id, opts, kind) => gw.playbackCacheScope(opts.level, opts.allowLow) + ':' + kind + ':' + id;
+  function currentMedia(key) {
+    const item = published.get(key);
+    if (!item || !readAudioCache(item.file, item.fingerprint)) return null;
+    return item;
+  }
+
+  // 同一次装载依次经过 play、media、清单，客户端也可能跳过其中一步。
+  // 再次从同一入口装载时重新取源，保留并发读取共享同一份媒体的行为。
+  async function prepareMedia(id, opts, kind, stage = 'playlist') {
+    const key = mediaKey(id, opts, kind);
+    if (jobs.has(key)) {
+      const result = await jobs.get(key);
+      if (stage === 'playlist' || result.stage === 'play') result.stage = stage;
+      return result;
+    }
+    const warm = published.get(key);
+    const follow = (stage === 'media' && warm?.stage === 'play') ||
+      (stage === 'playlist' && (warm?.stage === 'play' || warm?.stage === 'media'));
+    if (follow && Date.now() - warm.at < 30000 && currentMedia(key)) {
+      warm.stage = stage;
+      return warm;
+    }
+    published.delete(key);
+    const scope = gw.playbackCacheScope(opts.level, opts.allowLow);
+    const hls = kind === 'hls';
+    const dir = hls ? nodePath.join(hlsRoot, scope, String(id)) : nodePath.join(mp3Root, scope);
+    ensureCacheDir(dir, kind);
+    const encoder = Boolean(spawnImpl) || hasFfmpeg(ffmpegBin);
+    const preferAac = hls && !encoder && provider.supportsAac === true;
+    const prepare = async audio => {
+      const useHls = hls || audio.codec === 'aac';
+      const outputDir = useHls && !hls ? nodePath.join(hlsRoot, scope, String(id)) : dir;
+      if (outputDir !== dir) ensureCacheDir(outputDir, 'hls');
+      const result = useHls ? await prepareHls(audio, outputDir, encoder, !hls) : await prepareMp3(audio, dir, id);
+      return {...result, fingerprint: audio.fingerprint};
+    };
+    const job = (async () => {
+      let result;
+      try {
+        result = await withScSource(id, preferAac ? {...opts, preferAac: true} : opts, dir, prepare);
+      } catch (error) {
+        if (!preferAac || !['PLAYBACK_LOW_BITRATE', 'UNSUPPORTED_TYPE'].includes(error.code)
+          || !fs.existsSync(nodePath.join(dir, 'stream.m4s.json'))) throw error;
+        // 常规音源也须通过本次授权、实测码率及内容匹配，才可复用旧转码。
+        result = await withScSource(id, opts, dir, prepare);
+        record('cache_fallback', 'hit', {format: 'hls'});
+      }
+      if (scope !== gw.playbackCacheScope(opts.level, opts.allowLow)) {
+        throw Object.assign(new Error('播放账号已变更'), {status: 403, code: 'PLAYBACK_UNAVAILABLE'});
+      }
+      result.stage = stage;
+      result.at = Date.now();
+      if (published.size >= 128) published.delete(published.keys().next().value);
+      published.set(key, result);
+      return result;
     })();
-    mp3Jobs.set(jobKey, job);
-    job.catch(() => {}).finally(() => mp3Jobs.delete(jobKey));
-    return job;
+    jobs.set(key, job);
+    try { return await job; } finally { jobs.delete(key); }
   }
 
   function userBody() {
@@ -583,7 +447,11 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
   };
   async function checkPlayable(raw) {
     const unavailable = await isTrackUnavailable(catalog, raw, (fn) => gw.runWithPlaybackAccount(fn));
-    if (unavailable) record('source', 'failed', {code: 'PLAYBACK_UNAVAILABLE', httpStatus: 403});
+    if (unavailable) {
+      const opts = playbackOpts();
+      for (const kind of ['djay', 'hls']) published.delete(mediaKey(raw, opts, kind));
+      record('source', 'failed', {code: 'PLAYBACK_UNAVAILABLE', httpStatus: 403});
+    }
     return unavailable;
   }
 
@@ -593,50 +461,54 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     const q = audioSettings.get().quality;
     return {authenticated: Boolean(gw.playbackAccount() || gw.accountUid()), level: q === 'lossless' ? 'exhigh' : q, allowLow: audioSettings.allowLow()};
   };
-  async function resolveScSource(raw, opts, {reportSuccess = true, fullOnly = false} = {}) {
+  async function withScSource(raw, opts, dir, use) {
     async function resolve(options) {
       const started = Date.now();
-      const {level: quality, allowLow} = options;
-      let audio;
+      let source;
       try {
-        audio = await gw.runWithPlaybackAccount(() => provider.resolvePlayback(raw, options));
-        if (fullOnly && (!audio?.url || audio.trial)) {
-          throw Object.assign(new Error('没有可播放的完整音源'), {code: 'ACCESS_DENIED'});
-        }
-        assertBitrate(audio, {allowLow});
+        source = await gw.runWithPlaybackAccount(() => provider.resolvePlayback(raw, options));
       } catch (error) {
-        record(error?.code === 'PLAYBACK_LOW_BITRATE' ? 'bitrate' : 'source', 'failed', {started, quality, allowLow, audio, error});
+        record(error.code === 'PLAYBACK_LOW_BITRATE' ? 'bitrate' : 'source', 'failed',
+          {started, quality: options.level, allowLow: options.allowLow, error});
         throw error;
       }
-      if (reportSuccess || !audio?.url) record('source', audio?.url ? 'ok' : 'missing', {started, quality, allowLow, audio});
-      return audio;
+      return withAudioFile(source, {...options, dir, record, inspectAac}, use);
     }
     try {
       return await resolve(opts);
     } catch (error) {
       if (!opts.preferAac && opts.level === 'exhigh' && audioSettings.get().quality === 'lossless'
-        && ['PLAYBACK_UNAVAILABLE', 'PLAYBACK_LOW_BITRATE'].includes(error?.code)) {
+        && (error.code === 'PLAYBACK_LOW_BITRATE' || (error.code === 'PLAYBACK_UNAVAILABLE' && !error.status))) {
         return resolve({...opts, level: 'lossless'});
       }
       throw error;
     }
   }
 
+  const djayClient = req => req._bridgeClient ? req._bridgeClient === 'djay' : /djay/i.test(String(req.headers['user-agent'] || ''));
+  const djayPath = item => item.mediaName === 'stream.mp3' ? '/djay.m3u8' : '/djay.aac.m3u8';
+
   async function serveStream(req, res, numeric, forceMp3 = false) {
     const raw = rawId(numeric), opts = playbackOpts();
-    const cacheBucket = gw.playbackCacheScope(opts.level, opts.allowLow);
-    if (forceMp3) {
-      const cached = nodePath.join(mp3Root, cacheBucket, String(raw) + '.mp3');
-      if (readyMp3(cached, !req.headers.range)) return serveLocalFile(req, res, cached, 'audio/mpeg');
-    }
     if (await checkPlayable(raw)) return json(res, 403, {error: '曲目不可播放', code: 'playback_unavailable'});
-    const source = await resolveScSource(raw, opts, {reportSuccess: !req.headers.range});
-    const isMp3 = /mpeg|mp3/i.test(source.mimeType || '') || source.format === 'mp3';
-    const isDjay = req._bridgeClient ? req._bridgeClient === 'djay' : /djay/i.test(String(req.headers['user-agent'] || ''));
-    if (forceMp3 && (!isMp3 || isDjay)) return serveLocalFile(req, res, await ensureMp3(raw, source, cacheBucket), 'audio/mpeg');
-    const started = Date.now();
-    try { return await sendAudio(source, req, res, source.mimeType ? {contentType: source.mimeType} : {}); }
-    catch (error) { record('stream', 'failed', {started, audio: source, error}); throw error; }
+    if (forceMp3) {
+      const cached = currentMedia(mediaKey(raw, opts, 'djay'));
+      if (cached?.mediaName === 'stream.mp3' && (req.headers.range || req.method === 'HEAD' || cached.firstRead)) {
+        cached.firstRead = false;
+        if (!req.headers.range) record('cache_read', 'hit', {format: 'mp3', bytes: cached.bytes, sampleRate: cached.sampleRate});
+        return serveLocalFile(req, res, cached.file, 'audio/mpeg');
+      }
+    }
+    const isDjay = djayClient(req);
+    const dir = nodePath.join(mp3Root, gw.playbackCacheScope(opts.level, opts.allowLow));
+    ensureCacheDir(dir, 'mp3');
+    return withScSource(raw, opts, dir, async audio => {
+      if (forceMp3 && (audio.format !== 'mp3' || (isDjay && audio.sampleRate !== 44100))) {
+        const result = await prepareMp3(audio, dir, raw);
+        return serveLocalFile(req, res, result.file, 'audio/mpeg');
+      }
+      return serveLocalFile(req, res, audio.file, audio.mimeType);
+    });
   }
 
   function extractTrackRefs(value) {
@@ -796,7 +668,13 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
 
     const media = /^\/media\/(-?\d+)\/([a-z0-9_]+)$/.exec(path);
     if (media) {
-      return json(res, 200, {url: PARTNER_HOST + '/v2/tracks/' + media[1] + '/p/' + encodeURIComponent(primary) + (media[2] === 'hls' ? '/hls.m3u8' : '/stream.mp3')});
+      const prefix = PARTNER_HOST + '/v2/tracks/' + media[1] + '/p/' + encodeURIComponent(primary);
+      if (media[2] !== 'hls') return json(res, 200, {url: prefix + '/stream.mp3'});
+      if (!djayClient(req)) return json(res, 200, {url: prefix + '/hls.m3u8'});
+      const raw = rawId(media[1]);
+      if (await checkPlayable(raw)) return json(res, 403, {error: '曲目不可播放', code: 'playback_unavailable'});
+      const item = await prepareMedia(raw, playbackOpts(), 'djay', 'media');
+      return json(res, 200, {url: prefix + djayPath(item)});
     }
     if (/^\/tracks\/([^/]+)\/(?:play\/)?beacons(?:&ts=\d+)?$/.test(path)) {
       if (['POST', 'PUT', 'PATCH'].includes(req.method)) req.resume();
@@ -811,24 +689,35 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       if (await checkPlayable(raw)) return json(res, 403, {error: '曲目不可播放', code: 'playback_unavailable'});
       const ua = String(req.headers['user-agent'] || '');
       const isRekordbox = req._bridgeClient ? req._bridgeClient === 'rekordbox' : /rekordbox/i.test(ua);
-      const isDjay = req._bridgeClient ? req._bridgeClient === 'djay' : /djay/i.test(ua);
+      const isDjay = djayClient(req);
       const prefix = PARTNER_HOST + '/v2/tracks/' + numeric + '/p/' + encodeURIComponent(primary);
-      const streamUrl = prefix + '/stream.mp3', hlsUrl = prefix + (isDjay ? '/djay.m3u8' : '/hls.m3u8');
+      const streamUrl = prefix + '/stream.mp3';
       const beaconUrl = PARTNER_HOST + '/tracks/' + numeric + '/play/beacons';
       const beacons = {play: beaconUrl, pause: beaconUrl, stop: beaconUrl, checkpoint: beaconUrl};
       if (isRekordbox) return json(res, 200, {media: {http: streamUrl, hls: '', rtmp: '', http_hq: '', preview_mp3_128_url: streamUrl, hls_hq: '', hls_sq: ''}, beacons});
+      const opts = playbackOpts();
+      const prepared = isDjay ? await prepareMedia(raw, opts, 'djay', 'play') : null;
+      const hlsUrl = prefix + (prepared ? djayPath(prepared) : '/hls.m3u8');
+      const progressive = prepared && prepared.mediaName !== 'stream.mp3' ? '' : streamUrl;
       try {
         const sessionId = crypto.randomUUID();
         const trackObj = trackBody(await gw.runWithAccount(() => catalog.track(raw)));
-        const opts = playbackOpts();
-        if (isDjay) {
-          ensureMp3(raw, null, gw.playbackCacheScope(opts.level, opts.allowLow), opts).catch((error) => record('stream', 'failed', {error, format: 'mp3'}));
-        } else {
-          ensureHls(raw, opts).catch(error => record('stream', 'failed', {error, format: 'hls'}));
-        }
+        if (prepared) {
+          trackObj.hls_hq = trackObj.hls_sq = hlsUrl;
+          trackObj.stream_url = progressive;
+          const mp3 = prepared.mediaName === 'stream.mp3';
+          const duration = Math.round(prepared.duration * 1000);
+          trackObj.duration = trackObj.full_duration = duration;
+          if (!mp3) trackObj.media.transcodings = [trackObj.transcoding];
+          for (const variant of trackObj.media.transcodings) {
+            variant.duration = duration;
+            variant.format.mime_type = mp3 ? 'audio/mpeg' : 'audio/mp4';
+            variant.preset = (mp3 ? 'mp3_' : 'aac_') + Math.round(prepared.bitrate / 1000) + 'k';
+          }
+        } else prepareMedia(raw, opts, 'hls', 'play').catch(error => record('stream', 'failed', {error, format: 'hls'}));
         return json(res, 200, {
           track: trackObj,
-          media: {http: streamUrl, hls: hlsUrl, rtmp: '', http_hq: streamUrl, preview_mp3_128_url: streamUrl, hls_hq: hlsUrl, hls_sq: hlsUrl},
+          media: {http: progressive, hls: hlsUrl, rtmp: '', http_hq: progressive, preview_mp3_128_url: progressive, hls_hq: hlsUrl, hls_sq: hlsUrl},
           session_id: sessionId, play_session_id: sessionId, beacons,
         });
       } catch (error) {
@@ -837,28 +726,27 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       }
     }
 
-    const hlsPlaylist = /^\/tracks\/([^/]+)(?:\/p\/[^/]+)?\/(hls|djay)\.m3u8$/.exec(path);
+    const hlsPlaylist = /^\/tracks\/([^/]+)(?:\/p\/[^/]+)?\/(hls|djay|djay\.aac)\.m3u8$/.exec(path);
     if (hlsPlaylist) {
       const started = Date.now();
       const numeric = String(parseRef(hlsPlaylist[1]).id), raw = rawId(numeric);
-      const isDjay = hlsPlaylist[2] === 'djay' || /djay/i.test(String(req.headers['user-agent'] || ''));
+      const isDjay = hlsPlaylist[2] !== 'hls' || djayClient(req);
       if (await checkPlayable(raw)) return json(res, 403, {error: '曲目不可播放', code: 'playback_unavailable'});
       try {
         const opts = playbackOpts();
-        if (isDjay) {
-          const file = await ensureMp3(raw, null, gw.playbackCacheScope(opts.level, opts.allowLow), opts);
-          const info = readyMp3(file, false);
-          if (!info) throw Object.assign(new Error('MP3 缓存无效'), {code: 'INCOMPLETE_AUDIO'});
-          info.playlist ??= fs.promises.readFile(file).then(djayPlaylist).catch((error) => {
-            prepared.delete(file);
-            throw error;
-          });
-          const playlist = await info.playlist;
+        const info = await prepareMedia(raw, opts, isDjay ? 'djay' : 'hls');
+        // djay 按初始清单路径选解码器，已选定的 MP3 和 fMP4 路径不能互换。
+        if (isDjay && (hlsPlaylist[2] === 'djay.aac') !== (info.mediaName !== 'stream.mp3')) {
+          return json(res, 415, {code: 'unsupported_media_type', error: '音频格式已变化，请重新装载曲目'});
+        }
+        if (info.mediaName === 'stream.mp3') {
+          info.firstRead = true;
+          const playlist = info.playlist;
           record('playlist', 'ok', {started, format: 'mp3', bytes: info.bytes, sampleRate: info.sampleRate});
           res.writeHead(200, {'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store'});
           return res.end(playlist);
         }
-        const {playlist, mediaName} = await ensureHls(raw, opts);
+        const {playlist, mediaName} = info;
         const segAbs = PARTNER_HOST + '/v2/tracks/' + numeric + '/p/' + encodeURIComponent(primary) + '/' + mediaName;
         const body = fs.readFileSync(playlist, 'utf8')
           .split(/\r?\n/).filter((line) => !/^#EXT-X-PLAYLIST-TYPE:/i.test(line)).join('\n')
@@ -871,15 +759,12 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
         return res.end('hls unavailable');
       }
     }
-    const hlsSegment = /^\/tracks\/([^/]+)(?:\/segment|\/p\/[^/]+)\/(stream(?:-aac)?\.m4s|init\.mp4|seg\d+\.ts)$/.exec(path);
+    const hlsSegment = /^\/tracks\/([^/]+)(?:\/segment|\/p\/[^/]+)\/(stream(?:-aac|-djay)?\.m4s)$/.exec(path);
     if (hlsSegment) {
       const segId = String(rawId(parseRef(hlsSegment[1]).id)), opts = playbackOpts();
-      const levels = hlsSegment[2] === 'stream-aac.m4s' ? [opts.level] : [...new Set([opts.level, 'exhigh', 'standard'])];
-      const file = levels
-        .map((lvl) => nodePath.join(hlsRoot, gw.playbackCacheScope(lvl, opts.allowLow), segId, hlsSegment[2]))
-        .find((candidate) => fs.existsSync(candidate));
-      if (!file) { res.writeHead(404); return res.end(); }
-      return serveLocalFile(req, res, file, hlsSegment[2].endsWith('.ts') ? 'video/mp2t' : 'audio/mp4');
+      const item = currentMedia(mediaKey(segId, opts, hlsSegment[2] === 'stream-djay.m4s' ? 'djay' : 'hls'));
+      if (!item || hlsSegment[2] !== item.mediaName) { res.writeHead(404); return res.end(); }
+      return serveLocalFile(req, res, item.file, 'audio/mp4');
     }
 
     if (/\/search$/.test(path) || /^\/(?:catalog\/)?search\/(tracks|playlists|all)$/.test(path) || path === '/experiences/search') {

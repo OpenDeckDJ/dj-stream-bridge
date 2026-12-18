@@ -26,13 +26,13 @@ function createPlaybackDiagnostics(logPath, source) {
     recordDiagnostic(dir, event);
   }
 
-  function observeFfmpeg(output, start) {
+  function observeFfmpeg(output, start, action = 'transcode') {
     if (!dir) return start();
     const started = Date.now();
     let failed = false;
     const onError = (error) => {
       failed = true;
-      record('transcode', error.code === 'ENOENT' ? 'missing' : 'failed', {...output, started, error, syscall: 'spawn'});
+      record(action, error.code === 'ENOENT' ? 'missing' : 'failed', {...output, started, error, syscall: 'spawn'});
     };
     let ff;
     try { ff = start(); }
@@ -40,7 +40,7 @@ function createPlaybackDiagnostics(logPath, source) {
     ff.once('error', onError);
     // 启动失败也会收到 close，同一进程只记一次结果。
     ff.once('close', (exitCode) => {
-      if (!failed) record('transcode', exitCode === 0 ? 'ok' : 'failed', {...output, started, exitCode});
+      if (!failed) record(action, exitCode === 0 ? 'ok' : 'failed', {...output, started, exitCode});
     });
     return ff;
   }

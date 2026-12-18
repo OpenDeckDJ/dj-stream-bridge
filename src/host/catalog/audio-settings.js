@@ -65,6 +65,15 @@ function effectiveAllowLow(settings) {
   return s.allowLowBitrate || s.quality === 'standard' || process.env.BRIDGE_ALLOW_LOW_BITRATE === '1';
 }
 
+function assertBitrate(source, {minBitrate, allowLow} = {}) {
+  const min = Number(minBitrate ?? process.env.BRIDGE_MIN_BITRATE ?? 320000);
+  const relaxed = allowLow ?? process.env.BRIDGE_ALLOW_LOW_BITRATE === '1';
+  const bitrate = Number(source.bitrate || 0);
+  if (relaxed || source.lossless || (bitrate > 0 && bitrate >= min)) return;
+  throw Object.assign(new Error('音源只有 ' + Math.round(bitrate / 1000) + ' kbps，低于 ' + Math.round(min / 1000)
+    + ' kbps 下限'), {status: 403, code: 'PLAYBACK_LOW_BITRATE'});
+}
+
 function createAudioSettingsStore(file) {
   let cachedStamp = null;
   let cachedValue = {...DEFAULTS};
@@ -126,5 +135,6 @@ module.exports = {
   validateAudioPatch,
   effectiveLevel,
   effectiveAllowLow,
+  assertBitrate,
   createAudioSettingsStore,
 };

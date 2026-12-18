@@ -1,6 +1,7 @@
 'use strict';
 
-const {sendAudio} = require('./media');
+const {sendAudio, serveLocalFile} = require('./media');
+const {verifiedPlayback} = require('./audio-file');
 const {assertNoBody, assertQuery, pageWindow} = require('./read');
 const ids = require('./source-ids');
 const {createLoginFlowCoordinator} = require('../accounts/login-flows');
@@ -438,25 +439,27 @@ function createOnlineSource(options = {}) {
     const pbCtx = slotPolicy?.hasOverride && slotPolicy.playbackProfile
       ? {authenticated: true, account: {...slotPolicy.playbackProfile, provider: ctx.providerName}} : context;
     const settings = ctx.services?.audioSettings || audioSettings;
-    const source = await runAs(ctx, pbCtx, () => ctx.provider.resolvePlayback(parsed.rawTrackId, {
+    const offer = await runAs(ctx, pbCtx, () => ctx.provider.resolvePlayback(parsed.rawTrackId, {
       authenticated: isAuthenticated(pbCtx),
       level: settings.levelFor(),
       allowLow: settings.allowLow(),
     }));
-    if (revBefore) {
-      const retired = loginFlows.isRetired?.(ctx.providerName, revBefore), after = await loadAccount(ctx);
-      if (retired || !isAuthenticated(after) || loginFlows.currentAccount(ctx.providerName) !== revBefore || accountRevisionFor(ctx, after) !== revBefore) {
-        fail(401, 'login_required', '请先登录当前曲库');
+    return verifiedPlayback(offer, settings, async (source, audioFile) => {
+      if (revBefore) {
+        const retired = loginFlows.isRetired?.(ctx.providerName, revBefore), after = await loadAccount(ctx);
+        if (retired || !isAuthenticated(after) || loginFlows.currentAccount(ctx.providerName) !== revBefore || accountRevisionFor(ctx, after) !== revBefore) {
+          fail(401, 'login_required', '请先登录当前曲库');
+        }
       }
-    }
-    let media;
-    try { media = new URL(source?.url || ''); } catch { fail(403, 'playback_unavailable', '当前曲目不可播放'); }
-    if (media.protocol !== 'http:' && media.protocol !== 'https:') fail(403, 'playback_unavailable', '当前曲目不可播放');
-    const record = ctx.playback.create({
-      client: ctx.client, slot: ctx.slot, bindingId: ids.bindingId(ctx.slot, ctx.providerName),
-      rawTrackId: parsed.rawTrackId, providerName: ctx.providerName, accountRevision: revBefore, source,
+      let media;
+      try { media = new URL(source?.url || ''); } catch { fail(403, 'playback_unavailable', '当前曲目不可播放'); }
+      if (media.protocol !== 'http:' && media.protocol !== 'https:') fail(403, 'playback_unavailable', '当前曲目不可播放');
+      const record = ctx.playback.create({
+        client: ctx.client, slot: ctx.slot, bindingId: ids.bindingId(ctx.slot, ctx.providerName),
+        rawTrackId: parsed.rawTrackId, providerName: ctx.providerName, accountRevision: revBefore, source, audioFile,
+      });
+      ctx.json(200, {url: 'http://127.0.0.1:' + ctx.req.socket.localPort + '/v1/audio/' + record.id, mimeType: typeof source.mimeType === 'string' && source.mimeType ? source.mimeType : null});
     });
-    ctx.json(200, {url: 'http://127.0.0.1:' + ctx.req.socket.localPort + '/v1/audio/' + record.id, mimeType: typeof source.mimeType === 'string' && source.mimeType ? source.mimeType : null});
   }
 
   const ROUTES = {'/unbind': unbind, '/session': session, '/login': login, '/logout': logout, '/folders': folders, '/folders/items': folderItems, '/stream-url': streamUrl};
@@ -492,9 +495,12 @@ function createOnlineSource(options = {}) {
       }
       const range = req.headers.range || '-';
       try {
-        const options = client === 'virtualdj' && record.source.mimeType === 'audio/flac'
-          ? {contentType: 'audio/flac', ...mediaOptions} : mediaOptions;
-        await sendAudio(record.source, req, res, options);
+        if (record.audioFile) await serveLocalFile(req, res, record.audioFile, record.source.mimeType);
+        else {
+          const options = client === 'virtualdj' && record.source.mimeType === 'audio/flac'
+            ? {contentType: 'audio/flac', ...mediaOptions} : mediaOptions;
+          await sendAudio(record.source, req, res, options);
+        }
         console.error('playback ' + record.id + ' complete ' + res.statusCode + ' ' + range);
       } catch (e) {
         const cause = e?.mediaCause;
