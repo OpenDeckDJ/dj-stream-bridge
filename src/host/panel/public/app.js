@@ -373,13 +373,14 @@ function nextTask(client) {
       kind: 'rescan', label: '端口被占用', heading: '另一个程序正在使用端口 ' + state.gateway.port,
       text: '请先关闭占用端口的程序，再重新检查连接。', cta: '重新检查',
     };
-  } else if (!gatewayOn() || state.refreshNeeded) {
+  } else if (!gatewayOn() || state.refreshNeeded || state.gateway.needsRefresh) {
+    const refresh = state.refreshNeeded || state.gateway.needsRefresh;
     return {
       kind: state.startError ? 'retry' : 'start',
-      label: state.startError ? '连接失败' : state.refreshNeeded ? '需要刷新' : '等待连接',
-      heading: state.startError ? '曲库连接失败' : state.refreshNeeded ? '曲库已更改，请刷新连接' : '连接在线曲库',
+      label: state.startError ? '连接失败' : refresh ? '需要刷新' : '等待连接',
+      heading: state.startError ? '曲库连接失败' : refresh ? '曲库已更改，请刷新连接' : '连接在线曲库',
       text: state.startError || '音乐桥会临时修改本机的 hosts 文件，并监听 443 端口。停止网关或退出音乐桥后，hosts 会恢复原状。',
-      cta: state.startError ? '重新连接' : state.refreshNeeded ? '刷新连接' : '连接曲库',
+      cta: state.startError ? '重新连接' : refresh ? '刷新连接' : '连接曲库',
     };
   }
   const protectedPlugin = isNative(client) && state.plan.pluginState === 'protected';
@@ -595,13 +596,15 @@ function renderWizard() {
 
 
 async function saveSlots(client, slots, slotAccounts) {
-  const previousDomains = gatewayOn() ? state.gateway.domains : [];
+  const previousDomains = gatewayOn() ? (state.gateway.activeDomains || state.gateway.domains) : [];
   await api('/panel/v1/clients/' + client.client + '/slots', {
     method: 'PUT', body: {slots, slotAccounts, expectedRevision: state.data.revision},
   });
   state.dirty = false;
   await sync({scan: true, start: !isNative(client) && Object.values(slots).some(Boolean)});
-  if (previousDomains?.length && gatewayOn() && previousDomains.join() !== state.gateway.domains.join()) {
+  if (typeof state.gateway.needsRefresh === 'boolean') {
+    state.refreshNeeded = state.gateway.needsRefresh;
+  } else if (previousDomains?.length && gatewayOn() && previousDomains.join() !== state.gateway.domains.join()) {
     state.refreshNeeded = true;
   }
 }
@@ -1231,7 +1234,7 @@ function gatewayOptions() {
     muted('VirtualDJ 插件直接连接本机曲库，无需启动网关或安装证书。'),
     gw.needsGateway || gw.running ? muted('其他 DJ 软件通过网关连接曲库，需要使用本机的 443 端口和根证书。网关会临时修改 hosts 文件，停止网关或退出音乐桥后会自动还原。') : null,
     el('p', {}, ['本机曲库服务（17650） · ' + (state.scan.catalogRunning ? '运行中' : '待检查')]),
-    el('p', {}, ['曲库网关（443） · ' + (gatewayOn() ? '运行中' : gw.external ? '端口被占用' : gw.needsGateway ? '未启动' : '未使用')]),
+    el('p', {}, ['曲库网关（443） · ' + (gatewayOn() ? (state.refreshNeeded || gw.needsRefresh ? '需刷新连接' : '运行中') : gw.external ? '端口被占用' : gw.needsGateway ? '未启动' : '未使用')]),
     gw.needsGateway ? el('p', {}, ['本机证书 · ' + (state.plan.certTrusted ? '已受信任' : '待验证')]) : null,
     state.startError ? el('p', {class: 'warn'}, [state.startError]) : null,
     gw.domains?.length ? more('查看网关使用的域名', [muted(gw.domains.join('、'))]) : null,

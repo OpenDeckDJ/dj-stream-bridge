@@ -1069,3 +1069,236 @@ test('自动启动只使用就绪的已保存配置，按域名授权，失败�
   assert.ok(events.some((e) => e.action === 'gateway_auto_start' && e.code === 'PORT_IN_USE'));
   assert.doesNotMatch(JSON.stringify(events), /library\.example|other\.example/);
 });
+
+test('运行中新增曲库域名时自动启动会重新确认并刷新网关，且更新自检状态与桌面日志', async (t) => {
+  const root = tempDir();
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  t.mock.method(os, 'platform', () => 'darwin');
+  t.mock.method(os, 'homedir', () => root);
+  const desktop = path.join(root, 'Desktop');
+  const stateDir = path.join(root, 'state');
+  fs.mkdirSync(desktop);
+
+  let running = false, starts = 0;
+  let plannedDomains = ['api-partners.soundcloud.com', 'api.soundcloud.com', 'secure.soundcloud.com'];
+  let activeDomains = [];
+  const gwStatus = () => ({
+    supported: true,
+    needsGateway: plannedDomains.length > 0,
+    managedByPanel: running,
+    hostsManaged: running,
+    running,
+    external: false,
+    port: 443,
+    domains: [...plannedDomains],
+    activeDomains: [...activeDomains],
+    needsRefresh: running && activeDomains.join(',') !== plannedDomains.join(','),
+  });
+  const panel = await openPanel({
+    stateDir,
+    networkPlan: () => ({needsHosts: true, needsCert: true, interceptDomains: [...plannedDomains]}),
+    bindings: {
+      snapshot: () => ({revision: 1, clients: [{client: 'serato', slots: [{slot: 'one', providerId: 'blue'}, {slot: 'two', providerId: 'blue'}]}]}),
+      providers: () => [{id: 'blue'}],
+    },
+    accounts: {list: () => [{providerId: 'blue', signedIn: true}]},
+    integration: {
+      inspect: async () => ({
+        clients: [{clientId: 'serato', displayName: 'Serato DJ Pro', version: '4,0,10,213', installCount: 1, running: true}],
+        certificate: {status: 'pass', systemTrusted: true},
+      }),
+      health: async () => ({
+        checks: [
+          {id: 'catalog', status: 'pass'},
+          {id: 'entry', status: running ? 'pass' : 'pending'},
+          {id: 'certificate', status: 'pass'},
+        ],
+      }),
+    },
+    gateway: {
+      status: async () => gwStatus(),
+      async start({requireTrusted} = {}) {
+        assert.equal(requireTrusted, true);
+        starts++;
+        running = true;
+        activeDomains = [...plannedDomains];
+        return {status: 'pass', started: true, gateway: gwStatus()};
+      },
+      async stop() {
+        running = false;
+        activeDomains = [];
+        return {status: 'pass', stopped: true, gateway: gwStatus()};
+      },
+    },
+  });
+  t.after(() => panel.close());
+  const session = await sessionFor(panel);
+  const post = async (route, body = {}) => (await request(panel.port, {
+    method: 'POST', path: '/panel/v1/' + route, headers: writeHeaders(panel, session), body: JSON.stringify(body),
+  })).json;
+
+  await post('discovery/scan', {select: ['serato']});
+  const ask1 = await post('gateway/start', {automatic: true});
+  assert.deepEqual(ask1.data.confirmationDomains, plannedDomains);
+  const started1 = await post('gateway/start', {automatic: true, consent: plannedDomains});
+  assert.equal(started1.data.gateway.running, true);
+  assert.equal(starts, 1);
+
+  // Add TIDAL domains while gateway is already running: must NOT short-circuit as already=true
+  plannedDomains = ['api-partners.soundcloud.com', 'api.soundcloud.com', 'api.tidal.com', 'auth.tidal.com', 'login.tidal.com', 'secure.soundcloud.com'];
+  const ask2 = await post('gateway/start', {automatic: true});
+  assert.equal(ask2.data.status, 'skipped');
+  assert.deepEqual(ask2.data.confirmationDomains, plannedDomains);
+  assert.equal(starts, 1);
+
+  const started2 = await post('gateway/start', {automatic: true, consent: plannedDomains});
+  assert.equal(started2.data.gateway.running, true);
+  assert.equal(started2.data.gateway.needsRefresh, false);
+  assert.deepEqual(started2.data.gateway.activeDomains, plannedDomains);
+  assert.equal(starts, 2);
+
+  // Desktop log reflects updated entry=pass, normalized Serato version, and gateway state without leaking domain names
+  const exported = await post('diagnostics/desktop');
+  assert.equal(exported.ok, true);
+  const log = fs.readFileSync(path.join(desktop, exported.data.fileName), 'utf8');
+  assert.match(log, /serato\s+version=4\.0\.10\.213\s+installCount=1\s+running=true/);
+  assert.match(log, /检查时间（UTC）\s+\d{4}-\d\d-\d\dT/);
+  assert.match(log, /entry\s+pass/);
+  assert.match(log, /【当前网关状态】[\s\S]*running=true\s+hostsManaged=true\s+needsRefresh=false\s+activeDomains=6\s+plannedDomains=6/);
+  assert.doesNotMatch(log, /tidal\.com|soundcloud\.com/i);
+});
+
+test('Windows Serato 安装过滤、Pro/Lite 优先选择与逗号版本号规范化', () => {
+  const {isInstallerExecutable, collectWindowsRegistryCandidates} = require('../../src/host/system/installed-clients');
+  const {normalizeAppVersion, summarizeClientEntries, extractManagedDomains} = require('../../src/host/system/integration');
+
+  const proExe = 'C:\\Program Files\\Serato\\Serato DJ Pro\\Serato DJ Pro.exe';
+  const proQt = 'C:\\Program Files\\Serato\\Serato DJ Pro\\QtWebEngineProcess.exe';
+  const liteExe = 'C:\\Program Files\\Serato\\Serato DJ Lite\\Serato DJ Lite.exe';
+  const pkgCache = 'C:\\ProgramData\\Package Cache\\{e0b68c96-aaf0-47a6-91fa-e67205e0196b}\\Serato DJ Pro.exe';
+
+  assert.equal(isInstallerExecutable(pkgCache), true);
+  assert.equal(isInstallerExecutable('C:\\Custom\\Serato DJ Pro.exe', {bundleCache: 'C:\\Custom\\Serato DJ Pro.exe'}), true);
+  assert.equal(isInstallerExecutable('C:\\Custom\\Serato DJ Pro.exe', {uninstall: '"C:\\Custom\\Serato DJ Pro.exe" /uninstall'}), true);
+  assert.equal(isInstallerExecutable(proExe), false);
+
+  const regCandidates = collectWindowsRegistryCandidates([
+    {name: 'Serato DJ Pro', dir: '', icon: pkgCache, uninstall: `"${pkgCache}" /uninstall`, bundleCache: pkgCache},
+    {name: 'Serato DJ Lite Drivers', dir: 'C:\\Program Files\\Serato\\Drivers', icon: ''},
+    {name: 'Serato DJ Lite Models', dir: 'C:\\Program Files\\Serato\\Models', icon: ''},
+    {name: 'Serato DJ Pro', dir: 'D:\\DJ\\Serato DJ Pro', icon: ''},
+  ], ['serato']);
+  assert.equal(regCandidates.some(([, file]) => file.includes('Package Cache')), false);
+  assert.equal(regCandidates.some(([, file]) => file.includes('Drivers') || file.includes('Models')), false);
+  assert.equal(regCandidates.some(([, file]) => file === 'D:\\DJ\\Serato DJ Pro\\Serato DJ Pro.exe'), true);
+
+  assert.equal(normalizeAppVersion('4,0,10,213'), '4.0.10.213');
+  assert.equal(normalizeAppVersion('5, 2, 0, 646'), '5.2.0.646');
+  assert.equal(normalizeAppVersion('7.2.14.0323'), '7.2.14.0323');
+
+  const versions = {
+    [proExe]: '4,0,10,213',
+    [liteExe]: '5,2,0,646',
+    [pkgCache]: '4.0.10.213',
+  };
+
+  // Pro only + Package Cache + QtWebEngineProcess -> installCount=1, Pro
+  const proOnly = summarizeClientEntries(
+    [{profile: 'serato', file: proExe}, {profile: 'serato', file: proQt}, {profile: 'serato', file: pkgCache}],
+    {versions, runningSet: new Set()},
+  )[0];
+  assert.equal(proOnly.installCount, 1);
+  assert.equal(proOnly.installationId, proExe);
+  assert.equal(proOnly.displayName, 'Serato DJ Pro');
+  assert.equal(proOnly.edition, 'pro');
+  assert.equal(proOnly.version, '4.0.10.213');
+
+  // Lite only -> displayName=Serato DJ Lite
+  const liteOnly = summarizeClientEntries(
+    [{profile: 'serato', file: liteExe}],
+    {versions, runningSet: new Set()},
+  )[0];
+  assert.equal(liteOnly.installCount, 1);
+  assert.equal(liteOnly.displayName, 'Serato DJ Lite');
+  assert.equal(liteOnly.edition, 'lite');
+  assert.equal(liteOnly.version, '5.2.0.646');
+
+  // Both installed, Pro running -> picks Pro (even though Lite has higher version number 5.2 > 4.0)
+  const bothProRunning = summarizeClientEntries(
+    [{profile: 'serato', file: proExe}, {profile: 'serato', file: liteExe}],
+    {versions, runningSet: new Set([proExe.toLowerCase()])},
+  )[0];
+  assert.equal(bothProRunning.installCount, 2);
+  assert.equal(bothProRunning.installationId, proExe);
+  assert.equal(bothProRunning.displayName, 'Serato DJ Pro');
+  assert.equal(bothProRunning.edition, 'pro');
+  assert.equal(bothProRunning.version, '4.0.10.213');
+  assert.equal(bothProRunning.running, true);
+
+  // Both installed, Lite running -> picks Lite
+  const bothLiteRunning = summarizeClientEntries(
+    [{profile: 'serato', file: proExe}, {profile: 'serato', file: liteExe}],
+    {versions, runningSet: new Set([liteExe.toLowerCase()])},
+  )[0];
+  assert.equal(bothLiteRunning.installCount, 2);
+  assert.equal(bothLiteRunning.installationId, liteExe);
+  assert.equal(bothLiteRunning.displayName, 'Serato DJ Lite');
+  assert.equal(bothLiteRunning.edition, 'lite');
+  assert.equal(bothLiteRunning.version, '5.2.0.646');
+  assert.equal(bothLiteRunning.running, true);
+
+  // Both installed, neither running -> deterministic preference for Pro over Lite
+  const bothIdle = summarizeClientEntries(
+    [{profile: 'serato', file: liteExe}, {profile: 'serato', file: proExe}],
+    {versions, runningSet: new Set()},
+  )[0];
+  assert.equal(bothIdle.installationId, proExe);
+  assert.equal(bothIdle.edition, 'pro');
+  assert.equal(bothIdle.running, false);
+
+  // Managed domain extraction parses IPv4-only and dual-stack entries cleanly
+  const sid = '56df6351-0a9a-4c66-9395-121a74cbb085';
+  const marker = [
+    sid,
+    `127.0.0.1 api.tidal.com # dj-music-bridge ${sid}`,
+    `::1 api.tidal.com # dj-music-bridge ${sid}`,
+    `127.0.0.1 secure.soundcloud.com # dj-music-bridge ${sid}`,
+  ].join('\n');
+  assert.deepEqual(extractManagedDomains(marker, sid), ['api.tidal.com', 'secure.soundcloud.com']);
+});
+
+test('Windows hosts 写入支持在 IPv6 不可用时仅写 IPv4，并可精确回滚', async (t) => {
+  const {applyWindowsHosts, extractManagedDomains} = require('../../src/host/system/integration');
+  const {rollbackContents} = require('../../src/bridge/system/rollback-hosts');
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const hostsFile = path.join(dir, 'hosts');
+  const markerFile = path.join(dir, 'hosts-session.txt');
+  const original = '127.0.0.1 localhost\r\n';
+  fs.writeFileSync(hostsFile, original);
+
+  const session = await applyWindowsHosts(hostsFile, markerFile, ['api.tidal.com', 'secure.soundcloud.com'], {includeIpv6: false});
+  const written = fs.readFileSync(hostsFile, 'utf8');
+  assert.ok(written.includes(`127.0.0.1 api.tidal.com # dj-music-bridge ${session}`));
+  assert.equal(written.includes('::1 api.tidal.com'), false);
+  assert.deepEqual(extractManagedDomains(fs.readFileSync(markerFile, 'utf8'), session), ['api.tidal.com', 'secure.soundcloud.com']);
+
+  const rolled = rollbackContents(fs.readFileSync(hostsFile), fs.readFileSync(markerFile));
+  assert.equal(rolled.removed, 2);
+  assert.equal(rolled.contents.toString('utf8'), original);
+
+  // Original file without trailing newline restores byte-for-byte, and preserves lines added after our block
+  const noEolOriginal = Buffer.from('\ufeff# 测试\r\n127.0.0.1 localhost', 'utf8');
+  fs.writeFileSync(hostsFile, noEolOriginal);
+  await applyWindowsHosts(hostsFile, markerFile, ['api.tidal.com'], {includeIpv6: false});
+  const rolledNoEol = rollbackContents(fs.readFileSync(hostsFile), fs.readFileSync(markerFile));
+  assert.equal(rolledNoEol.removed, 1);
+  assert.deepEqual(rolledNoEol.contents, noEolOriginal);
+  // Idempotent second rollback keeps bytes intact
+  assert.deepEqual(rollbackContents(rolledNoEol.contents, fs.readFileSync(markerFile)), {removed: 0, contents: noEolOriginal});
+  // If user appended a line after our block during the session, keep separator between original last line and user line
+  const withUserTail = Buffer.concat([fs.readFileSync(hostsFile), Buffer.from('127.0.0.1 user.local\r\n', 'utf8')]);
+  const rolledWithTail = rollbackContents(withUserTail, fs.readFileSync(markerFile));
+  assert.equal(rolledWithTail.removed, 1);
+  assert.deepEqual(rolledWithTail.contents, Buffer.from('\ufeff# 测试\r\n127.0.0.1 localhost\r\n127.0.0.1 user.local\r\n', 'utf8'));
+});

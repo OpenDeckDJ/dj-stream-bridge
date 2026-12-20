@@ -217,12 +217,28 @@ function createPanelServer(options = {}) {
   }
 
   async function checkHealth() {
-    lastHealth = await integration.health({selectedClients: selected, networkPlan: networkPlan()});
+    const result = await integration.health({selectedClients: selected, networkPlan: networkPlan()});
+    lastHealth = {...result, checkedAt: new Date().toISOString()};
     const check = lastHealth.checks.find((item) => item.id === 'certificate');
     if (check && check.status !== 'skipped') {
       lastCert = {...lastCert, status: check.status, systemTrusted: check.status === 'pass'};
     }
     return lastHealth;
+  }
+
+  function syncEntryHealth(state) {
+    if (!Array.isArray(lastHealth?.checks)) return;
+    const needsHosts = networkPlan().needsHosts !== false;
+    const entry = !needsHosts
+      ? {id: 'entry', status: 'skipped', reason: '所选曲库无需使用网关。'}
+      : state?.running
+        ? {id: 'entry', status: 'pass'}
+        : {id: 'entry', status: 'pending', reason: '启动网关后，音乐桥才会监听 443 端口。'};
+    lastHealth = {
+      ...lastHealth,
+      checkedAt: new Date().toISOString(),
+      checks: lastHealth.checks.map((item) => (item?.id === 'entry' ? entry : item)),
+    };
   }
 
   // A saved account for an unrelated or removed plugin cannot complete setup.
@@ -241,7 +257,13 @@ function createPanelServer(options = {}) {
     if (startError && !retry) throw startError;
     const current = await gateway.status();
     if (!current.supported || !current.needsGateway) return skip;
-    if (current.running && current.managedByPanel && current.hostsManaged) return {status: 'pass', already: true, gateway: current};
+    const domains = networkPlan().interceptDomains;
+    const activeDomains = Array.isArray(current.activeDomains) ? current.activeDomains : null;
+    const needsRefresh = current.needsRefresh === true
+      || (activeDomains !== null && activeDomains.join(',') !== domains.join(','));
+    if (current.running && current.managedByPanel && current.hostsManaged && !needsRefresh) {
+      return {status: 'pass', already: true, gateway: current};
+    }
     const health = await checkHealth();
     if (!lastCert?.systemTrusted) return {...skip, setup: '请在首页选择 DJ 软件，按提示验证证书。'};
     if (health.checks.some((c) => c.status === 'fail') || !health.checks.some((c) => c.id === 'catalog' && c.status === 'pass')) {
@@ -251,7 +273,6 @@ function createPanelServer(options = {}) {
     }
     if (current.external) throw Object.assign(new Error('端口 ' + current.port + ' 已被占用，请先关闭正在使用它的程序。'), {status: 409, code: 'PORT_IN_USE'});
     if (stopped || !configuredSlot()) return skip;
-    const domains = networkPlan().interceptDomains;
     const scope = JSON.stringify(domains);
     // Only reuse consent for the exact set of domains shown to the local user.
     if (JSON.stringify(preferences.gatewayDomains) !== scope) {
@@ -272,6 +293,7 @@ function createPanelServer(options = {}) {
       if (!state.running || !state.managedByPanel || !state.hostsManaged) {
         throw Object.assign(new Error('曲库网关启动失败，请到「设置与帮助 → 自检与日志」里点「开始自检」。'), {status: 503, code: 'GATEWAY_START_FAILED'});
       }
+      syncEntryHealth(state);
       return {...started, gateway: state};
     })();
     try { return await startJob; }
@@ -282,7 +304,9 @@ function createPanelServer(options = {}) {
   async function stopBridge() {
     stopped = true;
     if (startJob) await Promise.allSettled([startJob]);
-    return gateway.stop();
+    const result = await gateway.stop();
+    syncEntryHealth(result?.gateway || {running: false});
+    return result;
   }
 
   function send(res, status, payload, extra) {
@@ -676,9 +700,10 @@ function createPanelServer(options = {}) {
         return fail(res, 500, 'DESKTOP_READ_FAILED', '无法读取程序日志，请检查程序数据目录的读取权限后重试', true, error);
       }
       try {
+        const currentGateway = await gateway.status().catch(() => null);
         const result = await writeDesktopLog({
           audio: audioSettings.get(), clients: discovered, selected, health: lastHealth,
-          certificate: lastCert, plugin: lastPlugin, events: history,
+          certificate: lastCert, plugin: lastPlugin, gateway: currentGateway, events: history,
         });
         recordPanel(res);
         return ok(res, result);

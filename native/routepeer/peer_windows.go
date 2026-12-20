@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"syscall"
@@ -13,37 +12,41 @@ var (
 	imageName = syscall.NewLazyDLL("kernel32.dll").NewProc("QueryFullProcessImageNameW")
 )
 
-// MIB_TCPTABLE_OWNER_PID contains a DWORD count followed by six-DWORD IPv4 rows.
-// Addresses and the first two bytes of each port are in network byte order.
-func clientPID(client, listener uint16) (uint32, error) {
-	const afInet, tableOwnerPIDConnections, rowSize = 2, 4, 24
-	const loopback = 0x7f000001
+func extendedTcpTable(af uint32) ([]byte, error) {
+	const tableOwnerPIDConnections = 4
 	var size uint32
 	var buf []byte
 	var ptr uintptr
 	for {
-		rc, _, _ := tcpTable.Call(ptr, uintptr(unsafe.Pointer(&size)), 0, afInet, tableOwnerPIDConnections, 0)
+		rc, _, _ := tcpTable.Call(ptr, uintptr(unsafe.Pointer(&size)), 0, uintptr(af), tableOwnerPIDConnections, 0)
 		if rc == 0 {
-			break
+			if size == 0 || len(buf) == 0 {
+				return nil, nil
+			}
+			return buf[:size], nil
 		}
 		if syscall.Errno(rc) != syscall.ERROR_INSUFFICIENT_BUFFER {
-			return 0, fmt.Errorf("GetExtendedTcpTable: %w", syscall.Errno(rc))
+			return nil, fmt.Errorf("GetExtendedTcpTable(af=%d): %w", af, syscall.Errno(rc))
 		}
 		buf = make([]byte, size)
 		ptr = uintptr(unsafe.Pointer(&buf[0]))
 	}
-	count := binary.LittleEndian.Uint32(buf)
-	for i := uint32(0); i < count; i++ {
-		row := buf[4+i*rowSize:]
-		const established, closeWait = 5, 8
-		state := binary.LittleEndian.Uint32(row)
-		if state < established || state > closeWait {
-			continue
+}
+
+func clientPID(client, listener uint16) (uint32, error) {
+	const afInet, afInet6 = 2, 23
+	var firstErr error
+	if buf, err := extendedTcpTable(afInet); err != nil {
+		firstErr = err
+	} else if pid, ok := findIPv4LoopbackPID(buf, client, listener); ok {
+		return pid, nil
+	}
+	if buf, err := extendedTcpTable(afInet6); err == nil {
+		if pid, ok := findIPv6LoopbackPID(buf, client, listener); ok {
+			return pid, nil
 		}
-		if binary.BigEndian.Uint16(row[8:]) == client && binary.BigEndian.Uint16(row[16:]) == listener &&
-			binary.BigEndian.Uint32(row[4:]) == loopback && binary.BigEndian.Uint32(row[12:]) == loopback {
-			return binary.LittleEndian.Uint32(row[20:]), nil
-		}
+	} else if firstErr != nil {
+		return 0, firstErr
 	}
 	return 0, errors.New("client socket owner unavailable")
 }

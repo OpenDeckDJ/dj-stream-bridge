@@ -200,7 +200,10 @@ function createBindingStore({file, prepare, resolvePaths = resolveBindingPaths, 
   function arm() {
     if (closed || watcher) return;
     const before = stamp();
-    watcher = fs.watch(path.dirname(file), () => { if (!closed && stamp() !== lastStamp) schedule(); });
+    // Resolve Windows 8.3 short paths (e.g. ADMINI~1) before fs.watch to avoid libuv fs-event.c assertion.
+    let watchDir = path.dirname(file);
+    try { watchDir = fs.realpathSync.native(watchDir); } catch {}
+    watcher = fs.watch(watchDir, () => { if (!closed && stamp() !== lastStamp) schedule(); });
     watcher.on('error', fail);
     watcher.unref?.();
     if ((lastStamp != null && stamp() !== lastStamp) || stamp() !== before) schedule();

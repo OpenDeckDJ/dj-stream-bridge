@@ -64,6 +64,11 @@ function createGatewayController({root, stateDir, sharedDir, cliPath, host, serv
     const listening = activePort > 0 ? await integration.isPortListening(activePort) : Boolean(inProcess);
     const managedByPanel = Boolean(inProcess || record);
     const running = Boolean(inProcess || (record && listening));
+    const activeDomains = inProcess
+      ? [...inProcess.domains].sort()
+      : (running && managedByPanel && hosts.managed && typeof integration.readManagedDomains === 'function'
+        ? await integration.readManagedDomains() : []);
+    const needsRefresh = Boolean(running && managedByPanel && (!hosts.managed || activeDomains.join(',') !== domains.join(',')));
     return {
       supported: true,
       running,
@@ -74,6 +79,8 @@ function createGatewayController({root, stateDir, sharedDir, cliPath, host, serv
       port: activePort,
       hostsManaged: hosts.managed === true,
       domains,
+      activeDomains,
+      needsRefresh,
       needsGateway: domains.length > 0,
       reason: !domains.length ? '请先在首页选择 DJ 软件并连接曲库。' : null,
     };
@@ -127,14 +134,14 @@ function createGatewayController({root, stateDir, sharedDir, cliPath, host, serv
     if (!domains.length) {
       return {status: 'skipped', code: 'NO_DOMAINS', message: '当前曲库无需启动网关。请在首页查看各软件的连接状态。', gateway: await status()};
     }
-    await integration.ensureMaterials({domains});
+    const materials = await integration.ensureMaterials({domains});
     let cert = await integration.verifyCert();
     if (!cert.systemTrusted && !requireTrusted) cert = await integration.installCert({domains});
     if (!cert.systemTrusted) throw Object.assign(new Error('本地根证书尚未通过系统信任，请先完成证书安装'), {status: 422, code: 'CERT_NOT_TRUSTED'});
 
     const current = await status();
     if (current.running && current.managedByPanel) {
-      const sameDomains = current.hostsManaged && inProcess && inProcess.domains.join(',') === domains.join(',');
+      const sameDomains = current.hostsManaged && !current.needsRefresh && !materials?.certUpdated;
       if (sameDomains) return {status: 'pass', already: true, gateway: current};
       await stop();
     } else if (current.external) {
@@ -193,7 +200,7 @@ function createGatewayController({root, stateDir, sharedDir, cliPath, host, serv
         entry.listen(entryPort, '127.0.0.1', () => { entry.removeListener('error', reject); resolve(); });
       });
       v6 = await attachIpv6(entry, integration.paths.serverKey, integration.paths.serverCert);
-      inProcess = {entry, v6, peer, port: entry.address().port, domains: [...domains]};
+      inProcess = {entry, v6, peer, port: entry.address().port, domains: [...domains].sort()};
       return {status: 'pass', started: true, gateway: await status()};
     } catch (error) {
       try { entry.close(); } catch {}

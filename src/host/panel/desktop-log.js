@@ -28,7 +28,14 @@ async function desktopDirectory() {
 
 const fields = (data) => Object.entries(data).map(([key, value]) => key + '=' + value).join('  ');
 
-function formatLog(at, {audio, clients, selected, health, certificate, plugin, events}) {
+function safeVersion(value) {
+  if (typeof value !== 'string') return '未知';
+  const trimmed = value.trim();
+  const normalized = /^\d+(?:\s*,\s*\d+){1,3}$/.test(trimmed) ? trimmed.replace(/\s*,\s*/g, '.') : trimmed;
+  return /^\d{1,5}(\.\d{1,6}){0,3}$/.test(normalized) ? normalized : '未知';
+}
+
+function formatLog(at, {audio, clients, selected, health, certificate, plugin, gateway, events}) {
   const lines = [
     'DJ Music Bridge 程序日志  v' + version,
     '导出时间（UTC）  ' + at,
@@ -39,18 +46,30 @@ function formatLog(at, {audio, clients, selected, health, certificate, plugin, e
   const known = clients.filter((c) => profiles.has(c.clientId));
   if (!known.length) lines.push('暂无扫描结果');
   for (const c of known) {
-    const version = typeof c.version === 'string' && /^\d{1,5}(\.\d{1,6}){0,3}$/.test(c.version) ? c.version : '未知';
     lines.push(c.clientId + '  ' + fields({
-      version, installCount: c.installCount, running: c.running, selected: selected.includes(c.clientId),
+      version: safeVersion(c.version), installCount: c.installCount, running: c.running, selected: selected.includes(c.clientId),
       pluginState: PLUGIN_STATES.has(c.pluginState) ? c.pluginState : 'unknown',
     }));
   }
   lines.push('', '【最近一次自检】');
+  if (typeof health?.checkedAt === 'string' && /^\d{4}-\d\d-\d\dT[\d:.]+Z$/.test(health.checkedAt)) {
+    lines.push('检查时间（UTC）  ' + health.checkedAt);
+  }
   const checks = (health?.checks || []).filter((c) => CHECKS.has(c.id) && STATES.has(c.status));
   if (!checks.length) lines.push('暂无自检结果');
   for (const check of checks) lines.push(check.id + '  ' + check.status);
   if (STATES.has(certificate?.status)) lines.push('证书最近核验  ' + certificate.status);
   if (PLUGIN_STATES.has(plugin?.state)) lines.push('VirtualDJ 插件  ' + plugin.state);
+  if (gateway && typeof gateway === 'object' && typeof gateway.running === 'boolean') {
+    const gwFields = {
+      running: gateway.running,
+      hostsManaged: Boolean(gateway.hostsManaged),
+      needsRefresh: Boolean(gateway.needsRefresh),
+      activeDomains: Array.isArray(gateway.activeDomains) ? gateway.activeDomains.length : 0,
+      plannedDomains: Array.isArray(gateway.domains) ? gateway.domains.length : 0,
+    };
+    lines.push('', '【当前网关状态】', fields(gwFields));
+  }
 
   lines.push('', '【近期操作与播放事件（UTC）】');
   if (!events.length) lines.push('暂无记录');

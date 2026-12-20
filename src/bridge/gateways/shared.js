@@ -228,6 +228,8 @@ function createFileLogger(logPath, envVar) {
 function appLabelForRedirect(redirect) {
   if (/^rekordboxdj:/i.test(redirect)) return 'rekordbox';
   if (/^seratodjpro:/i.test(redirect)) return 'Serato DJ Pro';
+  if (/^seratodjlite:/i.test(redirect)) return 'Serato DJ Lite';
+  if (/^seratodj:/i.test(redirect)) return 'Serato DJ';
   if (/^(?:algoriddim[-a-z0-9]*|djay[-a-z0-9]*):/i.test(redirect)) return 'djay Pro';
   if (/^virtualdj:/i.test(redirect)) return 'VirtualDJ';
   return 'DJ 软件';

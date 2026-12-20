@@ -7,12 +7,66 @@ const {execFileSync} = require('node:child_process');
 
 const discoverable = ['djay', 'serato', 'rekordbox', 'virtualdj'];
 
+function normalizeWinPath(value) {
+  return String(value || '').replace(/^"|"$/g, '').trim().replace(/\//g, '\\').toLowerCase();
+}
+
+function extractExeFromCommand(cmd) {
+  const text = String(cmd || '').trim();
+  if (!text) return '';
+  const quoted = /^"([^"]+\.exe)"/i.exec(text);
+  if (quoted) return quoted[1];
+  const bare = /^([^\s]+\.exe)\b/i.exec(text);
+  return bare ? bare[1] : '';
+}
+
+function isInstallerExecutable(file, record = null) {
+  const norm = normalizeWinPath(file);
+  if (!norm || !norm.endsWith('.exe')) return true;
+  if (/\\package cache\\|\\windows\\installer\\|\\appdata\\local\\temp\\/i.test(norm)) return true;
+  const base = norm.split('\\').pop() || '';
+  if (/^(?:unins\d*|uninstall|setup|install|bootstrapper|msiexec)/i.test(base) || /(?:unins\d*|uninstall|installer|setup)\.exe$/i.test(base)) {
+    return true;
+  }
+  if (record && typeof record === 'object') {
+    const bundle = normalizeWinPath(record.bundleCache);
+    if (bundle && norm === bundle) return true;
+    const uninst = normalizeWinPath(extractExeFromCommand(record.uninstall));
+    if (uninst && norm === uninst) return true;
+  }
+  return false;
+}
+
+function collectWindowsRegistryCandidates(records, requested = discoverable) {
+  const out = [];
+  for (const rec of Array.isArray(records) ? records : []) {
+    const name = String(rec?.name || '');
+    const dir = String(rec?.dir || '').replace(/^"|"$/g, '').trim();
+    const icon = String(rec?.icon || '').replace(/,-?\d+\s*$/, '').replace(/^"|"$/g, '').trim();
+    if (requested.includes('serato') && /serato\s*dj/i.test(name) && !/\b(?:drivers?|models?)\b/i.test(name)) {
+      if (/\.exe$/i.test(icon) && !isInstallerExecutable(icon, rec)) out.push(['serato', icon]);
+      if (dir) {
+        out.push(['serato', path.win32.join(dir, 'Serato DJ Pro.exe')]);
+        out.push(['serato', path.win32.join(dir, 'Serato DJ Lite.exe')]);
+      }
+    } else if (requested.includes('rekordbox') && /rekordbox/i.test(name)) {
+      if (/\.exe$/i.test(icon) && !isInstallerExecutable(icon, rec)) out.push(['rekordbox', icon]);
+      if (dir) out.push(['rekordbox', path.win32.join(dir, 'rekordbox.exe')]);
+    } else if (requested.includes('virtualdj') && /virtualdj/i.test(name)) {
+      if (/\.exe$/i.test(icon) && !isInstallerExecutable(icon, rec)) out.push(['virtualdj', icon]);
+      if (dir) out.push(['virtualdj', path.win32.join(dir, 'virtualdj.exe')]);
+    }
+  }
+  return out;
+}
+
 function installedClients(requested = discoverable) {
   const entries = [];
   function add(profile, file) {
     if (!fs.statSync(file, {throwIfNoEntry: false})?.isFile()) return false;
     const resolved = fs.realpathSync.native(file);
-    if (!entries.some(entry => entry.profile === profile && entry.file === resolved)) {
+    const sameFile = (a, b) => (process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b);
+    if (!entries.some(entry => entry.profile === profile && sameFile(entry.file, resolved))) {
       entries.push({profile, file: resolved});
     }
     return true;
@@ -99,7 +153,13 @@ function installedClients(requested = discoverable) {
         )
         $items = @(foreach ($k in $keys) {
           Get-ItemProperty $k | Where-Object { $_.DisplayName -match 'Serato DJ|rekordbox|VirtualDJ' } | ForEach-Object {
-            @{ name = [string]$_.DisplayName; dir = [string]$_.InstallLocation; icon = [string]$_.DisplayIcon }
+            @{
+              name = [string]$_.DisplayName
+              dir = [string]$_.InstallLocation
+              icon = [string]$_.DisplayIcon
+              uninstall = [string]$_.UninstallString
+              bundleCache = [string]$_.BundleCachePath
+            }
           }
         })
         ConvertTo-Json -InputObject $items -Compress`;
@@ -107,23 +167,9 @@ function installedClients(requested = discoverable) {
         const raw = execFileSync(ps, ['-NoProfile', '-NonInteractive', '-Command', regScript], {windowsHide: true, timeout: 5000, encoding: 'utf8'});
         const parsed = raw.trim() ? JSON.parse(raw) : [];
         const records = Array.isArray(parsed) ? parsed : [parsed];
-        for (const rec of records) {
-          const name = String(rec?.name || '');
-          const dir = String(rec?.dir || '').replace(/^"|"$/g, '').trim();
-          const icon = String(rec?.icon || '').replace(/,-?\d+\s*$/, '').replace(/^"|"$/g, '').trim();
-          if (requested.includes('serato') && /serato\s*dj/i.test(name)) {
-            if (/\.exe$/i.test(icon)) addSeratoExe(icon);
-            if (dir) {
-              addSeratoExe(path.join(dir, 'Serato DJ Pro.exe'));
-              addSeratoExe(path.join(dir, 'Serato DJ Lite.exe'));
-            }
-          } else if (requested.includes('rekordbox') && /rekordbox/i.test(name)) {
-            if (/\.exe$/i.test(icon)) add('rekordbox', icon);
-            if (dir) add('rekordbox', path.join(dir, 'rekordbox.exe'));
-          } else if (requested.includes('virtualdj') && /virtualdj/i.test(name)) {
-            if (/\.exe$/i.test(icon)) add('virtualdj', icon);
-            if (dir) add('virtualdj', path.join(dir, 'virtualdj.exe'));
-          }
+        for (const [profile, candidate] of collectWindowsRegistryCandidates(records, requested)) {
+          if (profile === 'serato') addSeratoExe(candidate);
+          else add(profile, candidate);
         }
       } catch { /* Registry lookup is best-effort alongside default install paths */ }
     }
@@ -174,4 +220,4 @@ function resolveRegistrations(args) {
   return pairs.flat();
 }
 
-module.exports = {installedClients, resolveRegistrations};
+module.exports = {installedClients, resolveRegistrations, isInstallerExecutable, collectWindowsRegistryCandidates};

@@ -47,6 +47,8 @@ function createPeerResolver(helper) {
   let child = null;
   let buffer = '';
   let closed = false;
+  let daemonReplied = false;
+  let daemonUnsupported = false;
   const pending = [];
 
   function failAll(error) {
@@ -57,8 +59,16 @@ function createPeerResolver(helper) {
     }
   }
 
+  function retryAllOneShot() {
+    while (pending.length) {
+      const item = pending.shift();
+      clearTimeout(item.timer);
+      oneShot(item.remotePort, item.localPort).then(item.resolve, item.reject);
+    }
+  }
+
   function ensureDaemon() {
-    if (closed) return null;
+    if (closed || daemonUnsupported) return null;
     if (child && !child.killed && child.exitCode === null && child.stdin.writable) return child;
     const proc = spawn(helper, ['--daemon'], {stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true});
     child = proc;
@@ -76,6 +86,7 @@ function createPeerResolver(helper) {
         clearTimeout(item.timer);
         try {
           const parsed = JSON.parse(line);
+          daemonReplied = true;
           if (parsed && typeof parsed.path === 'string' && parsed.path) item.resolve(pathKey(parsed.path));
           else item.reject(new Error((parsed && parsed.error) || 'client socket owner unavailable'));
         } catch (err) {
@@ -87,6 +98,11 @@ function createPeerResolver(helper) {
     proc.stdin.on('error', () => {});
     const onStop = (err) => {
       if (child === proc) child = null;
+      if (!closed && !daemonReplied) {
+        daemonUnsupported = true;
+        retryAllOneShot();
+        return;
+      }
       failAll(err || new Error('peer helper exited'));
     };
     proc.once('error', onStop);
@@ -105,6 +121,8 @@ function createPeerResolver(helper) {
     if (!proc) return oneShot(remotePort, localPort);
     return new Promise((resolve, reject) => {
       const entry = {
+        remotePort,
+        localPort,
         resolve,
         reject,
         timer: setTimeout(() => {

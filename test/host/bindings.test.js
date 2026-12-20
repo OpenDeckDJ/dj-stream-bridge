@@ -110,10 +110,20 @@ test('A04 非法路径和非法插件名时配置失败', () => {
 
 test('A05 同一真实可执行文件重复登记时配置失败', async (t) => {
   const root = directory(t);
-  const left = path.join(root, 'left');
-  const right = path.join(root, 'right');
-  fs.symlinkSync(process.execPath, left);
-  fs.symlinkSync(process.execPath, right);
+  let left, right;
+  if (process.platform === 'win32') {
+    const leftDir = path.join(root, 'left-dir');
+    const rightDir = path.join(root, 'right-dir');
+    fs.symlinkSync(path.dirname(process.execPath), leftDir, 'junction');
+    fs.symlinkSync(path.dirname(process.execPath), rightDir, 'junction');
+    left = path.join(leftDir, path.basename(process.execPath));
+    right = path.join(rightDir, path.basename(process.execPath));
+  } else {
+    left = path.join(root, 'left');
+    right = path.join(root, 'right');
+    fs.symlinkSync(process.execPath, left);
+    fs.symlinkSync(process.execPath, right);
+  }
   const file = write(root, [
     {client: 'djay', executable: left, slots: {one: 'amber'}},
     {client: 'serato', executable: right, slots: {one: 'blue'}},

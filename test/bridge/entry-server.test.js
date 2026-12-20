@@ -109,6 +109,7 @@ test('client detection helpers identify Serato, djay, rekordbox, VirtualDJ and p
   assert.equal(detectClientFromRequest({headers: {host: 'secure.soundcloud.com', 'user-agent': ''}, url: '/oauth/token'}), 'serato');
   assert.equal(detectClientFromRequest({headers: {host: 'api.tidal.com', 'user-agent': ''}, url: '/v1/me'}), null);
   assert.equal(detectClientFromRequest({headers: {host: 'login.tidal.com', 'user-agent': 'Mozilla/5.0'}, url: '/authorize?client_id=0HFiQe7aBoPqOzTxVedh8TAX2c84Pmmn'}), 'serato');
+  assert.equal(detectClientFromRequest({headers: {host: 'secure.soundcloud.com', 'user-agent': 'Mozilla/5.0'}, url: '/authorize?redirect_uri=seratodjlite://soundcloud'}), 'serato');
   assert.equal(detectClientFromRequest({headers: {'user-agent': 'djay Pro/6.0'}, url: '/v1/me'}), 'djay');
   assert.equal(detectClientFromRequest({headers: {host: 'login.tidal.com', 'user-agent': 'Mozilla/5.0 AppleWebKit/605.1.15'}, url: '/authorize?redirect_uri=djay-mac-2://tidal-oauth-callback&client_id=nnLgaNMrZEK4o7kR'}), 'djay');
   assert.equal(detectClientFromRequest({headers: {host: 'login.tidal.com', 'user-agent': 'Mozilla/5.0'}, url: '/authorize?client_id=nnLgaNMrZEK4o7kR'}), 'djay');

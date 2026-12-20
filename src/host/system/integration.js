@@ -25,10 +25,69 @@ const pluginDir = () => (process.platform === 'win32'
 const inside = (file, root) => { const t = path.resolve(file), b = path.resolve(root); return t === b || t.startsWith(b + path.sep); };
 const fingerprintOf = (pem) => new crypto.X509Certificate(pem).fingerprint256;
 const bundleRootOf = (exe) => (/^(.+?\.app)\/Contents\/MacOS\//i.exec(String(exe || '')) || [])[1] || null;
-const isHelperBinary = (file) => /QtWebEngineProcess/i.test(String(file || ''));
+const isHelperBinary = (file) => /QtWebEngineProcess|[\\/]Package Cache[\\/]|[\\/]Windows[\\/]Installer[\\/]/i.test(String(file || ''));
 const certResult = (filesPresent, authorizationError = null, status = 'fail') => ({
   status, filesPresent, chainTrusted: false, systemTrusted: false, fingerprint: null, authorizationError,
 });
+
+function normalizeAppVersion(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (/^\d+(?:\s*,\s*\d+){1,3}$/.test(trimmed)) return trimmed.replace(/\s*,\s*/g, '.');
+  return trimmed;
+}
+
+function clientEdition(profile, file) {
+  if (profile === 'virtualdj') return 'unknown';
+  if (profile !== 'serato') return null;
+  const text = String(file || '');
+  if (/serato\s*dj\s*pro/i.test(text)) return 'pro';
+  if (/serato\s*dj\s*lite/i.test(text)) return 'lite';
+  return null;
+}
+
+function clientDisplayName(profile, edition) {
+  if (profile === 'serato') {
+    if (edition === 'lite') return 'Serato DJ Lite';
+    if (edition === 'pro') return 'Serato DJ Pro';
+  }
+  return DISPLAY_NAMES[profile] || profile;
+}
+
+function summarizeClientEntries(entries, runtimeInfo, pluginStateOf = () => 'not_tested') {
+  const versionsMap = runtimeInfo && typeof runtimeInfo === 'object' ? runtimeInfo.versions : null;
+  const runningSet = runtimeInfo && typeof runtimeInfo === 'object' ? runtimeInfo.runningSet : null;
+  const psOutput = typeof runtimeInfo === 'string' ? runtimeInfo : (runtimeInfo?.psOutput || '');
+  const groups = new Map();
+  for (const entry of entries || []) {
+    if (!entry?.profile || isHelperBinary(entry.file)) continue;
+    if (!groups.has(entry.profile)) groups.set(entry.profile, []);
+    const rawVersion = versionsMap ? (versionsMap[entry.file] || null) : readAppVersion(entry.file);
+    groups.get(entry.profile).push({
+      file: entry.file,
+      edition: clientEdition(entry.profile, entry.file),
+      version: normalizeAppVersion(rawVersion),
+      running: runningSet ? Boolean(entry.file && runningSet.has(entry.file.toLowerCase())) : Boolean(psOutput && entry.file && psOutput.includes(entry.file)),
+    });
+  }
+  const editionRank = (profile, edition) => (profile === 'serato' ? (edition === 'pro' ? 2 : edition === 'lite' ? 1 : 0) : 0);
+  return [...groups.entries()].map(([profile, list]) => {
+    list.sort((a, b) => (Number(b.running) - Number(a.running))
+      || (editionRank(profile, b.edition) - editionRank(profile, a.edition))
+      || compareVersions(a.version, b.version)
+      || String(a.file).localeCompare(String(b.file)));
+    const primary = list[0];
+    return {
+      clientId: profile, installationId: primary.file, displayName: clientDisplayName(profile, primary.edition),
+      version: primary.version || null, versions: [...new Set(list.map((i) => i.version).filter(Boolean))],
+      installCount: list.length, architecture: process.arch, running: list.some((i) => i.running),
+      edition: primary.edition,
+      pluginState: profile === 'virtualdj' ? pluginStateOf() : 'not_tested',
+      availableModes: profile === 'virtualdj' ? ['native', 'managed'] : ['managed'],
+    };
+  });
+}
 
 function hashTree(target) {
   if (!fs.existsSync(target)) return null;
@@ -102,6 +161,12 @@ const parseDomains = (list, envValue) => [...new Set([
   ...(Array.isArray(list) ? list : []), ...String(envValue || '').split(/[,\s]+/),
 ].map((i) => String(i || '').trim().toLowerCase()).filter((i) => /^[a-z0-9.-]+$/.test(i)))];
 
+async function runWinElevatedPowerShell(psScript, timeout = 180000) {
+  const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+  const elevate = `$p = Start-Process -FilePath '${winPs().replace(/'/g, "''")}' -Verb RunAs -PassThru -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','${encoded}'; if ($p.ExitCode -ne 0) { exit $p.ExitCode }`;
+  await execFileAsync(winPs(), ['-NoProfile', '-NonInteractive', '-Command', elevate], {windowsHide: true, timeout});
+}
+
 async function replaceWindowsFile(staged, target) {
   const bytes = await fsp.readFile(staged);
   try {
@@ -119,21 +184,56 @@ async function replaceWindowsFile(staged, target) {
     '[IO.File]::WriteAllBytes($t,[IO.File]::ReadAllBytes($s))',
     'ipconfig /flushdns | Out-Null',
   ].join('; ');
-  const encoded = Buffer.from(writeCmd, 'utf16le').toString('base64');
-  const elevate = `$p = Start-Process -FilePath '${winPs().replace(/'/g, "''")}' -Verb RunAs -PassThru -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','${encoded}'; if ($p.ExitCode -ne 0) { exit $p.ExitCode }`;
-  await execFileAsync(winPs(), ['-NoProfile', '-NonInteractive', '-Command', elevate], {windowsHide: true, timeout: 180000});
+  await runWinElevatedPowerShell(writeCmd, 180000);
 }
 
-async function applyWindowsHosts(hostsFile, markerFile, domains) {
+function isIpv6LoopbackUsable(timeoutMs = 350) {
+  return new Promise((resolve) => {
+    const server = net.createServer((sock) => sock.end());
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      try { server.close(() => resolve(ok)); } catch { resolve(ok); }
+    };
+    server.once('error', () => finish(false));
+    server.listen(0, '::1', () => {
+      const sock = net.createConnection({host: '::1', port: server.address().port});
+      sock.setTimeout(timeoutMs, () => { sock.destroy(); finish(false); });
+      sock.once('connect', () => { sock.end(); finish(true); });
+      sock.once('error', () => { sock.destroy(); finish(false); });
+    });
+  });
+}
+
+function extractManagedDomains(text, session) {
+  const hosts = new Set();
+  const marker = session ? '# dj-music-bridge ' + session : '# dj-music-bridge ';
+  for (const raw of String(text || '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || !line.includes(marker)) continue;
+    const m = /^(?:127\.0\.0\.1|::1)\s+([a-z0-9.-]+)\s+# dj-music-bridge\s+([0-9a-f-]+)$/i.exec(line);
+    if (!m) continue;
+    if (session && m[2].toLowerCase() !== String(session).toLowerCase()) continue;
+    hosts.add(m[1].toLowerCase());
+  }
+  return [...hosts].sort();
+}
+
+async function applyWindowsHosts(hostsFile, markerFile, domains, {includeIpv6} = {}) {
   const session = crypto.randomUUID();
-  const lines = domains.flatMap((h) => [`127.0.0.1 ${h} # dj-music-bridge ${session}`, `::1 ${h} # dj-music-bridge ${session}`]);
+  const useIpv6 = typeof includeIpv6 === 'boolean' ? includeIpv6 : await isIpv6LoopbackUsable();
+  const lines = domains.flatMap((h) => (useIpv6
+    ? [`127.0.0.1 ${h} # dj-music-bridge ${session}`, `::1 ${h} # dj-music-bridge ${session}`]
+    : [`127.0.0.1 ${h} # dj-music-bridge ${session}`]));
   const target = fs.existsSync(hostsFile) ? fs.realpathSync(hostsFile) : hostsFile;
   const original = fs.existsSync(target) ? await fsp.readFile(target) : Buffer.alloc(0);
   const eol = original.includes(Buffer.from('\r\n')) || original.length === 0 ? '\r\n' : '\n';
   const lead = original.length > 0 && original[original.length - 1] !== 0x0a ? eol : '';
+  const leadMarker = lead === '\r\n' ? ['# lead=crlf'] : lead === '\n' ? ['# lead=lf'] : [];
   const next = Buffer.concat([original, Buffer.from(lead + lines.join(eol) + eol, 'latin1')]);
   await fsp.mkdir(path.dirname(markerFile), {recursive: true});
-  await fsp.writeFile(markerFile, [session, ...lines].join('\n') + '\n', {mode: 0o600});
+  await fsp.writeFile(markerFile, [session, ...leadMarker, ...lines].join('\n') + '\n', {mode: 0o600});
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-hosts-')), staged = path.join(dir, 'hosts');
   try {
     await fsp.writeFile(staged, next, {mode: 0o644});
@@ -150,8 +250,8 @@ async function applyWindowsHosts(hostsFile, markerFile, domains) {
   } finally { fs.rmSync(dir, {recursive: true, force: true}); }
 }
 
-const listenState = (port) => new Promise((resolve) => {
-  const sock = net.createConnection({host: '127.0.0.1', port});
+const probePortHost = (host, port) => new Promise((resolve) => {
+  const sock = net.createConnection({host, port});
   let settled = false;
   const done = (state) => {
     if (settled) return;
@@ -163,6 +263,13 @@ const listenState = (port) => new Promise((resolve) => {
   sock.once('connect', () => done('listen'));
   sock.once('error', (e) => done(e.code === 'ECONNREFUSED' ? 'closed' : e.code === 'EACCES' ? 'restricted' : 'unknown'));
 });
+
+async function listenState(port) {
+  const v4 = await probePortHost('127.0.0.1', port);
+  if (v4 === 'listen') return 'listen';
+  const v6 = await probePortHost('::1', port);
+  return v6 === 'listen' ? 'listen' : v4;
+}
 
 function probeTls({cert, key, ca, servername = 'localhost'}) {
   return new Promise((resolve) => {
@@ -222,31 +329,7 @@ function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve
   }
 
   function summarizeClients(entries, runtimeInfo) {
-    const versionsMap = runtimeInfo && typeof runtimeInfo === 'object' ? runtimeInfo.versions : null;
-    const runningSet = runtimeInfo && typeof runtimeInfo === 'object' ? runtimeInfo.runningSet : null;
-    const psOutput = typeof runtimeInfo === 'string' ? runtimeInfo : (runtimeInfo?.psOutput || '');
-    const groups = new Map();
-    for (const entry of entries || []) {
-      if (!entry?.profile || isHelperBinary(entry.file)) continue;
-      if (!groups.has(entry.profile)) groups.set(entry.profile, []);
-      groups.get(entry.profile).push({
-        file: entry.file,
-        version: versionsMap ? (versionsMap[entry.file] || null) : readAppVersion(entry.file),
-        running: runningSet ? Boolean(entry.file && runningSet.has(entry.file.toLowerCase())) : Boolean(psOutput && entry.file && psOutput.includes(entry.file)),
-      });
-    }
-    return [...groups.entries()].map(([profile, list]) => {
-      list.sort((a, b) => compareVersions(a.version, b.version));
-      const primary = list[0];
-      return {
-        clientId: profile, installationId: primary.file, displayName: DISPLAY_NAMES[profile] || profile,
-        version: primary.version || null, versions: [...new Set(list.map((i) => i.version).filter(Boolean))],
-        installCount: list.length, architecture: process.arch, running: list.some((i) => i.running),
-        edition: profile === 'virtualdj' ? 'unknown' : null,
-        pluginState: profile === 'virtualdj' ? pluginStatus().state : 'not_tested',
-        availableModes: profile === 'virtualdj' ? ['native', 'managed'] : ['managed'],
-      };
-    });
+    return summarizeClientEntries(entries, runtimeInfo, () => pluginStatus().state);
   }
 
   async function systemCaPem() {
@@ -274,12 +357,18 @@ function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve
     try {
       const tp = new crypto.X509Certificate(caBuf).fingerprint.replace(/:/g, '').toUpperCase();
       const cmd = "$ErrorActionPreference='SilentlyContinue'; $tp=$env:DJ_CA_TP; "
-        + "$hit=@(Get-ChildItem Cert:\\CurrentUser\\Root,Cert:\\LocalMachine\\Root | Where-Object { $_.Thumbprint -eq $tp }); "
-        + "if($hit.Count -gt 0){'TRUSTED'}else{'UNTRUSTED'}";
+        + "$lm=@(Get-ChildItem Cert:\\LocalMachine\\Root | Where-Object { $_.Thumbprint -eq $tp }); "
+        + "if($lm.Count -gt 0){'MACHINE'}else{"
+        + "$cu=@(Get-ChildItem Cert:\\CurrentUser\\Root | Where-Object { $_.Thumbprint -eq $tp }); "
+        + "if($cu.Count -gt 0){'USER_ONLY'}else{'UNTRUSTED'}}";
       const {stdout} = await execFileAsync(winPs(), ['-NoProfile', '-NonInteractive', '-Command', cmd],
         {env: {...process.env, DJ_CA_TP: tp}, windowsHide: true, timeout: 8000});
-      const ok = String(stdout || '').trim() === 'TRUSTED';
-      return {trusted: ok, error: ok ? null : 'Windows 根证书存储中未找到此证书'};
+      const state = String(stdout || '').trim();
+      if (state === 'MACHINE') return {trusted: true, error: null};
+      if (state === 'USER_ONLY') {
+        return {trusted: false, error: '证书仅安装在当前用户存储中。请重新点击验证，将其安装到本机根证书存储以兼容 Serato 等桌面软件。'};
+      }
+      return {trusted: false, error: 'Windows 本机根证书存储中未找到此证书'};
     } catch (e) {
       return {trusted: false, error: e.message || 'Windows 证书信任验证失败'};
     }
@@ -339,6 +428,18 @@ function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve
     return {managed: Boolean(session && hostsHasSession), session, hostsHasSession};
   }
 
+  async function readManagedDomains() {
+    const info = await readHosts();
+    if (!info.managed || !info.session) return [];
+    try {
+      const markerDomains = extractManagedDomains(fs.readFileSync(paths.hostsMarker, 'utf8'), info.session);
+      if (markerDomains.length) return markerDomains;
+    } catch {}
+    try {
+      return extractManagedDomains(fs.readFileSync(paths.hostsFile, 'utf8'), info.session);
+    } catch { return []; }
+  }
+
   async function trustCommand(certPath) {
     if (process.platform === 'darwin') {
       const loginKeychain = path.join(homeDir, 'Library', 'Keychains', 'login.keychain-db');
@@ -358,7 +459,27 @@ function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve
         throw e;
       }
     }
-    if (process.platform === 'win32') return execFileAsync('certutil', ['-user', '-addstore', 'Root', certPath], {windowsHide: true, timeout: 180000});
+    if (process.platform === 'win32') {
+      try {
+        return await execFileAsync('certutil', ['-addstore', 'Root', certPath], {windowsHide: true, timeout: 180000});
+      } catch {}
+      const escapedCert = certPath.replace(/'/g, "''");
+      const psCmd = [
+        "$ErrorActionPreference='Stop'",
+        `$c='${escapedCert}'`,
+        '& certutil.exe -addstore Root $c | Out-Null',
+        'if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }',
+      ].join('; ');
+      try {
+        return await runWinElevatedPowerShell(psCmd, 180000);
+      } catch (e) {
+        const msg = String(e.stderr || e.message || '');
+        if (/canceled|cancelled|1223|取消|拒绝|EACCES|EPERM|Unauthorized/i.test(msg)) {
+          throw Object.assign(new Error('证书授权未完成。请在 Windows 管理员权限弹窗（UAC）中点击「是」确认。'), {status: 422, code: 'CERT_AUTH_DENIED'});
+        }
+        throw e;
+      }
+    }
     throw Object.assign(new Error('当前系统不支持安装此根证书。'), {code: 'UNSUPPORTED'});
   }
 
@@ -381,8 +502,24 @@ function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve
       return;
     }
     if (process.platform === 'win32') {
-      const sha1 = new crypto.X509Certificate(fs.readFileSync(certPath)).fingerprint.replace(/:/g, '');
-      return execFileAsync('certutil', ['-user', '-delstore', 'Root', sha1], {windowsHide: true, timeout: 180000});
+      const sha1 = new crypto.X509Certificate(fs.readFileSync(certPath)).fingerprint.replace(/:/g, '').toUpperCase();
+      await execFileAsync('certutil', ['-user', '-delstore', 'Root', sha1], {windowsHide: true, timeout: 60000}).catch(() => {});
+      const checkCmd = "$ErrorActionPreference='SilentlyContinue'; $tp=$env:DJ_CA_TP; "
+        + "if(@(Get-ChildItem Cert:\\LocalMachine\\Root | Where-Object { $_.Thumbprint -eq $tp }).Count -gt 0){'YES'}else{'NO'}";
+      const hasMachine = await execFileAsync(winPs(), ['-NoProfile', '-NonInteractive', '-Command', checkCmd],
+        {env: {...process.env, DJ_CA_TP: sha1}, windowsHide: true, timeout: 8000}).then((r) => String(r.stdout || '').trim() === 'YES', () => true);
+      if (!hasMachine) return;
+      try {
+        await execFileAsync('certutil', ['-delstore', 'Root', sha1], {windowsHide: true, timeout: 60000});
+        return;
+      } catch {}
+      const psCmd = [
+        "$ErrorActionPreference='Stop'",
+        `$tp='${sha1}'`,
+        '& certutil.exe -delstore Root $tp | Out-Null',
+        'if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }',
+      ].join('; ');
+      await runWinElevatedPowerShell(psCmd, 180000);
     }
   }
 
@@ -490,6 +627,7 @@ function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve
     const existing = !newCA && fs.existsSync(paths.serverCert) && fs.existsSync(paths.serverKey)
       ? new crypto.X509Certificate(await fsp.readFile(paths.serverCert)).subjectAltName : '';
     const names = existing.split(', ').filter((n) => n.startsWith('DNS:')).sort();
+    let certUpdated = false;
     if (names.join(',') !== dnsNames.map((n) => 'DNS:' + n).join(',')) {
       const srv = generateServerCert({
         caCertPem: await fsp.readFile(paths.caCert, 'utf8'), caKeyPem: await fsp.readFile(paths.caKey, 'utf8'),
@@ -497,8 +635,9 @@ function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve
       });
       await fsp.writeFile(paths.serverCert, srv.certPem, {mode: 0o644});
       await fsp.writeFile(paths.serverKey, srv.keyPem, {mode: 0o600});
+      certUpdated = true;
     }
-    return extra.length ? {status: 'pass'} : NO_DOMAINS;
+    return extra.length ? {status: 'pass', certUpdated} : NO_DOMAINS;
   }
 
   async function installCert(options) {
@@ -609,7 +748,7 @@ function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve
   const isPortListening = async (port) => (await listenState(port)) === 'listen';
   return {
     inspect, ensureMaterials, verifyCert, installCert, installVirtualDJPlugin, uninstallVirtualDJPlugin,
-    startManagedHosts, stopManagedHosts, readHosts, isPortListening, health,
+    startManagedHosts, stopManagedHosts, readHosts, readManagedDomains, isPortListening, health,
     paths: {
       caCert: paths.caCert, serverCert: paths.serverCert, serverKey: paths.serverKey,
       hostsScript: paths.hostsScript, hostsFile: paths.hostsFile, hostsMarker: paths.hostsMarker,
@@ -617,4 +756,11 @@ function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve
   };
 }
 
-module.exports = {createPlatformIntegration};
+module.exports = {
+  createPlatformIntegration,
+  normalizeAppVersion,
+  summarizeClientEntries,
+  isIpv6LoopbackUsable,
+  applyWindowsHosts,
+  extractManagedDomains,
+};

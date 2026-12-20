@@ -29,7 +29,7 @@ const hostAllowed = (host, registry = defaultRegistry, bindings) =>
 function clientFromOAuthParams(redirect, clientId) {
   const redir = String(redirect || '');
   if (/^rekordboxdj:/i.test(redir)) return 'rekordbox';
-  if (/^seratodjpro:/i.test(redir)) return 'serato';
+  if (/^seratodj(?:pro|lite)?:/i.test(redir)) return 'serato';
   if (/^(?:algoriddim[-a-z0-9]*|djay[-a-z0-9]*):/i.test(redir)) return 'djay';
   if (/^virtualdj:/i.test(redir)) return 'virtualdj';
   const cid = String(clientId || '');

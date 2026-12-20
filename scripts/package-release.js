@@ -298,7 +298,7 @@ function writeWinEmergencyRestore(dest) {
     'echo.',
     'set /p REMOVE_CA=是否同时移除本机根证书（完全卸载输入 y，仅还原网络直接回车）[y/N]：',
     'if /I "%REMOVE_CA%"=="y" (',
-    '  powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-ChildItem Cert:\\CurrentUser\\Root | Where-Object { $_.Subject -like \'*dj-music-bridge-local-ca*\' } | ForEach-Object { Remove-Item $_.PSPath -Force; Write-Host (\'已移除本机根证书：\' + $_.Thumbprint) }"',
+    '  powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-ChildItem Cert:\\LocalMachine\\Root,Cert:\\CurrentUser\\Root -ErrorAction SilentlyContinue | Where-Object { $_.Subject -like \'*dj-music-bridge-local-ca*\' } | ForEach-Object { Remove-Item $_.PSPath -Force -ErrorAction SilentlyContinue; Write-Host (\'已移除本机根证书：\' + $_.Thumbprint) }"',
     ')',
     'echo.',
     'echo 全部完成！',

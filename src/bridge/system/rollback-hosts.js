@@ -8,19 +8,35 @@ const {execFileSync} = require('node:child_process');
 // edited comments and all bytes unrelated to the current receipt.
 function rollbackContents(current, receipt) {
   const rows = current.toString('latin1').match(/[^\n]*\n|[^\n]+$/g) || [];
-  const [session, ...entries] = receipt.toString('latin1').split(/\r?\n/);
-  const lines = new Set(entries.filter(Boolean));
+  const [session, ...rawEntries] = receipt.toString('latin1').split(/\r?\n/);
+  const entries = rawEntries.filter(Boolean);
+  let lead = '';
+  if (entries[0] === '# lead=crlf' || entries[0] === '# lead=lf') {
+    lead = entries.shift() === '# lead=crlf' ? '\r\n' : '\n';
+  }
+  const lines = new Set(entries);
   if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(session) ||
       ![...lines].every(line => /^(127\.0\.0\.1|::1) [a-z0-9.-]+ # dj-music-bridge [0-9a-f-]+$/.test(line) &&
         line.endsWith(' ' + session))) {
     throw new Error('hosts 写入记录格式有误，已保留原文件');
   }
   let removed = 0;
-  const keep = rows.filter(row => {
-    if (!lines.delete(row.replace(/\r?\n$/, ''))) return true;
-    removed++;
-    return false;
-  });
+  let lastRemovedIdx = -1;
+  let lastKeptIdx = -1;
+  const keep = [];
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i];
+    if (lines.delete(row.replace(/\r?\n$/, ''))) {
+      removed++;
+      lastRemovedIdx = i;
+    } else {
+      keep.push(row);
+      lastKeptIdx = i;
+    }
+  }
+  if (removed > 0 && lead && keep.length > 0 && lastKeptIdx < lastRemovedIdx && keep[keep.length - 1].endsWith(lead)) {
+    keep[keep.length - 1] = keep[keep.length - 1].slice(0, -lead.length);
+  }
   return {removed, contents: Buffer.from(keep.join(''), 'latin1')};
 }
 
