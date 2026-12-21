@@ -7,6 +7,7 @@ const path = require('node:path');
 const {execFileSync} = require('node:child_process');
 const {peerBinary} = require('../native/routepeer/location');
 const {writeIcons} = require('../native/launcher/icon');
+const {writeWinResourceSyso} = require('../native/launcher/winres');
 
 const NODE_LTS_VERSION = 'v22.14.0';
 const root = path.resolve(__dirname, '..');
@@ -352,42 +353,25 @@ function writeGuide(dest) {
   fs.writeFileSync(dest, isWin ? ('\uFEFF' + lines.join('\r\n') + '\r\n') : (lines.join('\n') + '\n'));
 }
 
-function compileWinResourceSyso(buildDir) {
-  // Prefer windres (MSYS2/MinGW/Strawberry) or MSVC rc.exe + cvtres.exe
-  const windresCandidates = [
-    'windres',
-    'C:\\msys64\\mingw64\\bin\\windres.exe',
-    'C:\\msys64\\ucrt64\\bin\\windres.exe',
-    'C:\\Strawberry\\c\\bin\\windres.exe',
-  ];
-  for (const bin of windresCandidates) {
-    try {
-      execFileSync(bin, ['-O', 'coff', '-F', 'pe-x86-64', 'app.rc', 'rsrc_windows_amd64.syso'], {cwd: buildDir, stdio: 'pipe'});
-      console.log('已嵌入 Windows 应用图标与版本信息（windres）');
-      return 'windres';
-    } catch {}
-  }
-
-  // Fallback: MSVC Windows SDK rc.exe + cvtres.exe
-  try {
-    const ps = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-    const findScript = [
-      "$rc = Get-ChildItem 'C:\\Program Files (x86)\\Windows Kits\\10\\bin\\*\\x64\\rc.exe' -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName",
-      "$cvt = Get-ChildItem 'C:\\Program Files\\Microsoft Visual Studio\\*\\*\\VC\\Tools\\MSVC\\*\\bin\\Hostx64\\x64\\cvtres.exe' -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName",
-      'Write-Output "$rc|$cvt"',
-    ].join('; ');
-    const found = execFileSync(ps, ['-NoProfile', '-NonInteractive', '-Command', findScript], {encoding: 'utf8'}).trim();
-    const [rcBin, cvtBin] = found.split('|').map((s) => s.trim());
-    if (rcBin && cvtBin && fs.existsSync(rcBin) && fs.existsSync(cvtBin)) {
-      execFileSync(rcBin, ['/nologo', '/fo', 'app.res', 'app.rc'], {cwd: buildDir, stdio: 'pipe'});
-      execFileSync(cvtBin, ['/NOLOGO', '/MACHINE:X64', '/OUT:rsrc_windows_amd64.syso', 'app.res'], {cwd: buildDir, stdio: 'pipe'});
-      fs.rmSync(path.join(buildDir, 'app.res'), {force: true});
-      console.log('已嵌入 Windows 应用图标与版本信息（rc.exe + cvtres.exe）');
-      return 'rc';
-    }
-  } catch {}
-  console.log('提示：未检测到 windres/rc.exe，将使用 Go 内嵌托盘图标继续编译');
-  return false;
+function compileWinResourceSyso(buildDir, goArch = 'amd64') {
+  const sysoName = `rsrc_windows_${goArch}.syso`;
+  const sysoPath = path.join(buildDir, sysoName);
+  const icoPath = path.join(buildDir, 'app.ico');
+  writeWinResourceSyso({
+    icoPath,
+    outPath: sysoPath,
+    arch: goArch,
+    versionInfo: {
+      version: pkg.version,
+      companyName: 'OpenDeck',
+      fileDescription: 'DJ Music Bridge',
+      internalName: 'DJ Music Bridge',
+      originalFilename: 'DJ Music Bridge.exe',
+      productName: 'DJ Music Bridge',
+    },
+  });
+  console.log(`已生成 Go 兼容 Windows 应用图标与版本资源（${sysoName}）`);
+  return 'builtin';
 }
 
 function buildMacBundle() {
@@ -461,8 +445,9 @@ function buildWinBundle() {
     const payloadHash = sha256File(payloadZip);
     fs.writeFileSync(path.join(launcherBuild, 'payload.sha256'), payloadHash + '\n');
 
-    // 3. Compile Windows icon + VersionInfo resource (.syso) if rc/windres available
-    const sysoKind = compileWinResourceSyso(launcherBuild);
+    // 3. Generate Go-compatible PE/COFF resource (.syso) containing 3D app icon + VersionInfo
+    const goArch = archLabel === 'arm64' ? 'arm64' : 'amd64';
+    compileWinResourceSyso(launcherBuild, goArch);
 
     // 4. Build single-file GUI Win32 exe with embedded payload.zip
     const exeOut = path.join(stageDir, 'DJ Music Bridge.exe');
@@ -473,19 +458,8 @@ function buildWinBundle() {
       '-o', exeOut,
       '.',
     ];
-    const goEnv = {...process.env, CGO_ENABLED: '0', GOOS: 'windows', GOARCH: archLabel === 'arm64' ? 'arm64' : 'amd64'};
-    try {
-      execFileSync('go', goBuildArgs, {cwd: launcherBuild, env: goEnv, stdio: 'inherit'});
-    } catch (error) {
-      const syso = path.join(launcherBuild, 'rsrc_windows_amd64.syso');
-      if (sysoKind === 'rc' && fs.existsSync(syso)) {
-        console.warn('警告：rc.exe/cvtres.exe 生成的 .syso 与当前 Go 链接器不兼容，改用内嵌托盘图标重新编译');
-        fs.rmSync(syso, {force: true});
-        execFileSync('go', goBuildArgs, {cwd: launcherBuild, env: goEnv, stdio: 'inherit'});
-      } else {
-        throw error;
-      }
-    }
+    const goEnv = {...process.env, CGO_ENABLED: '0', GOOS: 'windows', GOARCH: goArch};
+    execFileSync('go', goBuildArgs, {cwd: launcherBuild, env: goEnv, stdio: 'inherit'});
 
     // 5. Write standalone emergency restore script & quick guide beside .exe
     writeWinEmergencyRestore(path.join(stageDir, '紧急还原系统网络.bat'));

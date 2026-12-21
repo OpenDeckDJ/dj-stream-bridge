@@ -1583,3 +1583,26 @@ test('面板提供 3D 转盘 logo.png，并支持歌单排序、置顶与不置�
   const byCreated = applyPlaylistOrder([...sample, {id: 'p5', title: 'No Date'}], {mode: 'created_desc', pinnedIds: [], moves: []});
   assert.deepEqual(byCreated.map((x) => x.id), ['p2', 'p4', 'p3', 'p1', 'p5']);
 });
+
+test('纯 Node Windows .syso 资源编译器生成无负节号 COFF，包含图标与 VersionInfo', () => {
+  const {buildIcoBuffer} = require('../../native/launcher/icon');
+  const {buildCoffSysoBuffer} = require('../../native/launcher/winres');
+  const icoBuffer = buildIcoBuffer();
+  for (const [arch, machine, relocType] of [['amd64', 0x8664, 0x0003], ['arm64', 0xaa64, 0x0002]]) {
+    const syso = buildCoffSysoBuffer({icoBuffer, arch, versionInfo: {version: '1.2.3'}});
+    assert.equal(syso.readUInt16LE(0), machine);
+    assert.equal(syso.readUInt16LE(2), 1); // 1 section (.rsrc)
+    const symOffset = syso.readUInt32LE(8);
+    const symCount = syso.readUInt32LE(12);
+    assert.equal(symCount, 1);
+    assert.equal(syso.readInt16LE(symOffset + 12), 1); // positive SectionNumber, never < 0
+    assert.equal(syso.subarray(20, 25).toString('ascii'), '.rsrc');
+    const relocOffset = syso.readUInt32LE(20 + 24);
+    const relocCount = syso.readUInt16LE(20 + 32);
+    assert.equal(relocCount, 6);
+    assert.equal(syso.readUInt16LE(relocOffset + 8), relocType);
+    assert.ok(syso.includes(Buffer.from('VS_VERSION_INFO\0', 'utf16le')));
+    assert.ok(syso.includes(Buffer.from('1.2.3\0', 'utf16le')));
+    assert.ok(syso.includes(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])));
+  }
+});
