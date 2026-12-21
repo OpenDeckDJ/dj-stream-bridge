@@ -295,6 +295,9 @@ func main() {
 			if strings.Contains(line, "控制面板 http://127.0.0.1:") {
 				panelReady.Store(true)
 			}
+			if strings.HasPrefix(line, "[bridge-state] gateway=") {
+				setTrayGatewayState(strings.TrimSpace(strings.TrimPrefix(line, "[bridge-state] gateway=")))
+			}
 		}
 	}()
 	go func() {
@@ -372,8 +375,9 @@ func main() {
 			}
 			_ = exec.Command(explorer, filepath.Clean(pluginsDir)).Start()
 		},
-		onRestore: func() { sendCmd("restore") },
-		onQuit:    shutdownBackend,
+		onRestore:      func() { sendCmd("restore") },
+		onStartGateway: func() { sendCmd("start-gateway") },
+		onQuit:         shutdownBackend,
 	}, trayReady)
 	shutdownBackend()
 	if err != nil {

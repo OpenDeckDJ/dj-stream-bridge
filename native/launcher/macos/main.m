@@ -48,6 +48,10 @@ static void gEnsureDir(NSString *dir) {
 
 @interface BridgeAppDelegate : NSObject <NSApplicationDelegate>
 @property (nonatomic, strong) NSStatusItem *statusItem;
+@property (nonatomic, strong) NSMenuItem *gatewayStatusItem;
+@property (nonatomic, strong) NSMenuItem *gatewayToggleItem;
+@property (nonatomic, copy) NSString *gatewayState;
+@property (nonatomic, strong) NSMutableString *stdoutBuffer;
 @property (nonatomic, strong) NSTask *nodeTask;
 @property (nonatomic, strong) NSPipe *stdinPipe;
 @property (nonatomic, strong) NSPipe *stdoutPipe;
@@ -126,16 +130,65 @@ static void gEnsureDir(NSString *dir) {
   return self.shuttingDown ? nil : [self openMenu];
 }
 
+- (void)applyGatewayState:(NSString *)nextState {
+  if (!nextState.length || self.shuttingDown) return;
+  self.gatewayState = nextState;
+  if ([nextState isEqualToString:@"running"]) {
+    self.statusItem.button.title = @"DJ Bridge";
+    self.statusItem.button.toolTip = @"DJ Music Bridge 运行中 · 443 曲库网关已连接";
+    self.gatewayStatusItem.title = @"● 曲库网关：运行中（443）";
+    self.gatewayToggleItem.title = @"停止网关并还原网络";
+    self.gatewayToggleItem.enabled = YES;
+  } else if ([nextState isEqualToString:@"stopping"]) {
+    self.statusItem.button.title = @"DJ Bridge · 停止中…";
+    self.statusItem.button.toolTip = @"正在停止 443 网关并还原 hosts…";
+    self.gatewayStatusItem.title = @"◐ 正在停止网关并还原网络…";
+    self.gatewayToggleItem.title = @"正在停止网关并还原网络…";
+    self.gatewayToggleItem.enabled = NO;
+  } else if ([nextState isEqualToString:@"starting"]) {
+    self.statusItem.button.title = @"DJ Bridge · 连接中…";
+    self.statusItem.button.toolTip = @"正在连接 443 曲库网关…";
+    self.gatewayStatusItem.title = @"◐ 正在连接曲库网关…";
+    self.gatewayToggleItem.title = @"正在连接曲库网关…";
+    self.gatewayToggleItem.enabled = NO;
+  } else {
+    self.statusItem.button.title = @"DJ Bridge · 已停止";
+    self.statusItem.button.toolTip = @"DJ Music Bridge 后台运行中 · 曲库网关已停止（网络已还原）";
+    self.gatewayStatusItem.title = @"○ 曲库网关：已停止（网络已还原）";
+    self.gatewayToggleItem.title = @"重新启动曲库网关";
+    self.gatewayToggleItem.enabled = YES;
+  }
+}
+
 - (void)setupStatusBar {
   self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
   self.statusItem.button.title = @"DJ Bridge";
   self.statusItem.button.toolTip = @"DJ Music Bridge 运行中。右键点按 Dock 图标，选择「退出」可停止后台服务。";
 
-  NSMenu *menu = [self openMenu];
+  NSMenu *menu = [[NSMenu alloc] initWithTitle:@"DJ Music Bridge"];
+  menu.autoenablesItems = NO;
+
+  self.gatewayStatusItem = [[NSMenuItem alloc] initWithTitle:@"○ 曲库网关：初始化中…" action:nil keyEquivalent:@""];
+  self.gatewayStatusItem.enabled = NO;
+  [menu addItem:self.gatewayStatusItem];
   [menu addItem:[NSMenuItem separatorItem]];
-  NSMenuItem *restoreItem = [[NSMenuItem alloc] initWithTitle:@"停止网关并还原网络" action:@selector(restoreNetwork:) keyEquivalent:@""];
-  restoreItem.target = self;
-  [menu addItem:restoreItem];
+
+  NSMenuItem *openItem = [[NSMenuItem alloc] initWithTitle:@"打开控制面板" action:@selector(openControlPanel:) keyEquivalent:@""];
+  openItem.target = self;
+  [menu addItem:openItem];
+
+  NSMenuItem *syncItem = [[NSMenuItem alloc] initWithTitle:@"同步曲库（刷新最新歌单）" action:@selector(syncCatalog:) keyEquivalent:@""];
+  syncItem.target = self;
+  [menu addItem:syncItem];
+
+  NSMenuItem *pluginsItem = [[NSMenuItem alloc] initWithTitle:@"打开插件目录..." action:@selector(openPluginsFolder:) keyEquivalent:@""];
+  pluginsItem.target = self;
+  [menu addItem:pluginsItem];
+
+  [menu addItem:[NSMenuItem separatorItem]];
+  self.gatewayToggleItem = [[NSMenuItem alloc] initWithTitle:@"停止网关并还原网络" action:@selector(toggleGateway:) keyEquivalent:@""];
+  self.gatewayToggleItem.target = self;
+  [menu addItem:self.gatewayToggleItem];
 
   [menu addItem:[NSMenuItem separatorItem]];
   NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"退出 DJ Music Bridge" action:@selector(terminate:) keyEquivalent:@"q"];
@@ -143,6 +196,7 @@ static void gEnsureDir(NSString *dir) {
   [menu addItem:quitItem];
 
   self.statusItem.menu = menu;
+  self.gatewayState = @"stopped";
 }
 
 - (void)setupMainMenu {
@@ -216,6 +270,7 @@ static void gEnsureDir(NSString *dir) {
   task.standardError = self.stderrPipe;
 
   __weak typeof(self) weakSelf = self;
+  self.stdoutBuffer = [NSMutableString string];
   self.stdoutPipe.fileHandleForReading.readabilityHandler = ^(NSFileHandle *h) {
     NSData *d = [h availableData];
     if (d.length == 0) { h.readabilityHandler = nil; return; }
@@ -224,6 +279,22 @@ static void gEnsureDir(NSString *dir) {
     [weakSelf writeLog:s];
     if ([s containsString:@"控制面板 http://127.0.0.1:"]) {
       weakSelf.panelReady = YES;
+    }
+    @synchronized (weakSelf.stdoutBuffer) {
+      [weakSelf.stdoutBuffer appendString:s];
+      NSRange nl;
+      while ((nl = [weakSelf.stdoutBuffer rangeOfString:@"\n"]).location != NSNotFound) {
+        NSString *line = [[weakSelf.stdoutBuffer substringToIndex:nl.location]
+          stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        [weakSelf.stdoutBuffer deleteCharactersInRange:NSMakeRange(0, nl.location + 1)];
+        NSString *prefix = @"[bridge-state] gateway=";
+        if ([line hasPrefix:prefix]) {
+          NSString *st = [line substringFromIndex:prefix.length];
+          dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf applyGatewayState:st];
+          });
+        }
+      }
     }
   };
   self.stderrPipe.fileHandleForReading.readabilityHandler = ^(NSFileHandle *h) {
@@ -314,8 +385,14 @@ static void gEnsureDir(NSString *dir) {
   [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:self.pluginsDir]];
 }
 
-- (IBAction)restoreNetwork:(id)sender {
-  [self sendCommand:@"restore"];
+- (IBAction)toggleGateway:(id)sender {
+  if ([self.gatewayState isEqualToString:@"running"]) {
+    [self applyGatewayState:@"stopping"];
+    [self sendCommand:@"restore"];
+  } else if ([self.gatewayState isEqualToString:@"stopped"]) {
+    [self applyGatewayState:@"starting"];
+    [self sendCommand:@"start-gateway"];
+  }
 }
 
 - (void)signalBackend:(NSNumber *)signalNumber {

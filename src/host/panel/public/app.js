@@ -1918,6 +1918,13 @@ async function main() {
     try {
       const parsed = JSON.parse(event.data);
       if (parsed && parsed.kind === 'shutdown') showExited();
+      else if (parsed && parsed.kind === 'gateway' && !state.busy && !state.exited) {
+        api('/panel/v1/gateway').then((gw) => {
+          state.gateway = gw;
+          if (!gw.running) state.refreshNeeded = false;
+          paint();
+        }).catch(() => {});
+      }
     } catch {}
   };
   let probeTimer = null;

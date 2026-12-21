@@ -511,6 +511,13 @@ async function runMaintenance(argv) {
     }
   }
 
+  let lastReportedGatewayState = '';
+  function reportGatewayState(next) {
+    if (!next || next === lastReportedGatewayState) return;
+    lastReportedGatewayState = next;
+    console.log('[bridge-state] gateway=' + next);
+  }
+
   let closing;
   const panel = await createPanelServer({
     startupVerification,
@@ -520,8 +527,10 @@ async function runMaintenance(argv) {
     onInstallPlugin: installPlugin,
     onSyncCatalog: syncCatalog,
     onListPlaylists: listProviderPlaylists,
+    onGatewayState: reportGatewayState,
     onShutdown: async (reason) => stop(reason),
   });
+  gateway.status().then((st) => reportGatewayState(st?.running ? 'running' : 'stopped')).catch(() => reportGatewayState('stopped'));
 
   // The launcher sends shutdown and closes stdin. Both must await the same cleanup.
   function shutdown(reason = 'shutdown') {
@@ -559,8 +568,18 @@ async function runMaintenance(argv) {
             .then(() => recordDiagnostic(stateDir, {kind: 'panel', action: 'catalog_sync', status: 'pass'}))
             .catch((error) => console.error('同步曲库失败：' + error.message));
         } else if (cmd === 'restore') {
+          reportGatewayState('stopping');
           panel.stopBridge().catch((error) => console.error('停止网关失败：' + error.message))
-            .finally(() => recovery.restore(null, {scope: 'session'}).catch((error) => console.error('还原失败：' + error.message)));
+            .finally(() => recovery.restore(null, {scope: 'session'}).catch((error) => console.error('还原失败：' + error.message)))
+            .finally(() => gateway.status().then((st) => reportGatewayState(st?.running ? 'running' : 'stopped')).catch(() => reportGatewayState('stopped')));
+        } else if (cmd === 'start-gateway') {
+          reportGatewayState('starting');
+          panel.startBridge({automatic: false})
+            .then((res) => reportGatewayState(res?.gateway?.running ? 'running' : 'stopped'))
+            .catch((error) => {
+              console.error('启动网关失败：' + error.message);
+              reportGatewayState('stopped');
+            });
         } else if (cmd === 'shutdown') stop();
       }
     });

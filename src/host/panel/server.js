@@ -185,13 +185,17 @@ function createPanelServer(options = {}) {
     });
   }
 
-  function note(res, entry, details = entry) {
-    recordPanel(res, details);
+  function broadcast(entry) {
     const safe = redactDiagnostics({at: Date.now(), ...entry});
     events.push(safe);
     if (events.length > 200) events.shift();
     const payload = 'data: ' + JSON.stringify(safe) + '\n\n';
     for (const s of streams) s.write(payload);
+  }
+
+  function note(res, entry, details = entry) {
+    recordPanel(res, details);
+    broadcast(entry);
   }
 
   function libraries() {
@@ -323,30 +327,50 @@ function createPanelServer(options = {}) {
     return gateway.start({requireTrusted: true});
   }
 
+  const emitGatewayState = (next) => {
+    try { options.onGatewayState?.(next); } catch {}
+  };
+
   async function startBridge(body) {
     if (startJob) return startJob;
     if (!body.automatic) stopped = false;
     if (body.retry || !body.automatic) startError = null;
     startJob = (async () => {
+      emitGatewayState('starting');
       const started = body.automatic ? await startWhenReady(body) : await gateway.start();
-      if (started.status === 'skipped') return started;
+      if (started.status === 'skipped') {
+        const cur = started.gateway || await Promise.resolve().then(() => gateway.status()).catch(() => null);
+        emitGatewayState(cur?.running ? 'running' : 'stopped');
+        return started;
+      }
       const state = started.gateway || await gateway.status();
       if (!state.running || !state.managedByPanel || !state.hostsManaged) {
+        emitGatewayState('stopped');
         throw Object.assign(new Error('曲库网关启动失败，请到「设置与帮助 → 自检与日志」里点「开始自检」。'), {status: 503, code: 'GATEWAY_START_FAILED'});
       }
       syncEntryHealth(state);
+      emitGatewayState('running');
+      broadcast({kind: 'gateway', action: 'start', running: true, port: state.port});
       return {...started, gateway: state};
     })();
     try { return await startJob; }
-    catch (error) { startError = error; throw error; }
+    catch (error) {
+      startError = error;
+      emitGatewayState('stopped');
+      throw error;
+    }
     finally { startJob = null; }
   }
 
   async function stopBridge() {
     stopped = true;
+    emitGatewayState('stopping');
     if (startJob) await Promise.allSettled([startJob]);
     const result = await gateway.stop();
+    const running = Boolean(result?.gateway?.running);
     syncEntryHealth(result?.gateway || {running: false});
+    emitGatewayState(running ? 'running' : 'stopped');
+    broadcast({kind: 'gateway', action: 'stop', running});
     return result;
   }
 
@@ -612,9 +636,21 @@ function createPanelServer(options = {}) {
       if (!options.macHelper || typeof options.macHelper.install !== 'function') {
         return fail(res, 501, 'HELPER_UNSUPPORTED', '当前系统不需要或不支持 macOS 免密助手。');
       }
-      const installed = await options.macHelper.install();
+      const gwBefore = await Promise.resolve().then(() => gateway.status()).catch(() => null);
+      const legacy = typeof gateway.legacyPidInfo === 'function' ? gateway.legacyPidInfo() : null;
+      const installed = await options.macHelper.install({
+        legacyPid: legacy?.pid || null,
+        legacyPidFile: legacy?.pidFile || null,
+      });
+      let migrated = false;
+      if (installed.helper?.ready && gwBefore?.running && !gwBefore.helperMode) {
+        stopped = false;
+        const restart = await startBridge({automatic: false}).catch(() => null);
+        migrated = Boolean(restart?.gateway?.helperMode && restart?.gateway?.running);
+      }
+      const gwAfter = await Promise.resolve().then(() => gateway.status()).catch(() => null);
       note(res, {kind: 'helper', action: 'install', ready: installed.helper?.ready === true}, {status: installed.status === 'pass' ? 'pass' : 'partial'});
-      return ok(res, installed);
+      return ok(res, {...installed, migrated, gateway: gwAfter});
     }
     if (m === 'POST' && r === '/panel/v1/helper/uninstall') {
       res.panelAction = 'helper_uninstall';
@@ -1004,6 +1040,7 @@ function createPanelServer(options = {}) {
           launchTokens.add(fresh);
           return 'http://127.0.0.1:' + boundPort + '/?token=' + fresh;
         },
+        startBridge,
         stopBridge,
         notifyShutdown(reason = 'shutdown') {
           return flushShutdown(reason);

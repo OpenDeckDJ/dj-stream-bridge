@@ -68,10 +68,13 @@ test('install and uninstall generate safe atomic LaunchDaemon scripts without to
     assert.match(plistXml, /<key>RunAtLoad<\/key>\s*<true\/>/);
     assert.match(plistXml, /<key>KeepAlive<\/key>\s*<true\/>/);
 
-    // Install writes atomic temp files, strips quarantine, never touches security/keychain/certs.
-    const inst = await helper.install();
+    // Install writes atomic temp files, strips quarantine, cleans up legacy gateway PID, never touches certs.
+    const fakePidFile = path.join(dir, 'entry-gateway.pid');
+    const inst = await helper.install({legacyPid: 42424, legacyPidFile: fakePidFile});
     assert.equal(inst.helper.installed, true);
     assert.equal(scripts.length, 1);
+    assert.match(scripts[0], /kill -TERM 42424/);
+    assert.match(scripts[0], /rm -f '.*entry-gateway\.pid'/);
     assert.match(scripts[0], /xattr -d com\.apple\.quarantine/);
     assert.match(scripts[0], /chown root:wheel/);
     assert.match(scripts[0], /mv -f/);
@@ -265,15 +268,20 @@ test('real compiled macOS helper tunnels HTTPS to in-process gateway, refreshes 
   }
 });
 
-test('panel API exposes helper status, install, uninstall, and cleans up helper on maintenance uninstall', async () => {
+test('panel API exposes helper status, install migrates running legacy gateway, and emits gateway state', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-helper-panel-'));
   let installed = false;
   let uninstallCalls = 0;
+  let gwRunning = true;
+  let gwHelperMode = false;
+  let legacyPidPassed = null;
+  const gwStates = [];
   const mockHelper = {
     status: async () => ({
       supported: true, available: true, installed, running: installed, ready: installed, needsUpdate: false,
     }),
-    install: async () => {
+    install: async (opts = {}) => {
+      legacyPidPassed = opts.legacyPid || null;
       installed = true;
       return {status: 'pass', helper: await mockHelper.status(), message: 'installed'};
     },
@@ -287,6 +295,7 @@ test('panel API exposes helper status, install, uninstall, and cleans up helper 
     port: 0,
     stateDir: dir,
     macHelper: mockHelper,
+    onGatewayState: (s) => gwStates.push(s),
     recovery: {
       receipts: () => [],
       restore: async () => ({restored: [], failed: [], conflicts: []}),
@@ -294,14 +303,29 @@ test('panel API exposes helper status, install, uninstall, and cleans up helper 
     },
     integration: {
       inspect: async () => ({clients: []}),
-      verifyCert: async () => ({systemTrusted: false}),
-      readHosts: async () => ({managed: false}),
+      verifyCert: async () => ({systemTrusted: true}),
+      readHosts: async () => ({managed: gwRunning}),
       health: async () => ({checks: []}),
     },
     gateway: {
-      status: async () => ({supported: true, running: false, managedByPanel: false, hostsManaged: false, domains: [], needsGateway: false}),
-      start: async () => ({status: 'skipped'}),
-      stop: async () => ({status: 'pass'}),
+      legacyPidInfo: () => (gwRunning && !gwHelperMode ? {pid: 55555, pidFile: path.join(dir, 'entry-gateway.pid')} : null),
+      status: async () => ({
+        supported: true, running: gwRunning, managedByPanel: gwRunning, hostsManaged: gwRunning,
+        helperMode: gwHelperMode, domains: ['api.tidal.com'], needsGateway: true,
+      }),
+      start: async () => {
+        gwRunning = true;
+        gwHelperMode = installed;
+        return {
+          status: 'pass',
+          gateway: {supported: true, running: true, managedByPanel: true, hostsManaged: true, helperMode: gwHelperMode, domains: ['api.tidal.com'], needsGateway: true},
+        };
+      },
+      stop: async () => {
+        gwRunning = false;
+        gwHelperMode = false;
+        return {status: 'pass', gateway: {supported: true, running: false, managedByPanel: false, hostsManaged: false, helperMode: false, domains: ['api.tidal.com'], needsGateway: true}};
+      },
     },
   });
   try {
@@ -321,9 +345,20 @@ test('panel API exposes helper status, install, uninstall, and cleans up helper 
     assert.equal(st0.data.supported, true);
     assert.equal(st0.data.installed, false);
 
+    // Installing helper while legacy elevated gateway is running passes legacyPid & migrates gateway to helperMode=true.
     const inst = await post('/panel/v1/helper/install');
     assert.equal(inst.ok, true);
+    assert.equal(legacyPidPassed, 55555);
     assert.equal(inst.data.helper.ready, true);
+    assert.equal(inst.data.migrated, true);
+    assert.equal(inst.data.gateway.helperMode, true);
+    assert.ok(gwStates.includes('starting'));
+    assert.ok(gwStates.includes('running'));
+
+    // Stopping via panel.stopBridge emits stopping -> stopped.
+    await panel.stopBridge();
+    assert.equal(gwStates.at(-2), 'stopping');
+    assert.equal(gwStates.at(-1), 'stopped');
 
     const un = await post('/panel/v1/helper/uninstall');
     assert.equal(un.ok, true);

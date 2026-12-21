@@ -375,7 +375,12 @@ function createGatewayController({root, stateDir, sharedDir, cliPath, host, serv
     }
   }
 
-  return {status, start: startGateway, stop, reloadInProcess};
+  function legacyPidInfo() {
+    const rec = readPidRecord();
+    return rec?.pid ? {pid: rec.pid, pidFile} : null;
+  }
+
+  return {status, start: startGateway, stop, reloadInProcess, legacyPidInfo};
 }
 
 module.exports = {createGatewayController};

@@ -314,7 +314,7 @@ function createMacHelperClient(options = {}) {
     return createPersistentLookupClient(socketPath);
   }
 
-  async function install() {
+  async function install({legacyPid = null, legacyPidFile = null} = {}) {
     if (platform !== 'darwin') {
       throw Object.assign(new Error('仅 macOS 支持免密助手。'), {status: 501, code: 'HELPER_UNSUPPORTED'});
     }
@@ -332,7 +332,20 @@ function createMacHelperClient(options = {}) {
     await fsp.writeFile(cfgTmp, JSON.stringify({ownerUid: uid, version}, null, 2) + '\n', {mode: 0o644});
     await fsp.writeFile(plistTmp, buildLaunchDaemonPlist({label, binPath, logPath}), {mode: 0o644});
 
+    const legacyCleanup = [];
+    if (Number.isInteger(legacyPid) && legacyPid > 1) {
+      legacyCleanup.push(
+        'if kill -0 ' + legacyPid + ' 2>/dev/null; then kill -TERM ' + legacyPid + ' 2>/dev/null || true; '
+        + 'for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 ' + legacyPid + ' 2>/dev/null || break; sleep 0.2; done; '
+        + 'kill -KILL ' + legacyPid + ' 2>/dev/null || true; fi',
+      );
+    }
+    if (typeof legacyPidFile === 'string' && legacyPidFile && (!stateDir || path.resolve(legacyPidFile).startsWith(path.resolve(stateDir) + path.sep))) {
+      legacyCleanup.push('rm -f ' + shellQuote(legacyPidFile));
+    }
+
     const script = [
+      ...legacyCleanup,
       'mkdir -p ' + shellQuote(path.dirname(binPath)) + ' ' + shellQuote(path.dirname(plistPath)),
       '/bin/launchctl bootout system/' + label + ' 2>/dev/null || true',
       'cp ' + shellQuote(sourceBinPath) + ' ' + shellQuote(binPath + '.tmp'),

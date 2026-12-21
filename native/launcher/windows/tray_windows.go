@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"runtime"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -84,6 +85,7 @@ const (
 	menuRestoreNet   = 1003
 	menuQuitApp      = 1004
 	menuSyncCatalog  = 1005
+	menuStartGateway = 1006
 
 	errorAlreadyExists = 183
 	eventModifyState   = 0x0002
@@ -138,19 +140,22 @@ type notifyIconDataW struct {
 }
 
 type trayCallbacks struct {
-	onOpenPanel   func()
-	onSyncCatalog func()
-	onOpenPlugins func()
-	onRestore     func()
-	onQuit        func()
+	onOpenPanel    func()
+	onSyncCatalog  func()
+	onOpenPlugins  func()
+	onRestore      func()
+	onStartGateway func()
+	onQuit         func()
 }
 
 var (
-	activeTrayCB   trayCallbacks
-	trayQuitting   bool
-	activeTrayNID  notifyIconDataW
-	activeTrayIcon syscall.Handle
-	ownsTrayIcon   bool
+	activeTrayCB     trayCallbacks
+	trayQuitting     bool
+	trayStateMu      sync.Mutex
+	trayGatewayState = "stopped"
+	activeTrayNID    notifyIconDataW
+	activeTrayIcon   syscall.Handle
+	ownsTrayIcon     bool
 )
 
 func utf16Ptr(s string) *uint16 {
@@ -264,6 +269,52 @@ func loadTrayIcon(hInst syscall.Handle) (syscall.Handle, bool) {
 	return syscall.Handle(h), false
 }
 
+func getTrayGatewayState() string {
+	trayStateMu.Lock()
+	defer trayStateMu.Unlock()
+	return trayGatewayState
+}
+
+func setTrayGatewayState(next string) {
+	trayStateMu.Lock()
+	if trayQuitting || next == "" || next == trayGatewayState {
+		trayStateMu.Unlock()
+		return
+	}
+	prev := trayGatewayState
+	trayGatewayState = next
+	nid := activeTrayNID
+	trayStateMu.Unlock()
+	if nid.hWnd == 0 {
+		return
+	}
+	tip := "DJ Music Bridge 运行中 · 右键可退出"
+	switch next {
+	case "running":
+		tip = "DJ Music Bridge 运行中 · 443 曲库网关已连接"
+	case "stopped":
+		tip = "DJ Music Bridge · 曲库网关已停止（网络已还原）"
+	case "stopping":
+		tip = "DJ Music Bridge · 正在停止网关并还原网络…"
+	case "starting":
+		tip = "DJ Music Bridge · 正在连接曲库网关…"
+	}
+	nid.uFlags = nifTip
+	copyUTF16(nid.szTip[:], tip)
+	if prev == "stopping" && next == "stopped" {
+		nid.uFlags |= nifInfo
+		nid.dwInfoFlags = niifInfo
+		copyUTF16(nid.szInfoTitle[:], "已停止网关并还原网络")
+		copyUTF16(nid.szInfo[:], "443 曲库网关已停止，系统 hosts 已恢复原状；右键托盘可随时重新启动网关。")
+	} else if prev == "starting" && next == "running" {
+		nid.uFlags |= nifInfo
+		nid.dwInfoFlags = niifInfo
+		copyUTF16(nid.szInfoTitle[:], "曲库网关已重新连接")
+		copyUTF16(nid.szInfo[:], "443 曲库网关运行中，可以回到 DJ 软件使用曲库。")
+	}
+	procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
+}
+
 func showTrayContextMenu(hwnd syscall.Handle) {
 	menu, _, _ := procCreatePopupMenu.Call()
 	if menu == 0 {
@@ -274,11 +325,32 @@ func showTrayContextMenu(hwnd syscall.Handle) {
 	if trayQuitting {
 		procAppendMenuW.Call(menu, mfString|mfGrayed|mfDisabled, 0, uintptr(unsafe.Pointer(utf16Ptr("正在退出并还原网络…"))))
 	} else {
+		curState := getTrayGatewayState()
+		statusText := "曲库网关：已停止（网络已还原）"
+		switch curState {
+		case "running":
+			statusText = "曲库网关：运行中（443）"
+		case "stopping":
+			statusText = "正在停止网关并还原网络…"
+		case "starting":
+			statusText = "正在连接曲库网关…"
+		}
+		procAppendMenuW.Call(menu, mfString|mfGrayed|mfDisabled, 0, uintptr(unsafe.Pointer(utf16Ptr(statusText))))
+		procAppendMenuW.Call(menu, mfSeparator, 0, 0)
 		procAppendMenuW.Call(menu, mfString, menuOpenPanel, uintptr(unsafe.Pointer(utf16Ptr("打开控制面板"))))
 		procAppendMenuW.Call(menu, mfString, menuSyncCatalog, uintptr(unsafe.Pointer(utf16Ptr("同步曲库（刷新最新歌单）"))))
 		procAppendMenuW.Call(menu, mfString, menuOpenPlugins, uintptr(unsafe.Pointer(utf16Ptr("打开插件目录"))))
 		procAppendMenuW.Call(menu, mfSeparator, 0, 0)
-		procAppendMenuW.Call(menu, mfString, menuRestoreNet, uintptr(unsafe.Pointer(utf16Ptr("停止网关并还原网络"))))
+		switch curState {
+		case "running":
+			procAppendMenuW.Call(menu, mfString, menuRestoreNet, uintptr(unsafe.Pointer(utf16Ptr("停止网关并还原网络"))))
+		case "stopping":
+			procAppendMenuW.Call(menu, mfString|mfGrayed|mfDisabled, 0, uintptr(unsafe.Pointer(utf16Ptr("正在停止网关并还原网络…"))))
+		case "starting":
+			procAppendMenuW.Call(menu, mfString|mfGrayed|mfDisabled, 0, uintptr(unsafe.Pointer(utf16Ptr("正在连接曲库网关…"))))
+		default:
+			procAppendMenuW.Call(menu, mfString, menuStartGateway, uintptr(unsafe.Pointer(utf16Ptr("重新启动曲库网关"))))
+		}
 		procAppendMenuW.Call(menu, mfSeparator, 0, 0)
 		procAppendMenuW.Call(menu, mfString, menuQuitApp, uintptr(unsafe.Pointer(utf16Ptr("退出 DJ Music Bridge"))))
 		procSetMenuDefaultItem.Call(menu, menuOpenPanel, 0)
@@ -361,8 +433,14 @@ func trayWndProc(hwnd syscall.Handle, message uint32, wParam, lParam uintptr) ui
 				go activeTrayCB.onOpenPlugins()
 			}
 		case menuRestoreNet:
+			setTrayGatewayState("stopping")
 			if activeTrayCB.onRestore != nil {
 				go activeTrayCB.onRestore()
+			}
+		case menuStartGateway:
+			setTrayGatewayState("starting")
+			if activeTrayCB.onStartGateway != nil {
+				go activeTrayCB.onStartGateway()
 			}
 		case menuQuitApp:
 			beginTrayQuit()
