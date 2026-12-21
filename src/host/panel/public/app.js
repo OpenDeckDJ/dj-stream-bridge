@@ -1,13 +1,24 @@
 'use strict';
 
-const tabs = [['home', '首页'], ['accounts', '音乐账号'], ['settings', '设置与帮助']];
+const tabs = [['home', '首页'], ['playlists', '歌单排序'], ['accounts', '音乐账号'], ['settings', '设置与帮助']];
 const steps = ['选择软件', '选择曲库', '完成连接', '试播歌曲'];
 const connectionNotice = '音乐桥会临时修改以下域名在本机的 hosts 记录，并监听 443 端口。系统可能会要求管理员授权。停止网关或退出音乐桥后，hosts 会恢复原状。';
 const backgroundTip = '可以关闭这个页面。使用曲库时，请让音乐桥在后台运行。';
+const PLAYLIST_MODES = [
+  ['original', '保持平台原顺序（收到什么排什么）'],
+  ['name_asc', '按歌单名称 A → Z（拼音升序）'],
+  ['name_desc', '按歌单名称 Z → A（拼音降序）'],
+  ['created_desc', '按创建日期（最新在前）'],
+  ['created_asc', '按创建日期（最早在前）'],
+  ['updated_desc', '按最近更新（最新在前）'],
+  ['tracks_desc', '按曲目数量（最多在前）'],
+];
+const PL_COLLATOR = new Intl.Collator('zh-Hans-CN', {numeric: true, sensitivity: 'base'});
 const state = {
-  tab: 'home', step: 0, focus: null, csrf: '', platform: '', log: '', qrCleanup: null,
+  tab: 'home', step: 0, focus: null, editingClient: null, csrf: '', platform: '', log: '', qrCleanup: null,
   autoDeclined: false, startError: '', refreshNeeded: false, dirty: false, busy: false,
   exited: false, eventSource: null, upgradeNotice: null,
+  pl: {provider: null, providers: [], rule: {mode: 'original', pinnedIds: [], moves: []}, rawItems: [], items: [], query: '', limit: 80, signedIn: false, error: null, loaded: false},
 };
 const view = document.querySelector('#view');
 const nav = document.querySelector('#tabs');
@@ -45,15 +56,17 @@ async function api(path, options) {
 
 async function showWelcome(showNotice) {
   const dialog = document.querySelector('#welcome');
+  const sub = dialog.querySelector('.welcome-sub');
   dialog.addEventListener('cancel', (event) => event.preventDefault());
   dialog.showModal();
   if (!showNotice) {
     if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      await new Promise((resolve) => setTimeout(resolve, 750));
+      await new Promise((resolve) => setTimeout(resolve, 1100));
     }
     dialog.close();
     return;
   }
+  if (sub) sub.hidden = true;
   document.querySelector('#proxy-notice').hidden = false;
   const button = document.querySelector('#welcome-accept');
   const skip = document.querySelector('#welcome-skip');
@@ -316,6 +329,12 @@ function go(tab, step = 0) {
   state.tab = tab;
   state.step = step;
   state.dirty = false;
+  state.editingClient = null;
+  if (tab === 'playlists') {
+    paint(true);
+    if (!state.pl.loaded) loadPlaylistsOrder({provider: state.pl.provider}).catch(() => {});
+    return;
+  }
   paint(true);
 }
 
@@ -334,6 +353,7 @@ function paint(move = false) {
   if (wizard) renderWizard();
   else if (editing) view.replaceChildren(el('section', {class: 'card wizard-card'}, chooseLibraries(currentClient())));
   else if (state.tab === 'home') renderHome();
+  else if (state.tab === 'playlists') renderPlaylists();
   else if (state.tab === 'accounts') renderAccounts();
   else renderSettings();
   if (move) {
@@ -449,9 +469,9 @@ function nextTask(client) {
   const protectedPlugin = isNative(client) && state.plan.pluginState === 'protected';
   const pending = slots.find((slot) => slotProfiles(slot).some((p) => p.status === 'unknown'));
   return {
-    kind: 'ready', label: pending ? '账号待验证' : protectedPlugin ? '请检查插件' : '可以试播',
+    kind: 'ready', label: pending ? '账号待验证' : protectedPlugin ? '请检查插件' : '生效中',
     protectedPlugin, pending,
-    heading: (client.running ? '回到 ' : '打开 ') + client.displayName + ' 试播',
+    heading: (client.running ? '回到 ' : '打开 ') + client.displayName + ' 搜歌',
     text: protectedPlugin ? '已保留原来的同名插件。请确认 VirtualDJ 的「网络曲库」里有 DJMusicBridge。' : backgroundTip,
   };
 }
@@ -533,10 +553,114 @@ function homeAction(task) {
   if (task.kind === 'retry') return retryButton();
   if (task.kind === 'start') return action(task.cta, startManually, 'primary', 'play', '正在连接曲库…');
   if (task.kind === 'unsupported') return button(task.cta, () => go('settings'), 'primary', 'settings');
-  if (task.kind === 'profile') return button(task.cta, () => go('edit'), 'primary', 'edit');
+  if (task.kind === 'profile') return button(task.cta, () => {
+    state.editingClient = currentClient().client;
+    state.dirty = false;
+    paint();
+  }, 'primary', 'edit');
   if (task.kind === 'library') return button(task.cta, () => go('wizard', 1), 'primary', 'arrow');
   return button(task.kind === 'cert' ? '查看授权说明' : task.kind === 'plugin' ? '继续设置' : task.cta,
     () => go('wizard', 2), 'primary', 'arrow');
+}
+
+function buildSlotEditRow(draft, {native, onChange}) {
+  const {slot} = draft;
+  const options = el('div', {class: 'slot-options'});
+  const select = el('select', {'aria-label': slot.label + ' 使用的曲库', onchange: () => {
+    draft.providerId = select.value || null;
+    draft.config = draft.providerId === slot.providerId ? structuredClone(slot.accountConfig)
+      : {libraryProfileIds: [], playbackProfileId: null, mergeLabel: true};
+    showOptions();
+    onChange();
+  }}, [
+    el('option', {value: ''}, [native ? '暂不使用' : '保留原服务']),
+    slot.status === 'missing' ? el('option', {value: slot.providerId, disabled: true}, [providerName(slot.providerId) + '（缺少插件）']) : null,
+    ...state.providers.map((provider) => el('option', {value: provider.id}, [provider.displayName])),
+  ]);
+  select.value = draft.providerId || '';
+  function showOptions(keepOpen = false) {
+    const account = accountFor(draft.providerId);
+    const {libraryProfileIds, playbackProfileId} = draft.config;
+    options.replaceChildren();
+    if (!draft.providerId) return;
+    const current = account?.profiles.find((p) => p.active);
+    const custom = libraryProfileIds.length || playbackProfileId;
+    const status = !account?.signedIn ? '未登录' : custom ? '已指定账号' : current ? '当前账号 · ' + profileName(current) : '已登录';
+    if (account?.signedIn || custom) {
+      options.append(el('small', {class: 'muted'}, [status]));
+      const details = accountOptions(slot, account, draft.config, () => {
+        showOptions(true);
+        onChange();
+      });
+      if (keepOpen) details.open = true;
+      options.append(details);
+    } else options.append(el('small', {class: 'warn'}, ['保存后请登录音乐平台']));
+  }
+  showOptions();
+  return el('div', {class: 'slot'}, [
+    el('div', {class: 'split'}, [
+      el('div', {}, [el('strong', {}, [slot.label]), muted(native ? slot.slot === 'one' ? '常用曲库' : '添加后可同时搜索两个曲库' : slot.detail)]),
+      select,
+    ]), options,
+  ]);
+}
+
+function renderInlineEditor(client) {
+  const native = isNative(client);
+  const drafts = client.slots.map((slot) => ({
+    slot, providerId: slot.providerId, config: structuredClone(slot.accountConfig),
+  }));
+  const hint = el('small', {class: 'muted', role: 'status'});
+  const cancel = button('取消', () => {
+    state.dirty = false;
+    state.editingClient = null;
+    paint();
+  }, 'quiet');
+  const done = action('完成', async () => {
+    if (state.dirty) {
+      const slots = {}, accounts = {};
+      for (const {slot, providerId, config} of drafts) {
+        slots[slot.slot] = providerId;
+        accounts[slot.slot] = providerId ? config : null;
+      }
+      await saveSlots(client, slots, accounts);
+      state.editingClient = null;
+      paint();
+      notice('good', '已更新 ' + client.displayName + ' 的曲库。');
+      return;
+    }
+    state.editingClient = null;
+    paint();
+  }, 'primary', 'check', '正在保存曲库设置…');
+
+  function update() {
+    state.dirty = drafts.some(({slot, providerId, config}) =>
+      providerId !== slot.providerId || JSON.stringify(config) !== JSON.stringify(slot.accountConfig));
+    const selected = drafts.filter((d) => d.providerId);
+    const missing = selected.some((d) => !state.providers.some((p) => p.id === d.providerId));
+    const invalid = selected.some(({providerId, config}) => {
+      const ids = [...config.libraryProfileIds, config.playbackProfileId].filter(Boolean);
+      return ids.some((id) => !accountFor(providerId)?.profiles.some((p) => p.id === id && p.signedIn));
+    });
+    done.disabled = missing || invalid;
+    hint.textContent = missing ? '缺少插件，请添加插件或更换曲库。'
+      : invalid ? '指定的账号已失效，请重新选择。'
+        : state.dirty ? '调整完点击「完成」即可保存并生效。' : '';
+  }
+
+  const slotRows = drafts.map((draft) => buildSlotEditRow(draft, {native, onChange: update}));
+  update();
+  return {
+    headActions: actions(cancel, done),
+    body: el('div', {class: 'inline-editor'}, [
+      muted(native
+        ? '直接切换槽位使用的音乐平台，点「完成」后生效。'
+        : '每个入口都可单独选择音乐平台和指定账号，调整完点「完成」恢复视图。'),
+      el('div', {class: 'slots'}, slotRows),
+      hint,
+      more('添加曲库插件', [pluginManager()], client.slots.some((s) => s.status === 'missing')),
+    ]),
+  };
 }
 
 function renderHome() {
@@ -557,7 +681,9 @@ function renderHome() {
     const selected = client === item;
     return el('button', {
       type: 'button', class: 'client-option', 'aria-pressed': String(selected), onclick: () => {
-        if (selected) return;
+        if (selected || !canLeave()) return;
+        state.dirty = false;
+        state.editingClient = null;
         state.focus = item.client;
         feedback.hidden = true;
         paint();
@@ -575,6 +701,8 @@ function renderHome() {
   const task = nextTask(client);
   const linked = activeSlots(client).length > 0;
   const ready = task.kind === 'ready';
+  const editingHere = state.editingClient === client.client;
+  const inline = editingHere ? renderInlineEditor(client) : null;
   const detail = el('section', {class: 'card focus-card', 'aria-label': client.displayName}, [
     el('div', {class: 'card-head'}, [
       el('div', {class: 'app-name'}, [
@@ -582,10 +710,15 @@ function renderHome() {
           el('h3', {}, [client.displayName]), muted(client.detected ? clientMeta(client) : '已保存设置'),
         ]),
       ]),
-      linked ? button('更改曲库', () => go('edit'), 'quiet', 'edit') : null,
+      editingHere ? inline.headActions
+        : (linked || state.providers.length ? button('编辑曲库', () => {
+          state.editingClient = client.client;
+          state.dirty = false;
+          paint();
+        }, 'quiet', 'edit') : null),
     ]),
-    linked ? connections(client) : null,
-    el('div', {class: 'next ' + (ready ? 'ready' : '')}, [
+    editingHere ? inline.body : (linked ? connections(client) : null),
+    editingHere ? null : el('div', {class: 'next ' + (ready ? 'ready' : '')}, [
       el('h3', {}, [icon(ready ? 'play' : 'info'), ready
         ? (client.running ? '回到 ' : '打开 ') + client.displayName + ' 搜歌' : task.heading]),
       ready ? el('div', {class: 'quick-guide'}, quickGuide(client)) : muted(task.text),
@@ -594,7 +727,7 @@ function renderHome() {
       ready ? more('查看试播步骤', [instructions(client), muted(backgroundTip)])
         : actions(homeAction(task)),
     ]),
-    linked ? el('div', {class: 'card-foot'}, [
+    linked && !editingHere ? el('div', {class: 'card-foot'}, [
       button('管理音乐账号', () => go('accounts'), 'quiet', 'accounts'), disconnectButton(client),
     ]) : null,
   ]);
@@ -721,6 +854,7 @@ function accountOptions(slot, account, config, change) {
         }}), '在歌单名称前显示账号名',
       ]) : null,
       el('label', {class: 'split'}, ['播放账号', play]),
+      muted('实际拉取音频流与解锁 VIP / 无损音质的账号；选「跟随曲库账号」则用当前登录账号，多人同台时可单独指定 VIP 账号播歌。'),
       ids.length ? actions(reset) : null,
     ]),
   ], invalid);
@@ -808,45 +942,7 @@ function chooseLibraries(client) {
         : !selected.length ? '请选择一个曲库。' : '';
   }
   function editRow(draft) {
-    const {slot} = draft;
-    const options = el('div', {class: 'slot-options'});
-    const select = el('select', {'aria-label': slot.label + ' 使用的曲库', onchange: () => {
-      draft.providerId = select.value || null;
-      draft.config = draft.providerId === slot.providerId ? structuredClone(slot.accountConfig)
-        : {libraryProfileIds: [], playbackProfileId: null, mergeLabel: true};
-      showOptions();
-      update();
-    }}, [
-      el('option', {value: ''}, [native ? '暂不使用' : '保留原服务']),
-      slot.status === 'missing' ? el('option', {value: slot.providerId, disabled: true}, [providerName(slot.providerId) + '（缺少插件）']) : null,
-      ...state.providers.map((provider) => el('option', {value: provider.id}, [provider.displayName])),
-    ]);
-    select.value = draft.providerId || '';
-    function showOptions(keepOpen = false) {
-      const account = accountFor(draft.providerId);
-      const {libraryProfileIds, playbackProfileId} = draft.config;
-      options.replaceChildren();
-      if (!draft.providerId) return;
-      const current = account?.profiles.find((p) => p.active);
-      const custom = libraryProfileIds.length || playbackProfileId;
-      const status = !account?.signedIn ? '未登录' : custom ? '已指定账号' : current ? '当前账号 · ' + profileName(current) : '已登录';
-      if (account?.signedIn || custom) {
-        options.append(el('small', {class: 'muted'}, [status]));
-        const details = accountOptions(slot, account, draft.config, () => {
-          showOptions(true);
-          update();
-        });
-        if (keepOpen) details.open = true;
-        options.append(details);
-      } else options.append(el('small', {class: 'warn'}, ['保存后请登录音乐平台']));
-    }
-    showOptions();
-    return el('div', {class: 'slot'}, [
-      el('div', {class: 'split'}, [
-        el('div', {}, [el('strong', {}, [slot.label]), muted(native ? slot.slot === 'one' ? '常用曲库' : '添加后可同时搜索两个曲库' : slot.detail)]),
-        select,
-      ]), options,
-    ]);
+    return buildSlotEditRow(draft, {native, onChange: update});
   }
   const editor = el('div', {class: 'editor'});
   function editBoth() {
@@ -1234,6 +1330,292 @@ function accountCard(account, guided = false) {
   ]);
 }
 
+function applyLocalPlaylistOrder(rawItems, rule) {
+  const mode = rule?.mode || 'original';
+  const pinnedIds = Array.isArray(rule?.pinnedIds) ? rule.pinnedIds : [];
+  const moves = Array.isArray(rule?.moves) ? rule.moves : [];
+  const pinnedSet = new Set(pinnedIds);
+  const movedSet = new Set(moves.map((m) => m.id));
+  const pinnedMap = new Map();
+  const rest = [];
+  rawItems.forEach((row, idx) => {
+    const entry = {
+      row, id: row.id, idx: Number.isInteger(row.origIndex) ? row.origIndex : idx,
+      title: String(row.title || ''),
+      tracks: Number(row.trackCount || 0) || 0,
+      createdMs: row.createdAt ? Date.parse(row.createdAt) : NaN,
+      updatedMs: row.updatedAt ? Date.parse(row.updatedAt) : NaN,
+    };
+    if (pinnedSet.has(row.id) && !pinnedMap.has(row.id)) pinnedMap.set(row.id, entry);
+    else rest.push(entry);
+  });
+  const pinned = pinnedIds.map((id) => pinnedMap.get(id)).filter(Boolean);
+  rest.sort((a, b) => {
+    if (mode === 'original') return a.idx - b.idx;
+    if (mode === 'name_asc') return PL_COLLATOR.compare(a.title, b.title) || (a.idx - b.idx);
+    if (mode === 'name_desc') return PL_COLLATOR.compare(b.title, a.title) || (a.idx - b.idx);
+    if (mode === 'tracks_desc') return (b.tracks - a.tracks) || (a.idx - b.idx);
+    if (mode === 'created_desc' || mode === 'created_asc') {
+      const av = Number.isFinite(a.createdMs), bv = Number.isFinite(b.createdMs);
+      if (!av && !bv) return a.idx - b.idx;
+      if (!av) return 1;
+      if (!bv) return -1;
+      return (mode === 'created_desc' ? b.createdMs - a.createdMs : a.createdMs - b.createdMs) || (a.idx - b.idx);
+    }
+    if (mode === 'updated_desc') {
+      const av = Number.isFinite(a.updatedMs), bv = Number.isFinite(b.updatedMs);
+      if (!av && !bv) return a.idx - b.idx;
+      if (!av) return 1;
+      if (!bv) return -1;
+      return (b.updatedMs - a.updatedMs) || (a.idx - b.idx);
+    }
+    return a.idx - b.idx;
+  });
+  for (const move of moves) {
+    const fromIdx = rest.findIndex((x) => x.id === move.id);
+    if (fromIdx < 0) continue;
+    const [picked] = rest.splice(fromIdx, 1);
+    if (move.beforeId === null) { rest.push(picked); continue; }
+    const toIdx = rest.findIndex((x) => x.id === move.beforeId);
+    if (toIdx >= 0) rest.splice(toIdx, 0, picked);
+    else rest.splice(fromIdx, 0, picked);
+  }
+  return [...pinned, ...rest].map((x) => ({...x.row, pinned: pinnedSet.has(x.id), moved: movedSet.has(x.id)}));
+}
+
+async function loadPlaylistsOrder({provider, refresh = false} = {}) {
+  await run(refresh ? '正在从平台刷新歌单列表…' : '正在读取歌单列表…', async () => {
+    const params = new URLSearchParams();
+    if (provider) params.set('provider', provider);
+    if (refresh) params.set('refresh', '1');
+    const data = await api('/panel/v1/playlists/order' + (params.toString() ? '?' + params : ''));
+    state.pl.providers = data.providers || [];
+    state.pl.provider = data.selectedProvider || null;
+    state.pl.rule = data.rule || {mode: 'original', pinnedIds: [], moves: []};
+    state.pl.items = data.items || [];
+    state.pl.rawItems = (data.items || []).map(({pinned, moved, ...rest}) => rest);
+    state.pl.signedIn = Boolean(data.signedIn);
+    state.pl.error = data.error || null;
+    state.pl.loaded = true;
+    state.pl.limit = 80;
+    if (state.tab === 'playlists') renderPlaylists();
+  });
+}
+
+async function savePlaylistRule(nextRule, toastText) {
+  const provider = state.pl.provider;
+  if (!provider) return;
+  state.pl.rule = nextRule;
+  state.pl.items = applyLocalPlaylistOrder(state.pl.rawItems, nextRule);
+  const listsRoot = document.querySelector('#pl-lists');
+  if (listsRoot) paintPlaylistSections(listsRoot);
+  try {
+    const saved = await api('/panel/v1/playlists/order/' + encodeURIComponent(provider), {
+      method: 'PUT', body: nextRule,
+    });
+    state.pl.rule = saved.rule;
+    state.pl.items = applyLocalPlaylistOrder(state.pl.rawItems, saved.rule);
+    if (listsRoot) paintPlaylistSections(listsRoot);
+    notice('good', toastText || '已保存歌单顺序。在 DJ 软件里刷新歌单即可生效。');
+  } catch (error) {
+    notice('bad', error.message || '保存歌单顺序失败。');
+  }
+}
+
+function formatDateShort(iso) {
+  if (!iso || typeof iso !== 'string') return '';
+  return iso.slice(0, 10);
+}
+
+function paintPlaylistSections(container) {
+  const pl = state.pl;
+  const q = pl.query.trim().toLowerCase();
+  const allPinned = pl.items.filter((i) => i.pinned);
+  const allNormal = pl.items.filter((i) => !i.pinned);
+  const shownPinned = q ? allPinned.filter((i) => i.title.toLowerCase().includes(q)) : allPinned;
+  const shownNormal = q ? allNormal.filter((i) => i.title.toLowerCase().includes(q)) : allNormal;
+  const searching = q.length > 0;
+
+  const pinItem = (id) => {
+    const pinnedIds = [id, ...pl.rule.pinnedIds.filter((x) => x !== id)];
+    const moves = pl.rule.moves.filter((m) => m.id !== id);
+    savePlaylistRule({...pl.rule, pinnedIds, moves}, '已置顶歌单，刷新 DJ 软件即可生效。');
+  };
+  const unpinItem = (id) => {
+    const pinnedIds = pl.rule.pinnedIds.filter((x) => x !== id);
+    savePlaylistRule({...pl.rule, pinnedIds}, '已取消置顶。');
+  };
+  const movePinned = (id, dir) => {
+    const ids = allPinned.map((i) => i.id);
+    const idx = ids.indexOf(id);
+    const target = idx + dir;
+    if (idx < 0 || target < 0 || target >= ids.length) return;
+    [ids[idx], ids[target]] = [ids[target], ids[idx]];
+    savePlaylistRule({...pl.rule, pinnedIds: ids}, '已调整置顶顺序。');
+  };
+  const moveNormal = (id, dir) => {
+    const idx = allNormal.findIndex((i) => i.id === id);
+    const target = idx + dir;
+    if (idx < 0 || target < 0 || target >= allNormal.length) return;
+    const beforeId = dir < 0 ? allNormal[idx - 1].id : (allNormal[idx + 2]?.id ?? null);
+    const moves = [...pl.rule.moves.filter((m) => m.id !== id), {id, beforeId}];
+    savePlaylistRule({...pl.rule, moves}, '已微调歌单位置，其余歌单保持当前排序。');
+  };
+  const resetItemMove = (id) => {
+    const moves = pl.rule.moves.filter((m) => m.id !== id);
+    savePlaylistRule({...pl.rule, moves}, '已恢复该歌单的自然排序位置。');
+  };
+
+  const makeRow = (item, index, isPinned) => {
+    const metaBits = [item.trackCount + ' 首'];
+    if (item.createdAt) metaBits.push('创建 ' + formatDateShort(item.createdAt));
+    if (!item.owned) metaBits.push('收藏');
+    const rowBtns = [];
+    if (isPinned) {
+      const pIdx = allPinned.findIndex((x) => x.id === item.id);
+      const up = button('', () => movePinned(item.id, -1), 'quiet', 'up');
+      up.title = '上移'; up.disabled = searching || pIdx <= 0;
+      const down = button('', () => movePinned(item.id, 1), 'quiet', 'down');
+      down.title = '下移'; down.disabled = searching || pIdx >= allPinned.length - 1;
+      rowBtns.push(up, down, button('取消置顶', () => unpinItem(item.id), 'quiet'));
+    } else {
+      const nIdx = allNormal.findIndex((x) => x.id === item.id);
+      const up = button('', () => moveNormal(item.id, -1), 'quiet', 'up');
+      up.title = searching ? '清空搜索词后可上下微调' : '上移一位';
+      up.disabled = searching || nIdx <= 0;
+      const down = button('', () => moveNormal(item.id, 1), 'quiet', 'down');
+      down.title = searching ? '清空搜索词后可上下微调' : '下移一位';
+      down.disabled = searching || nIdx >= allNormal.length - 1;
+      if (item.moved) rowBtns.push(button('还原位置', () => resetItemMove(item.id), 'quiet'));
+      rowBtns.push(up, down, button('置顶', () => pinItem(item.id), '', 'pin'));
+    }
+    return el('div', {class: 'pl-row' + (isPinned ? ' is-pinned' : '')}, [
+      el('span', {class: 'pl-rank'}, [isPinned ? '顶 ' + (index + 1) : String(index + 1)]),
+      el('div', {class: 'pl-info'}, [
+        el('div', {class: 'pl-title-line'}, [
+          el('strong', {title: item.title}, [item.title]),
+          isPinned ? pill('warn', '置顶') : (item.moved ? pill('', '已微调') : null),
+        ]),
+        el('span', {class: 'pl-meta'}, [metaBits.join(' · ')]),
+      ]),
+      el('div', {class: 'pl-row-actions'}, rowBtns),
+    ]);
+  };
+
+  const parts = [];
+  const summaryText = (searching
+    ? '搜索命中 ' + (shownPinned.length + shownNormal.length) + ' / ' + pl.items.length + ' 张歌单'
+    : '共 ' + pl.items.length + ' 张歌单')
+    + ' · 置顶 ' + allPinned.length + ' 张'
+    + (pl.rule.moves.length ? ' · 手动微调 ' + pl.rule.moves.length + ' 张' : '');
+  const summaryActions = [];
+  if (pl.rule.moves.length) {
+    summaryActions.push(button('清空微调', () => savePlaylistRule({...pl.rule, moves: []}, '已清空手动微调。'), 'quiet'));
+  }
+  if (pl.rule.mode !== 'original' || pl.rule.pinnedIds.length || pl.rule.moves.length) {
+    summaryActions.push(button('全部恢复原顺序', () => {
+      if (!window.confirm('取消全部置顶与自定义排序，恢复平台原始顺序吗？')) return;
+      savePlaylistRule({mode: 'original', pinnedIds: [], moves: []}, '已恢复平台原始顺序。');
+      const sel = document.querySelector('#pl-mode-select');
+      if (sel) sel.value = 'original';
+    }, 'danger'));
+  }
+  parts.push(el('div', {class: 'pl-section-head'}, [muted(summaryText), actions(...summaryActions)]));
+
+  if (shownPinned.length) {
+    parts.push(el('div', {class: 'pl-section'}, [
+      el('div', {class: 'pl-section-head'}, [el('strong', {}, ['置顶歌单（始终排在最前面）']), muted(shownPinned.length + ' 张')]),
+      el('div', {class: 'pl-list'}, shownPinned.map((item, idx) => makeRow(item, idx, true))),
+    ]));
+  }
+
+  const visibleNormal = shownNormal.slice(0, pl.limit);
+  parts.push(el('div', {class: 'pl-section'}, [
+    el('div', {class: 'pl-section-head'}, [
+      el('strong', {}, [allPinned.length ? '其余歌单（按上方排序方式排列）' : '全部歌单']),
+      muted(searching ? '可直接在搜索结果里点「置顶」' : '可置顶，或用 ↑ ↓ 微调单个歌单位置'),
+    ]),
+    visibleNormal.length
+      ? el('div', {class: 'pl-list'}, visibleNormal.map((item, idx) => makeRow(item, idx, false)))
+      : muted(searching ? '没有找到包含「' + pl.query.trim() + '」的歌单。' : '当前没有其他歌单。'),
+    shownNormal.length > visibleNormal.length
+      ? actions(button('展开更多（还有 ' + (shownNormal.length - visibleNormal.length) + ' 张）', () => {
+        pl.limit += 120;
+        paintPlaylistSections(container);
+      }, 'quiet'))
+      : null,
+  ]));
+  container.replaceChildren(...parts.filter(Boolean));
+}
+
+function renderPlaylists() {
+  const pl = state.pl;
+  const header = el('div', {class: 'page-head'}, [
+    el('div', {}, [
+      title('歌单排序与置顶'),
+      muted('自定义排序与置顶会直接透传给 djay、Serato、rekordbox 和 VirtualDJ；调整完在 DJ 软件里刷新歌单即可生效。'),
+    ]),
+    actions(
+      state.providers.length ? syncCatalogButton('quiet') : null,
+      pl.provider ? button('刷新歌单', () => loadPlaylistsOrder({provider: pl.provider, refresh: true}), 'quiet', 'rescan') : null,
+    ),
+  ]);
+  if (!state.providers.length) {
+    view.replaceChildren(header, el('section', {class: 'card'}, [
+      el('h3', {}, ['还没有曲库插件']), muted('先添加插件并登录音乐账号，再在这里管理歌单排序。'), pluginManager(),
+    ]));
+    return;
+  }
+  const providerBar = pl.providers.length > 1 ? el('div', {class: 'actions pl-providers'}, pl.providers.map((p) => {
+    const btn = button(p.displayName, () => loadPlaylistsOrder({provider: p.id}), '');
+    btn.setAttribute('aria-pressed', String(p.id === pl.provider));
+    return btn;
+  })) : null;
+  const modeSelect = el('select', {
+    id: 'pl-mode-select',
+    'aria-label': '歌单基础排序方式',
+    onchange: () => savePlaylistRule({...pl.rule, mode: modeSelect.value}, '已切换基础排序方式，在 DJ 软件中刷新歌单即可生效。'),
+  }, PLAYLIST_MODES.map(([val, label]) => el('option', {value: val}, [label])));
+  modeSelect.value = pl.rule.mode || 'original';
+
+  const listsRoot = el('div', {id: 'pl-lists', class: 'pl-toolbar'});
+  const searchInput = el('input', {
+    type: 'search',
+    class: 'pl-search',
+    placeholder: '输入关键词实时检索歌单名称（几百张歌单也能秒搜并一键置顶）…',
+    'aria-label': '检索歌单名称',
+    value: pl.query,
+    oninput: () => {
+      pl.query = searchInput.value;
+      pl.limit = 80;
+      paintPlaylistSections(listsRoot);
+    },
+  });
+
+  if (!pl.loaded) {
+    listsRoot.append(muted('正在加载歌单…'));
+  } else if (pl.error) {
+    listsRoot.append(el('p', {class: 'warn'}, [pl.error]),
+      actions(button('重试读取歌单', () => loadPlaylistsOrder({provider: pl.provider, refresh: true}), 'primary', 'rescan')));
+  } else if (!pl.signedIn) {
+    listsRoot.append(muted('请先登录 ' + providerName(pl.provider) + ' 账号，再加载和排序歌单。'),
+      actions(button('前往登录', () => go('accounts'), 'primary', 'accounts')));
+  } else if (!pl.items.length) {
+    listsRoot.append(muted('当前账号下暂无歌单，或点击右上角「刷新歌单」重新获取。'));
+  } else {
+    paintPlaylistSections(listsRoot);
+  }
+
+  view.replaceChildren(
+    header,
+    el('section', {class: 'card pl-toolbar'}, [
+      providerBar,
+      el('div', {class: 'pl-controls'}, [modeSelect, searchInput]),
+      listsRoot,
+    ].filter(Boolean)),
+  );
+}
+
 function renderAccounts() {
   const header = el('div', {class: 'page-head'}, [
     el('div', {}, [
@@ -1299,12 +1681,31 @@ function gatewayOptions() {
     paint();
     notice('good', '网关已停止。重启音乐桥之前，网关不会自动启动。');
   }, 'danger'));
+  const gwStatusText = gatewayOn() ? (state.refreshNeeded || gw.needsRefresh ? '需刷新连接' : '运行中')
+    : gw.external ? '端口被占用' : gw.needsGateway ? '未启动' : '未使用';
+  const gwStatusTone = gatewayOn() && !state.refreshNeeded && !gw.needsRefresh ? 'pass' : gw.external ? 'bad' : gw.needsGateway ? 'warn' : '';
   return [
-    muted('VirtualDJ 插件直接连接本机曲库，无需启动网关或安装证书。'),
-    gw.needsGateway || gw.running ? muted('其他 DJ 软件通过网关连接曲库，需要使用本机的 443 端口和根证书。网关会临时修改 hosts 文件，停止网关或退出音乐桥后会自动还原。') : null,
-    el('p', {}, ['本机曲库服务（17650） · ' + (state.scan.catalogRunning ? '运行中' : '待检查')]),
-    el('p', {}, ['曲库网关（443） · ' + (gatewayOn() ? (state.refreshNeeded || gw.needsRefresh ? '需刷新连接' : '运行中') : gw.external ? '端口被占用' : gw.needsGateway ? '未启动' : '未使用')]),
-    gw.needsGateway ? el('p', {}, ['本机证书 · ' + (state.plan.certTrusted ? '已受信任' : '待验证')]) : null,
+    el('div', {class: 'service-item'}, [
+      el('div', {class: 'split'}, [
+        el('strong', {}, ['本机曲库服务（17650）']),
+        pill(state.scan.catalogRunning ? 'pass' : 'warn', state.scan.catalogRunning ? '运行中' : '待检查'),
+      ]),
+      muted('负责对接网易云 / QQ 音乐插件、拉取歌单与搜歌，直接供 VirtualDJ 原生插件连接，并向系统提供本机证书吊销校验。'),
+    ]),
+    el('div', {class: 'service-item'}, [
+      el('div', {class: 'split'}, [
+        el('strong', {}, ['曲库网关（443）']),
+        pill(gwStatusTone, gwStatusText),
+      ]),
+      muted('在本机 443 端口把 TIDAL / SoundCloud 入口流量转接到本机曲库，供 Serato、rekordbox、djay 使用（会临时托管对应域名的 hosts，停止网关或退出音乐桥后自动还原）。'),
+    ]),
+    gw.needsGateway ? el('div', {class: 'service-item'}, [
+      el('div', {class: 'split'}, [
+        el('strong', {}, ['本机证书']),
+        pill(state.plan.certTrusted ? 'pass' : 'warn', state.plan.certTrusted ? '已受信任' : '待验证'),
+      ]),
+      muted('让 DJ 软件信任本机 443 网关的 HTTPS 连接，仅在本机生效，可随时在「异常重置与卸载」中移除。'),
+    ]) : null,
     state.startError ? el('p', {class: 'warn'}, [state.startError]) : null,
     gw.domains?.length ? more('查看网关使用的域名', [muted(gw.domains.join('、'))]) : null,
     actions(...controls),

@@ -321,8 +321,9 @@ function createOnlineSource(options = {}) {
             } else combined.push(row);
           }
         }
-        plTotal = combined.length;
-        if (plLim > 0 && plOff < plTotal) plRows = combined.slice(plOff, plOff + plLim);
+        const ordered = ctx.services?.playlistOrder?.apply?.(ctx.providerName, combined) || combined;
+        plTotal = ordered.length;
+        if (plLim > 0 && plOff < plTotal) plRows = ordered.slice(plOff, plOff + plLim);
       } else {
         const effCtx = libProfiles?.[0] ? {authenticated: true, account: {...libProfiles[0], provider: ctx.providerName}} : context;
         const effUid = libProfiles?.[0]?.uid || uidOf(context);
@@ -336,8 +337,9 @@ function createOnlineSource(options = {}) {
             if (s?.id != null) ctx.services?.rememberPlaylistOwner?.(ctx.providerName, String(s.id), libProfiles[0].id);
           }
         }
-        plTotal = merged.length;
-        if (plLim > 0 && plOff < plTotal) plRows = merged.slice(plOff, plOff + plLim);
+        const ordered = ctx.services?.playlistOrder?.apply?.(ctx.providerName, merged) || merged;
+        plTotal = ordered.length;
+        if (plLim > 0 && plOff < plTotal) plRows = ordered.slice(plOff, plOff + plLim);
       }
     }
     const items = fixedItems.map((f) => ({path: ids.folderPath(ctx.slot, ctx.providerName, f.kind), name: f.name, kind: f.kind}));

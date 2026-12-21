@@ -479,10 +479,14 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
   const cachedUserPlaylists = (uid, limit, offset, signal, {withAccount = false} = {}) => {
     checkSync();
     const toPage = (snapshot) => {
-      const page = sliceSnapshot(snapshot, limit, offset);
+      const orderedItems = typeof services?.playlistOrder?.apply === 'function'
+        ? services.playlistOrder.apply(primary, snapshot?.items || [])
+        : (snapshot?.items || []);
+      const orderedSnap = orderedItems === snapshot?.items ? snapshot : {...snapshot, items: orderedItems};
+      const page = sliceSnapshot(orderedSnap, limit, offset);
       // A complete local snapshot can drive continuation links even when the provider omits its total.
-      if (cacheScope === 'sc' && page.total == null) page.total = snapshot.items.length;
-      catalogEvent('playlists', 'ok', {limit, offset, count: page.items.length, total: snapshot.items.length});
+      if (cacheScope === 'sc' && page.total == null) page.total = orderedItems.length;
+      catalogEvent('playlists', 'ok', {limit, offset, count: page.items.length, total: orderedItems.length});
       return page;
     };
     const p = policy();
@@ -621,6 +625,7 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
     runWithAccount, runWithPlaybackAccount, runWithPlaylistOwner,
     accountRevision, playbackRevision, playbackCacheScope, requireWriter,
     cachedRead, cachedUserPlaylists, cachedPlaylistWindow, cachedLikedWindow,
+    resetHeadProbe: () => headProbes.clear(),
   };
 }
 

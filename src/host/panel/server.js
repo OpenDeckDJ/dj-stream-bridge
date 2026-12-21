@@ -8,12 +8,16 @@ const {discoverEntryModules} = require('../entries');
 const {installedPluginsInDir, installPluginBuffer} = require('../plugins');
 const {createAudioSettingsStore} = require('../catalog/audio-settings');
 const {createSlotAccountsStore} = require('../accounts/slot-accounts');
+const {createPlaylistOrderStore} = require('../catalog/playlist-order');
 const {recordDiagnostic, readDiagnostics} = require('../diagnostics');
 const {writeDesktopLog} = require('./desktop-log');
 
 const BODY_LIMIT = 64 * 1024;
 const PLUGIN_UPLOAD_LIMIT = 2 * 1024 * 1024;
-const STATIC_TYPES = {'index.html': 'text/html; charset=utf-8', 'style.css': 'text/css; charset=utf-8', 'app.js': 'text/javascript; charset=utf-8'};
+const STATIC_TYPES = {
+  'index.html': 'text/html; charset=utf-8', 'style.css': 'text/css; charset=utf-8',
+  'app.js': 'text/javascript; charset=utf-8', 'logo.png': 'image/png',
+};
 const SENSITIVE_KEY = /cookie|token|password|secret|authorization|credential|private.?key|set-cookie/i;
 const CLIENT_NAME = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const PROVIDER_NAME = /^[a-z0-9][a-z0-9-]{1,31}$/;
@@ -100,6 +104,9 @@ function createPanelServer(options = {}) {
   );
   const slotAccounts = options.slotAccounts || createSlotAccountsStore(
     options.slotAccountsFile || (options.stateDir ? path.join(options.stateDir, 'slot-accounts.json') : null),
+  );
+  const playlistOrder = options.playlistOrder || createPlaylistOrderStore(
+    options.playlistOrderFile || (options.stateDir ? path.join(options.stateDir, 'playlist-order.json') : null),
   );
   const gateway = options.gateway || {
     status: async () => {
@@ -711,6 +718,50 @@ function createPanelServer(options = {}) {
       note(res, {kind: 'logout', affected: (result.affected || []).length}, {count: (result.affected || []).length});
       return ok(res, {...result, bindings: bindings.snapshot()});
     }
+    if (m === 'GET' && r === '/panel/v1/playlists/order') {
+      const view = bindingsView();
+      const available = view.providerOptions.filter((p) => p.installed).map(({id, displayName}) => ({id, displayName}));
+      const requested = url.searchParams.get('provider') || '';
+      const selectedProvider = (PROVIDER_NAME.test(requested) && available.some((p) => p.id === requested))
+        ? requested : (available[0]?.id || null);
+      const refresh = url.searchParams.get('refresh') === '1';
+      if (!selectedProvider) {
+        return ok(res, {providers: available, selectedProvider: null, rule: {mode: 'original', pinnedIds: [], moves: []}, items: [], total: 0, signedIn: false, error: null});
+      }
+      const rule = playlistOrder.get(selectedProvider);
+      let items = [], signedIn = false, error = null;
+      if (typeof options.onListPlaylists === 'function') {
+        try {
+          const loaded = await options.onListPlaylists(selectedProvider, {refresh});
+          signedIn = Boolean(loaded?.signedIn);
+          const rawItems = Array.isArray(loaded?.items) ? loaded.items.map((row, origIndex) => ({...row, origIndex})) : [];
+          const ordered = playlistOrder.apply(selectedProvider, rawItems);
+          const pinnedSet = new Set(rule.pinnedIds);
+          const movedSet = new Set(rule.moves.map((item) => item.id));
+          items = ordered.map((row) => ({
+            id: String(row.id),
+            title: String(row.title || '未命名歌单'),
+            trackCount: Number(row.trackCount || 0) || 0,
+            createdAt: row.createdAt || null,
+            updatedAt: row.updatedAt || null,
+            owned: row.owned !== false,
+            origIndex: row.origIndex,
+            pinned: pinnedSet.has(String(row.id)),
+            moved: movedSet.has(String(row.id)),
+          }));
+        } catch (err) {
+          error = err?.message || '暂时无法读取歌单列表，请稍后重试。';
+        }
+      }
+      return ok(res, {providers: available, selectedProvider, rule, items, total: items.length, signedIn, error});
+    }
+    if (m === 'PUT' && (match = r.match(/^\/panel\/v1\/playlists\/order\/([a-z0-9][a-z0-9-]{1,31})$/))) {
+      res.panelAction = 'playlist_order';
+      const body = await jsonBody(req, 256 * 1024);
+      const rule = playlistOrder.save(match[1], body);
+      note(res, {kind: 'playlist_order', provider: match[1], count: rule.pinnedIds.length + rule.moves.length}, {status: 'pass', count: rule.pinnedIds.length + rule.moves.length});
+      return ok(res, {provider: match[1], rule});
+    }
     if (m === 'POST' && r === '/panel/v1/catalog/sync') {
       res.panelAction = 'catalog_sync';
       const synced = typeof options.onSyncCatalog === 'function' ? await options.onSyncCatalog() : null;
@@ -850,7 +901,7 @@ function createPanelServer(options = {}) {
       res.writeHead(302, {...SECURITY_HEADERS, Location: '/', 'Set-Cookie': 'panel_session=' + sid + '; HttpOnly; SameSite=Strict; Path=/'});
       return res.end();
     }
-    if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/style.css' || url.pathname === '/app.js')) {
+    if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/style.css' || url.pathname === '/app.js' || url.pathname === '/logo.png')) {
       const name = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
       const file = path.join(staticDir, name);
       if (STATIC_TYPES[name] && inside(file, staticDir) && fs.existsSync(file)) {

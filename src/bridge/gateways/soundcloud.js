@@ -208,6 +208,14 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
   }
 
   const uidOf = () => gw.accountUid() || '1';
+  const safeInt31User = (uid) => {
+    const s = String(uid || '');
+    if (/^[1-9]\d{0,9}$/.test(s)) {
+      const n = Number(s);
+      if (n > 0 && n <= 2147483647) return n;
+    }
+    return hashId('user:' + (s || '1'));
+  };
   const transcodingOf = (numeric, duration, mode) => (mode === 'hls'
     ? {url: PARTNER_HOST + '/media/' + numeric + '/hls?__p=' + encodeURIComponent(primary), preset: 'aac_160k', duration, snipped: false, format: {protocol: 'hls', mime_type: 'audio/mp4'}}
     : {url: PARTNER_HOST + '/media/' + numeric + '/progressive?__p=' + encodeURIComponent(primary), preset: 'mp3_128k', duration, snipped: false, format: {protocol: 'progressive', mime_type: 'audio/mpeg'}});
@@ -255,22 +263,33 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     return best;
   }
 
-  function playlistBody(row, tracks, {fixedNumeric} = {}) {
+  function playlistBody(row, tracks, {fixedNumeric, sharing} = {}) {
     const numeric = fixedNumeric ?? numericId(String(row.id), 'playlist');
-    const creatorId = hashId('creator:' + (row.creator?.name || 'unknown'));
+    const meUid = String(uidOf());
+    const meId = safeInt31User(meUid);
+    const account = gw.currentAccount() || {};
+    const isOwned = row.owned === true || (row.owned !== false && !row.favorited && (row.creator?.id == null || String(row.creator.id) === meUid));
+    const creatorId = isOwned ? meId : hashId('creator:' + (row.creator?.id || row.creator?.name || 'unknown'));
+    const creatorName = row.creator?.name || (isOwned ? (account.nickname || account.nick || account.name || '本地桥') : '本地桥');
     const mapped = Array.isArray(tracks) ? tracks.map(trackBody) : [];
     const createdAt = row.createdAt || '2020-01-01T00:00:00Z';
     const lastModified = latestIso(row.trackUpdatedAt, row.updatedAt) || createdAt;
+    const urn = 'soundcloud:playlists:' + numeric;
+    const shareMode = (sharing || row.sharing) === 'private' ? 'private' : 'public';
     return copyPlaylistMeta({
-      id: numeric, kind: 'playlist', urn: 'soundcloud:playlists:' + numeric,
+      id: numeric, kind: 'playlist', urn,
+      uri: PARTNER_HOST + '/playlists/' + urn,
+      tracks_uri: PARTNER_HOST + '/playlists/' + urn + '/tracks',
+      user_id: creatorId,
       title: row.title, description: row.description || '',
       track_count: row.trackCount ?? mapped.length,
       duration: mapped.reduce((sum, item) => sum + Number(item.duration || 0), 0),
-      is_album: false, playlist_type: 'playlist', set_type: 'playlist', sharing: 'public',
+      is_album: false, playlist_type: 'playlist', set_type: 'playlist',
+      sharing: shareMode, public: shareMode !== 'private', secret_token: null,
       artwork_url: artworkUrl(row.cover),
       created_at: createdAt, display_date: createdAt, last_modified: lastModified,
       permalink_url: 'https://soundcloud.com/local/sets/' + numeric,
-      user: {id: creatorId, kind: 'user', urn: 'soundcloud:users:' + creatorId, username: row.creator?.name || '本地桥', permalink_url: 'https://soundcloud.com/local'},
+      user: {id: creatorId, kind: 'user', urn: 'soundcloud:users:' + creatorId, username: creatorName, permalink_url: 'https://soundcloud.com/' + creatorId},
       tracks: mapped,
     }, row);
   }
@@ -425,12 +444,12 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
   }
 
   function userBody() {
-    const uid = uidOf(), account = gw.currentAccount() || {};
+    const uid = uidOf(), meId = safeInt31User(uid), account = gw.currentAccount() || {};
     const name = account.nickname || account.nick || account.name || ('bridge-' + primary);
     const product = {id: 'go-plus', name: 'SoundCloud Go+'};
     return {
-      id: Number(uid) || 1, kind: 'user', urn: 'soundcloud:users:' + uid, username: name, permalink: name,
-      permalink_url: 'https://soundcloud.com/' + uid, full_name: name, first_name: name, last_name: '',
+      id: meId, kind: 'user', urn: 'soundcloud:users:' + meId, username: name, permalink: name,
+      permalink_url: 'https://soundcloud.com/' + meId, full_name: name, first_name: name, last_name: '',
       country: 'CN', country_code: 'CN', avatar_url: '', description: '',
       created_at: '2020-01-01T00:00:00Z', last_modified: '2020-01-01T00:00:00Z',
       verified: true, primary_email_confirmed: true, plan: 'go_plus',
@@ -524,13 +543,21 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
   }
 
   function extractTrackRefs(value) {
+    if (value == null) return [];
+    if (typeof value === 'number' && Number.isFinite(value)) return [String(value)];
     if (typeof value === 'string') return value.split(',').map((s) => s.trim()).filter(Boolean);
-    if (!Array.isArray(value)) return [];
+    if (!Array.isArray(value)) {
+      if (typeof value === 'object') {
+        const ref = value.track_urn ?? value.trackUrn ?? value.urn ?? value.id ?? value.track_id ?? value.trackId ?? value.track?.urn ?? value.track?.id;
+        return ref != null && String(ref).trim() ? [String(ref).trim()] : [];
+      }
+      return [];
+    }
     const out = [];
     for (const item of value) {
       if (item == null) continue;
       if (typeof item === 'object') {
-        const ref = item.urn ?? item.id ?? item.track_id ?? item.trackId;
+        const ref = item.track_urn ?? item.trackUrn ?? item.urn ?? item.id ?? item.track_id ?? item.trackId ?? item.track?.urn ?? item.track?.id;
         if (ref != null && String(ref).trim()) out.push(String(ref).trim());
       } else if (String(item).trim()) {
         out.push(String(item).trim());
@@ -539,7 +566,34 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     return out;
   }
 
-  async function dispatchLibraryWrite(req, res, p) {
+  function collectWriteTrackRefs(pathParam, body, plBody, q) {
+    const out = [];
+    const seen = new Set();
+    const pushAll = (val) => {
+      for (const ref of extractTrackRefs(val)) {
+        if (ref && !seen.has(ref)) { seen.add(ref); out.push(ref); }
+      }
+    };
+    if (pathParam) pushAll(decodeURIComponent(pathParam));
+    for (const candidate of [
+      body.track_ids, body.trackIds, body.track_urns, body.trackUrns, body.urns, body.ids,
+      body.tracks, body.items, body.track_urn, body.trackUrn, body.track_id, body.trackId,
+      body.urn, body.id, body.track,
+      plBody.tracks, plBody.track_urns, plBody.trackUrns, plBody.track_ids, plBody.trackIds,
+      plBody.urns, plBody.items, plBody.track,
+    ]) pushAll(candidate);
+    for (const [k, v] of Object.entries(body || {})) {
+      if (/(?:^tracks|^track_ids|^track_urns|\[tracks\])(?:\[\])?(?:\[(?:urn|id)\])?$/i.test(k)) pushAll(v);
+    }
+    if (q) {
+      for (const key of ['track_ids', 'trackIds', 'track_urns', 'trackUrns', 'urns', 'ids', 'track_urn', 'trackUrn', 'track_id', 'trackId', 'urn', 'id']) {
+        for (const val of q.getAll(key)) pushAll(val);
+      }
+    }
+    return out;
+  }
+
+  async function dispatchLibraryWrite(req, res, p, q) {
     if (req.method === 'GET' || req.method === 'HEAD') return false;
     const createPath = p === '/playlists' || p === '/me/playlists' || p === '/users/me/playlists' || /^\/users\/[^/]+\/playlists$/.test(p);
     const playlistOne = /^\/playlists\/([^/]+)$/.exec(p);
@@ -548,39 +602,65 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     const likePlaylist = /\/(?:likes|favorites)\/playlists(?:\/|$)/.test(p);
     const library = /^\/me\/library/.test(p) || p === '/collections' || /^\/experiences\//.test(p);
     if (!createPath && !playlistOne && !playlistTracks && !likeTrack && !likePlaylist && !library) return false;
+    let bodyKeys = '';
+    const opLabel = createPath ? 'create-playlist' : playlistTracks ? 'playlist-tracks' : playlistOne ? 'playlist' : likeTrack ? 'like-track' : 'library';
     try {
       await gw.requireWriter();
       const body = await readJsonBody(req, {formFallback: true});
+      bodyKeys = Object.keys(body || {}).slice(0, 8).join(',');
       const plBody = body.playlist && typeof body.playlist === 'object' ? body.playlist : body;
       const base = {
         provider, cache: libraryCache, catalog, providerName: primary,
         accountRevision: gw.accountRevision(), resolveTrackId: resolveClientTrack, log,
       };
-      const run = (work) => gw.runWithAccount(work);
+      const run = (work) => gw.runWithAccount(work, true);
+      const runForPlaylist = (id, work) => gw.runWithPlaylistOwner(id, work, true);
+      const loadUpdatedPlaylist = async (id, fallbackMeta = {}) => {
+        let meta = fallbackMeta, items = [];
+        try {
+          const [m, pg] = await Promise.all([
+            runForPlaylist(id, () => catalog.playlist(id)),
+            runForPlaylist(id, () => catalog.playlistTracks(id, {limit: 500, offset: 0})),
+          ]);
+          if (m) meta = m;
+          items = pg?.items || [];
+        } catch {}
+        return {meta, items};
+      };
       if (likePlaylist || (library && !createPath)) { await run(() => commitCatalogWrite({...base, op: 'favoritePlaylist'})); return json(res, 200, {status: 'ok'}), true; }
       if (likeTrack) { await run(() => commitCatalogWrite({...base, op: 'like', trackId: decodeURIComponent(likeTrack[1]), liked: req.method !== 'DELETE'})); return json(res, 200, {status: 'ok'}), true; }
       if (createPath && req.method === 'POST') {
-        const title = plBody.title || plBody.name || body.title || body.name;
+        const title = plBody.title ?? plBody.name ?? body.title ?? body.name ?? body['playlist[title]'] ?? body['playlist[name]'] ?? q?.get('title') ?? q?.get('name');
+        const sharing = plBody.sharing ?? body.sharing ?? body['playlist[sharing]'] ?? q?.get('sharing');
         const created = await run(() => commitCatalogWrite({...base, op: 'create', name: title}));
-        const initialRefs = extractTrackRefs(plBody.tracks ?? body.track_ids ?? body.trackIds);
+        const initialRefs = collectWriteTrackRefs(null, body, plBody, q);
         if (initialRefs.length) {
           await run(() => commitCatalogWrite({...base, op: 'add', playlistId: String(created.id), trackIds: initialRefs}));
         }
+        gw.resetHeadProbe?.();
+        numericId(String(created.id), 'playlist');
+        writeIdStoreNow();
         let tracks = [];
         try { tracks = (await run(() => catalog.playlistTracks(String(created.id), {limit: 500, offset: 0})))?.items || []; } catch {}
-        return json(res, 201, playlistBody({...created, trackCount: tracks.length || created.trackCount || 0}, tracks)), true;
+        const nowIso = new Date().toISOString();
+        log('[sc-write] POST create-playlist status=201');
+        return json(res, 201, playlistBody({
+          ...created, owned: true, editable: true, deletable: true,
+          createdAt: created.createdAt || nowIso, updatedAt: created.updatedAt || nowIso,
+          trackCount: tracks.length || created.trackCount || 0,
+        }, tracks, {sharing})), true;
       }
       if (playlistOne && (req.method === 'PUT' || req.method === 'PATCH')) {
         const id = rawId(parseRef(playlistOne[1]).id, 'playlist');
-        const newTitle = plBody.title ?? plBody.name ?? body.title ?? body.name;
+        const newTitle = plBody.title ?? plBody.name ?? body.title ?? body.name ?? body['playlist[title]'] ?? body['playlist[name]'] ?? q?.get('title') ?? q?.get('name');
         const rawTracksField = plBody.tracks !== undefined ? plBody.tracks : body.tracks;
         const hasTracks = Array.isArray(rawTracksField);
         let updated = null;
         if (newTitle != null && String(newTitle).trim()) {
-          updated = await run(() => commitCatalogWrite({...base, op: 'update', playlistId: id, name: String(newTitle)}));
+          updated = await runForPlaylist(id, () => commitCatalogWrite({...base, op: 'update', playlistId: id, name: String(newTitle)}));
         }
         if (hasTracks) {
-          const curPage = await run(() => catalog.playlistTracks(id, {limit: 500, offset: 0}));
+          const curPage = await runForPlaylist(id, () => catalog.playlistTracks(id, {limit: 500, offset: 0}));
           const curRaw = (curPage?.items || []).map((t) => String(t.id));
           const curSet = new Set(curRaw);
           const wantedRefs = extractTrackRefs(rawTracksField);
@@ -593,44 +673,56 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
           const toAdd = wantedRaw.filter((r) => !curSet.has(r));
           const toRemove = curRaw.filter((r) => !wantedSet.has(r));
           if (toAdd.length) {
-            await run(() => commitCatalogWrite({...base, op: 'add', playlistId: id, trackIds: toAdd.map((r) => String(numericId(r, 'track')))}));
+            await runForPlaylist(id, () => commitCatalogWrite({...base, op: 'add', playlistId: id, trackIds: toAdd.map((r) => String(numericId(r, 'track')))}));
           }
           for (const r of toRemove) {
-            await run(() => commitCatalogWrite({...base, op: 'remove', playlistId: id, trackId: String(numericId(r, 'track'))}));
+            await runForPlaylist(id, () => commitCatalogWrite({...base, op: 'remove', playlistId: id, trackId: String(numericId(r, 'track'))}));
           }
         }
         if (!updated && !hasTracks) {
-          updated = await run(() => commitCatalogWrite({...base, op: 'update', playlistId: id, name: newTitle}));
+          updated = await runForPlaylist(id, () => commitCatalogWrite({...base, op: 'update', playlistId: id, name: newTitle}));
         }
-        let meta = updated || {id, title: newTitle || ''}, items = [];
-        try {
-          const [m, pg] = await Promise.all([
-            run(() => catalog.playlist(id)),
-            run(() => catalog.playlistTracks(id, {limit: 500, offset: 0})),
-          ]);
-          if (m) meta = m;
-          items = pg?.items || [];
-        } catch {}
+        gw.resetHeadProbe?.();
+        const {meta, items} = await loadUpdatedPlaylist(id, updated || {id, title: newTitle || ''});
+        log('[sc-write] ' + req.method + ' playlist status=200');
         return json(res, 200, playlistBody(meta, items)), true;
       }
       if (playlistOne && req.method === 'DELETE') {
         const id = rawId(parseRef(playlistOne[1]).id, 'playlist');
-        await run(() => commitCatalogWrite({...base, op: 'delete', playlistId: id}));
+        await runForPlaylist(id, () => commitCatalogWrite({...base, op: 'delete', playlistId: id}));
+        gw.resetHeadProbe?.();
+        log('[sc-write] DELETE playlist status=200');
         return json(res, 200, {id, deleted: true}), true;
       }
-      if (playlistTracks && req.method === 'POST') {
+      if (playlistTracks && (req.method === 'POST' || req.method === 'PUT')) {
         const id = rawId(parseRef(playlistTracks[1]).id, 'playlist');
-        const list = extractTrackRefs(body.track_ids ?? body.trackIds ?? plBody.tracks);
-        const r = await run(() => commitCatalogWrite({...base, op: 'add', playlistId: id, trackIds: list}));
-        return json(res, 200, {id, changed: Number.isFinite(r.added) ? r.added : null}), true;
+        const list = collectWriteTrackRefs(playlistTracks[2], body, plBody, q);
+        const r = await runForPlaylist(id, () => commitCatalogWrite({...base, op: 'add', playlistId: id, trackIds: list}));
+        gw.resetHeadProbe?.();
+        const {meta, items} = await loadUpdatedPlaylist(id, {id, title: '歌单', owned: true, editable: true, deletable: true});
+        log('[sc-write] ' + req.method + ' playlist-tracks status=200 added=' + list.length);
+        return json(res, 200, {...playlistBody(meta, items), changed: Number.isFinite(r.added) ? r.added : list.length}), true;
       }
-      if (playlistTracks && req.method === 'DELETE' && playlistTracks[2]) {
+      if (playlistTracks && req.method === 'DELETE') {
         const id = rawId(parseRef(playlistTracks[1]).id, 'playlist');
-        const r = await run(() => commitCatalogWrite({...base, op: 'remove', playlistId: id, trackId: String(parseRef(playlistTracks[2]).id)}));
-        return json(res, 200, {id, changed: Number.isFinite(r.removed) ? r.removed : null}), true;
+        const list = collectWriteTrackRefs(playlistTracks[2], body, plBody, q);
+        if (!list.length) return json(res, 400, {error: '缺少要移除的曲目', code: 'invalid_argument'}), true;
+        let changed = 0;
+        for (const ref of list) {
+          const r = await runForPlaylist(id, () => commitCatalogWrite({...base, op: 'remove', playlistId: id, trackId: String(parseRef(ref).id)}));
+          if (Number.isFinite(r?.removed)) changed += r.removed;
+        }
+        gw.resetHeadProbe?.();
+        const {meta, items} = await loadUpdatedPlaylist(id, {id, title: '歌单', owned: true, editable: true, deletable: true});
+        log('[sc-write] DELETE playlist-tracks status=200 removed=' + changed);
+        return json(res, 200, {...playlistBody(meta, items), changed: changed || list.length}), true;
       }
       return json(res, 405, {error: '不支持该请求方法', code: 'method_not_allowed'}), true;
-    } catch (error) { return sendFailure(res, error), true; }
+    } catch (error) {
+      const m = providerStatus(error);
+      log('[sc-write] ' + req.method + ' ' + opLabel + ' status=' + m.status + ' code=' + m.code + (bodyKeys ? ' keys=' + bodyKeys : ''));
+      return sendFailure(res, error), true;
+    }
   }
 
   async function route(req, res, url) {
@@ -641,7 +733,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     const readOnly = req.method === 'GET' || req.method === 'HEAD';
     log('[sc] ' + req.method + ' ' + path.split('/')[1]);
 
-    if (await dispatchLibraryWrite(req, res, path)) return;
+    if (await dispatchLibraryWrite(req, res, path, q)) return;
     if (loginGate && p.startsWith('/__login')) {
       const next = q.get('next') || ('/authorize' + url.search);
       if (await loginGate.handle(req, res, url, next)) return;

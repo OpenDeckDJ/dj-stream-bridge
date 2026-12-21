@@ -140,11 +140,19 @@ function renderIconPng(size) {
   return encodePng(size, buf);
 }
 
+function assetIconPng(size) {
+  const file = path.join(__dirname, 'assets', 'icon-' + size + '.png');
+  try {
+    if (fs.existsSync(file)) return fs.readFileSync(file);
+  } catch {}
+  return renderIconPng(size);
+}
+
 function buildIcnsBuffer() {
   const entries = [
-    ['ic07', renderIconPng(128)],
-    ['ic08', renderIconPng(256)],
-    ['ic09', renderIconPng(512)],
+    ['ic07', assetIconPng(128)],
+    ['ic08', assetIconPng(256)],
+    ['ic09', assetIconPng(512)],
   ];
   const chunks = entries.map(([type, png]) => {
     const h = Buffer.alloc(8);
@@ -161,7 +169,7 @@ function buildIcnsBuffer() {
 
 function buildIcoBuffer() {
   const sizes = [16, 32, 48, 256];
-  const pngs = sizes.map((s) => ({size: s, data: renderIconPng(s)}));
+  const pngs = sizes.map((s) => ({size: s, data: assetIconPng(s)}));
   const header = Buffer.alloc(6);
   header.writeUInt16LE(0, 0);
   header.writeUInt16LE(1, 2);

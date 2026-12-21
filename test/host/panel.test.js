@@ -1521,3 +1521,65 @@ test('插件版本号与发布日期在列表、上传、桌面日志和一键�
   assert.match(log, /legacy\s+version=未标注\s+releaseDate=未知/);
   assert.match(log, /action=catalog_sync\s+status=pass/);
 });
+
+test('面板提供 3D 转盘 logo.png，并支持歌单排序、置顶与不置顶单条微调持久化和跨进程热重载', async (t) => {
+  const {createPlaylistOrderStore, applyPlaylistOrder} = require('../../src/host/catalog/playlist-order');
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const orderFile = path.join(dir, 'shared', 'playlist-order.json');
+  const storeA = createPlaylistOrderStore(orderFile);
+  const storeB = createPlaylistOrderStore(orderFile);
+  const sample = [
+    {id: 'p1', title: 'Zulu Set', trackCount: 5, createdAt: '2024-01-01T00:00:00.000Z', owned: true},
+    {id: 'p2', title: 'Alpha Warmup', trackCount: 30, createdAt: '2026-06-01T00:00:00.000Z', owned: true},
+    {id: 'p3', title: 'House Peak', trackCount: 18, createdAt: '2025-03-10T00:00:00.000Z', owned: true},
+    {id: 'p4', title: 'Closing Chill', trackCount: 10, createdAt: '2025-11-20T00:00:00.000Z', owned: true},
+  ];
+  const panel = await openPanel({
+    stateDir: path.join(dir, 'state'),
+    playlistOrder: storeA,
+    bindings: {
+      snapshot: () => ({revision: 1, clients: []}),
+      providers: () => [{id: 'amber', displayName: '琥珀曲库'}],
+    },
+    onListPlaylists: async (providerId) => ({signedIn: providerId === 'amber', items: sample}),
+  });
+  t.after(() => panel.close());
+  const session = await sessionFor(panel);
+  const headers = writeHeaders(panel, session);
+
+  // 1) /logo.png serves PNG bytes
+  const logoRes = await fetch('http://127.0.0.1:' + panel.port + '/logo.png');
+  assert.equal(logoRes.status, 200);
+  assert.equal(logoRes.headers.get('content-type'), 'image/png');
+  const logoBuf = Buffer.from(await logoRes.arrayBuffer());
+  assert.deepEqual([...logoBuf.subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47]);
+
+  // 2) Initial order keeps platform original order ("收到什么排什么")
+  const init = await request(panel.port, {path: '/panel/v1/playlists/order?provider=amber', headers: {cookie: session.cookie}});
+  assert.equal(init.status, 200);
+  assert.deepEqual(init.json.data.items.map((x) => x.id), ['p1', 'p2', 'p3', 'p4']);
+
+  // 3) Save pinned + name_asc + non-pinned custom move (move p1 before p3 while keeping rest sorted)
+  const saved = await request(panel.port, {
+    method: 'PUT',
+    path: '/panel/v1/playlists/order/amber',
+    headers,
+    body: JSON.stringify({mode: 'name_asc', pinnedIds: ['p4'], moves: [{id: 'p1', beforeId: 'p3'}]}),
+  });
+  assert.equal(saved.status, 200);
+
+  const after = await request(panel.port, {path: '/panel/v1/playlists/order?provider=amber', headers: {cookie: session.cookie}});
+  // Pinned p4 first; non-pinned name_asc is [p2 (Alpha), p3 (House), p1 (Zulu)] -> move p1 before p3 -> [p2, p1, p3]
+  assert.deepEqual(after.json.data.items.map((x) => x.id), ['p4', 'p2', 'p1', 'p3']);
+  assert.equal(after.json.data.items[0].pinned, true);
+  assert.equal(after.json.data.items[2].moved, true);
+
+  // 4) Independent second process store hot-reloads file automatically and applies identically to TIDAL uuid shapes
+  const tidalShapes = sample.map((x) => ({uuid: 'pl_amber:' + x.id, title: x.title, numberOfTracks: x.trackCount, createdAt: x.createdAt}));
+  assert.deepEqual(storeB.apply('amber', tidalShapes).map((x) => x.uuid), ['pl_amber:p4', 'pl_amber:p2', 'pl_amber:p1', 'pl_amber:p3']);
+
+  // 5) created_desc sort puts newest first with missing dates at the bottom
+  const byCreated = applyPlaylistOrder([...sample, {id: 'p5', title: 'No Date'}], {mode: 'created_desc', pinnedIds: [], moves: []});
+  assert.deepEqual(byCreated.map((x) => x.id), ['p2', 'p4', 'p3', 'p1', 'p5']);
+});

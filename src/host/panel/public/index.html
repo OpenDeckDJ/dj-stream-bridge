@@ -4,22 +4,25 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>DJ 音乐桥 · 本机控制面板</title>
+  <link rel="icon" type="image/png" href="/logo.png">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
   <dialog id="welcome" aria-labelledby="welcome-title" aria-describedby="proxy-message">
-    <svg class="welcome-disc" viewBox="0 0 280 100" fill="none" aria-hidden="true">
-      <g stroke="currentColor" stroke-width="3" stroke-linecap="round">
-        <path d="M10 50h10m10-4v8m10-20v32m10-26v20m10-38v56m10-42v28m10-20v12m120-12v12m10-20v28m10-42v56m10-38v20m10-26v32m10-20v8m10-4h10"/>
-        <circle cx="140" cy="50" r="44" stroke-width="1.5"/>
-        <circle cx="140" cy="50" r="35" opacity=".3" stroke-width="1"/>
-        <circle cx="140" cy="50" r="29" opacity=".3" stroke-width="1"/>
-        <path class="groove" d="M106 50a34 34 0 0 1 34-34m0 68a34 34 0 0 0 34-34"/>
-        <circle cx="140" cy="50" r="13" stroke-width="8"/>
-        <circle cx="140" cy="50" r="2" fill="currentColor" stroke="none"/>
-      </g>
-    </svg>
+    <div class="welcome-stage" aria-hidden="true">
+      <div class="deck-aura"></div>
+      <div class="deck-eq deck-eq-left"><span></span><span></span><span></span><span></span><span></span></div>
+      <div class="deck-platter-wrap">
+        <div class="deck-ring deck-ring-outer"></div>
+        <div class="deck-ring deck-ring-inner"></div>
+        <img class="deck-platter" src="/logo.png" width="164" height="164" alt="">
+        <div class="deck-sheen"></div>
+        <div class="deck-pulse"></div>
+      </div>
+      <div class="deck-eq deck-eq-right"><span></span><span></span><span></span><span></span><span></span></div>
+    </div>
     <h2 id="welcome-title">DJ 音乐桥</h2>
+    <p class="welcome-sub">正在连接本机曲库与 DJ 软件…</p>
     <div id="proxy-notice" hidden>
       <p id="proxy-message">建议先关闭其他代理软件，<span>以免影响曲库连接。</span></p>
       <div class="welcome-actions">
@@ -47,10 +50,14 @@
     <symbol id="search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></symbol>
     <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
     <symbol id="info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.5"/></symbol>
+    <symbol id="playlists" viewBox="0 0 24 24"><path d="M4 6h12M4 12h12M4 18h8M18 14v6m-3-3 3-3 3 3"/></symbol>
+    <symbol id="pin" viewBox="0 0 24 24"><path d="m14 4 6 6-3 3-1 4-5-5-4 4-1-1 4-4-5-5 4-1Z"/></symbol>
+    <symbol id="up" viewBox="0 0 24 24"><path d="m6 15 6-6 6 6"/></symbol>
+    <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
   </svg>
   <header class="top">
     <div class="top-inner">
-      <h1><svg class="icon" aria-hidden="true"><use href="#disc"/></svg>DJ 音乐桥</h1>
+      <h1><img class="brand-logo" src="/logo.png" width="34" height="34" alt="">DJ 音乐桥</h1>
       <nav id="tabs" aria-label="面板导航"></nav>
       <button id="export-logs" type="button" disabled>
         <svg class="icon" aria-hidden="true"><use href="#download"/></svg>导出日志到桌面

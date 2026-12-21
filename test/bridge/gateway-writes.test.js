@@ -182,6 +182,50 @@ test('SoundCloud gateway playlist CRUD, likes, and malformed upstream write guar
 
   assert.equal((await req(base + '/v2/playlists/' + created.body.id, {method: 'DELETE'})).status, 200);
   assert.equal((await req(base + '/v2/playlists/' + nested.body.id, {method: 'DELETE'})).status, 200);
+
+  // djay Pro SoundCloud fixes:
+  // 1) Newly created playlist matches /me user.id & user.urn, supports form-encoded playlist[title], and includes uri/tracks_uri
+  const me = await req(base + '/me');
+  assert.equal(me.status, 200);
+  const formCreated = await req(base + '/playlists', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+    body: 'playlist%5Btitle%5D=djay%20Form%20Set&playlist%5Bsharing%5D=private',
+  });
+  assert.equal(formCreated.status, 201);
+  assert.equal(formCreated.body.title, 'djay Form Set');
+  assert.equal(formCreated.body.sharing, 'private');
+  assert.equal(formCreated.body.public, false);
+  assert.equal(formCreated.body.user.id, me.body.id);
+  assert.equal(formCreated.body.user.urn, me.body.urn);
+  assert.equal(formCreated.body.user_id, me.body.id);
+  assert.match(formCreated.body.tracks_uri, /\/playlists\/soundcloud:playlists:\d+\/tracks$/);
+
+  // 2) Adding tracks via path segment POST /playlists/:urn/tracks/:trackUrn (empty body) AND {track_urns} AND {urn} all work
+  const addByPath = await req(base + '/playlists/' + formCreated.body.urn + '/tracks/soundcloud:tracks:' + trackNum, {method: 'POST'});
+  assert.equal(addByPath.status, 200);
+  assert.equal(addByPath.body.tracks.length, 1);
+
+  const addByUrns = await req(base + '/playlists/' + formCreated.body.urn + '/tracks', {
+    method: 'POST',
+    body: JSON.stringify({track_urns: ['soundcloud:tracks:' + trackNum]}),
+  });
+  assert.equal(addByUrns.status, 200);
+  assert.equal(addByUrns.body.tracks.length, 2);
+
+  // 3) Removing track via DELETE /playlists/:urn/tracks with body {track_urns} works
+  const delByBody = await req(base + '/playlists/' + formCreated.body.urn + '/tracks', {
+    method: 'DELETE',
+    body: JSON.stringify({track_urns: ['soundcloud:tracks:' + trackNum]}),
+  });
+  assert.equal(delByBody.status, 200);
+  assert.equal(delByBody.body.tracks.length, 0);
+
+  // 4) Playlist order store reorders SoundCloud /me/playlists immediately without re-fetching
+  services.playlistOrder.save('amber', {mode: 'original', pinnedIds: ['p2'], moves: []});
+  const orderedPl = await req(base + '/me/playlists?limit=50&offset=0');
+  assert.equal(orderedPl.status, 200);
+  assert.equal(orderedPl.body.collection[0].title, 'Subscribed');
 });
 
 test('capabilitiesOf accurately reports write methods', () => {

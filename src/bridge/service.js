@@ -16,6 +16,7 @@ const {applyProviderWrite} = require('../host/catalog/write');
 const {createCatalogCache} = require('../host/catalog/cache');
 const {createAudioSettingsStore} = require('../host/catalog/audio-settings');
 const {createSlotAccountsStore} = require('../host/accounts/slot-accounts');
+const {createPlaylistOrderStore} = require('../host/catalog/playlist-order');
 
 function defaultRegistry(api, accounts, getCredentials) {
   const files = [process.env.BRIDGE_PLUGIN].filter(Boolean);
@@ -67,6 +68,7 @@ function createServices(client, {
   const accounts = accountStore(stateDir, {sharedDir});
   const audioSettings = createAudioSettingsStore(path.join(sharedDir, 'audio-settings.json'));
   const slotAccounts = createSlotAccountsStore(path.join(sharedDir, 'slot-accounts.json'));
+  const playlistOrder = createPlaylistOrderStore(path.join(sharedDir, 'playlist-order.json'));
   const requestCookie = new AsyncLocalStorage();
   const slotContext = new AsyncLocalStorage();
   const playlistOwners = new Map();
@@ -452,7 +454,7 @@ function createServices(client, {
   }
 
   return {
-    client, stateDir, sharedDir, api, accounts, audioSettings, slotAccounts, servicesFor, withAccount, withSlotContext,
+    client, stateDir, sharedDir, api, accounts, audioSettings, slotAccounts, playlistOrder, servicesFor, withAccount, withSlotContext,
     slotAccountPolicy, rememberPlaylistOwner, resolvePlaylistOwner, authKindOf, chartIdOf, curatedIdsOf, authFor, verifierFor,
     accountFor, credentialsFor, adoptProvider, providerNames, loginAvailable, logoutAvailable,
     beginSlotLogin, logoutProvider, accountRevisionOf, adoptLogin, attachPlayback, catalogCache,

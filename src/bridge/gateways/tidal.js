@@ -404,9 +404,10 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
       }
       if ((createRoute || v2CreateRoute) && (req.method === 'POST' || req.method === 'PUT')) {
         const created = await run(() => commitCatalogWrite({...base, op: 'create', name: title}));
+        gw.resetHeadProbe?.();
         const pl = playlistBody(await readCreatedPlaylist(created.id));
         if (v2CreateRoute) {
-          const ts = '2024-01-01T00:00:00.000Z';
+          const ts = new Date().toISOString();
           return json(res, 200, {id: pl.uuid, itemType: 'PLAYLIST', addedAt: ts, lastModifiedAt: ts, name: pl.title, parent: null, data: pl}), true;
         }
         return json(res, 201, pl), true;
@@ -415,10 +416,12 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
         const id = stripPlaylistPrefix(decodeURIComponent(playlistRoute[1])), pid = rawPid(id);
         if (['POST', 'PUT', 'PATCH'].includes(req.method)) {
           await run(() => commitCatalogWrite({...base, op: 'update', playlistId: pid, catalogPlaylistId: id, name: title}));
+          gw.resetHeadProbe?.();
           return json(res, 200, playlistBody(await readCreatedPlaylist(id))), true;
         }
         if (req.method === 'DELETE') {
           await run(() => commitCatalogWrite({...base, op: 'delete', playlistId: pid, catalogPlaylistId: id}));
+          gw.resetHeadProbe?.();
           return json(res, 200, {deleted: true}), true;
         }
       }
@@ -426,6 +429,7 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
         const id = stripPlaylistPrefix(decodeURIComponent(itemsRoute[1]));
         const trackIds = parseTrackIds(body.trackIds ?? body.trackId ?? q?.get('trackIds') ?? q?.get('trackId'));
         const r = await run(() => commitCatalogWrite({...base, op: 'add', playlistId: rawPid(id), catalogPlaylistId: id, trackIds}));
+        gw.resetHeadProbe?.();
         return json(res, 200, {version: Date.now(), itemIds: [], totalNumberOfItems: Number.isFinite(r.count) ? r.count : null, changed: Number.isFinite(r.added) ? r.added : null}), true;
       }
       if (itemRoute && req.method === 'DELETE') {
@@ -445,6 +449,7 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
             if (Number.isFinite(last?.removed)) totalRemoved += last.removed;
           }
         }
+        gw.resetHeadProbe?.();
         return json(res, 200, {totalNumberOfItems: Number.isFinite(last?.count) ? last.count : null, changed: totalRemoved || (Number.isFinite(last?.removed) ? last.removed : null)}), true;
       }
       return json(res, 405, {error: '不支持该请求方法', code: 'method_not_allowed'}), true;

@@ -6,10 +6,12 @@ const {randomUUID} = require('node:crypto');
 const {execFile, spawn} = require('node:child_process');
 const {discoverEntryModules} = require('../entries');
 const {startPluginHost} = require('../index');
-const {installedPlugins, loadPlugin, resolvePluginFile, installPluginBuffer} = require('../plugins');
+const {installedPlugins, loadPlugin, buildRegistry, resolvePluginFile, installPluginBuffer} = require('../plugins');
 const {createTransport, stateRoot} = require('../transport');
 const {createAudioSettingsStore} = require('../catalog/audio-settings');
 const {createSlotAccountsStore} = require('../accounts/slot-accounts');
+const {createPlaylistOrderStore} = require('../catalog/playlist-order');
+const {collectPlaylistSnapshot} = require('../catalog/cache');
 const {createRecoveryEngine} = require('../system/recovery');
 const {createPlatformIntegration} = require('../system/integration');
 const {createPanelServer} = require('./server');
@@ -400,6 +402,7 @@ async function runMaintenance(argv) {
   const accountsManager = accountApi(root, host?.bindings, services);
   const audioSettings = services?.audioSettings || createAudioSettingsStore(path.join(resolveSharedDir(root), 'audio-settings.json'));
   const slotAccounts = services?.slotAccounts || createSlotAccountsStore(path.join(resolveSharedDir(root), 'slot-accounts.json'));
+  const playlistOrder = services?.playlistOrder || createPlaylistOrderStore(path.join(resolveSharedDir(root), 'playlist-order.json'));
   const gwCtrlMod = tryRequire('../../bridge/gateways/controller');
   const gateway = gwCtrlMod?.createGatewayController
     ? gwCtrlMod.createGatewayController({
@@ -451,14 +454,63 @@ async function runMaintenance(argv) {
     return services?.syncCatalog?.() || {at: new Date().toISOString()};
   }
 
+  async function listProviderPlaylists(providerId, {refresh = false} = {}) {
+    if (!services) return {signedIn: false, items: []};
+    let provider = null;
+    let tempProvider = null;
+    try { provider = services.servicesFor(providerId, true)?.provider || null; } catch {}
+    if (!provider) {
+      const file = resolvePluginFile(pluginsDir, providerId);
+      if (!file) return {signedIn: false, items: []};
+      const loaded = loadPlugin(file);
+      const reg = buildRegistry([loaded], services.api, {cookieProvider: () => services.credentialsFor(providerId)});
+      tempProvider = provider = reg[loaded.name] || null;
+      if (provider && typeof services.adoptProvider === 'function') {
+        services.adoptProvider(providerId, provider);
+        tempProvider = null;
+      }
+    }
+    try {
+      if (!provider || typeof provider.getUserPlaylists !== 'function') return {signedIn: false, items: []};
+      const auth = await services.accountFor(providerId, {required: false});
+      if (!auth?.authenticated || !auth.account?.uid) return {signedIn: false, items: []};
+      const uid = String(auth.account.uid);
+      const rev = auth.accountRevision || services.accountRevisionOf?.(providerId) || '';
+      if (refresh) {
+        services.catalogCache?.invalidate?.({provider: providerId, accountRevision: rev, kinds: ['library']});
+        try { provider.invalidateCache?.({provider: providerId, reason: 'sync'}); } catch {}
+      }
+      const load = (signal) => services.withAccount({...auth.account, provider: providerId}, () =>
+        collectPlaylistSnapshot((page) => provider.getUserPlaylists(uid, {...page, signal}), {pageSize: 100, signal}));
+      const snapshot = services.catalogCache?.read
+        ? await services.catalogCache.read({
+          provider: providerId, accountRevision: rev, kind: 'library',
+          rawResourceId: 'panel:' + uid, query: 'panel', offset: 0, limit: 1, load,
+        })
+        : await load();
+      const items = (snapshot?.items || []).map((row) => ({
+        id: String(row.id ?? row.uuid ?? ''),
+        title: String(row.title || row.name || '未命名歌单'),
+        trackCount: Number(row.trackCount ?? row.numberOfTracks ?? 0) || 0,
+        createdAt: row.createdAt || null,
+        updatedAt: row.trackUpdatedAt || row.updatedAt || row.createdAt || null,
+        owned: row.owned !== false && row.favorited !== true,
+      })).filter((row) => row.id);
+      return {signedIn: true, items};
+    } finally {
+      if (tempProvider) { try { await tempProvider.close?.(); } catch {} }
+    }
+  }
+
   let closing;
   const panel = await createPanelServer({
     startupVerification,
-    port: options.port, stateDir, recovery, integration, registry, networkPlan, gateway, slotAccounts,
+    port: options.port, stateDir, recovery, integration, registry, networkPlan, gateway, slotAccounts, playlistOrder,
     bindings: bindingApi(host?.bindings, root), accounts: accountsManager, audioSettings, cacheRoot: path.join(root, '.state', 'cache'),
     pluginsDir, onOpenPluginsDir: () => openFolder(pluginsDir),
     onInstallPlugin: installPlugin,
     onSyncCatalog: syncCatalog,
+    onListPlaylists: listProviderPlaylists,
     onShutdown: async (reason) => stop(reason),
   });
 
