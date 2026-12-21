@@ -15,6 +15,7 @@ const {pagination, catalogURL, readCatalog, decodeCatalogId, capabilitiesOf} = r
 const {applyProviderWrite} = require('../host/catalog/write');
 const {createCatalogCache} = require('../host/catalog/cache');
 const {createAudioSettingsStore} = require('../host/catalog/audio-settings');
+const {createUnavailablePolicyStore, createUnavailableMatcher} = require('../host/catalog/unavailable-policy');
 const {createSlotAccountsStore} = require('../host/accounts/slot-accounts');
 const {createPlaylistOrderStore} = require('../host/catalog/playlist-order');
 
@@ -67,6 +68,8 @@ function createServices(client, {
     ? path.join(path.dirname(stateDir), 'shared') : path.join(stateDir, 'shared'));
   const accounts = accountStore(stateDir, {sharedDir});
   const audioSettings = createAudioSettingsStore(path.join(sharedDir, 'audio-settings.json'));
+  const unavailablePolicy = createUnavailablePolicyStore(path.join(sharedDir, 'unavailable-policy.json'));
+  const unavailableMatcher = createUnavailableMatcher(unavailablePolicy);
   const slotAccounts = createSlotAccountsStore(path.join(sharedDir, 'slot-accounts.json'));
   const playlistOrder = createPlaylistOrderStore(path.join(sharedDir, 'playlist-order.json'));
   const requestCookie = new AsyncLocalStorage();
@@ -103,6 +106,7 @@ function createServices(client, {
 
   function clearCatalogMemory() {
     catalogCache.clear();
+    unavailableMatcher.clear();
     for (const name of Object.keys(registry)) {
       try { registry[name]?.invalidateCache?.({provider: name, reason: 'sync'}); } catch {}
     }
@@ -334,6 +338,7 @@ function createServices(client, {
     revisions.set(name, {tag: null, revision: null, cleared: true, marker: 'expired', retired: clearedRevision});
     authModules.delete(name);
     catalogCache.invalidateProvider(name, {abortInflight: true});
+    unavailableMatcher.clear(name);
     try { registry[name]?.invalidateCache?.({provider: name, reason: 'logout', accountRevision: clearedRevision, uid: null}); } catch {}
     const issuedBefore = Number.isFinite(options.issuedBefore) ? options.issuedBefore : Date.now();
     for (const table of playbackTables) { try { table.revokeAccount(name, clearedRevision, issuedBefore); } catch {} }
@@ -463,7 +468,7 @@ function createServices(client, {
   }
 
   return {
-    client, stateDir, sharedDir, api, accounts, audioSettings, slotAccounts, playlistOrder, servicesFor, withAccount, withSlotContext,
+    client, stateDir, sharedDir, api, accounts, audioSettings, unavailablePolicy, unavailableMatcher, slotAccounts, playlistOrder, servicesFor, withAccount, withSlotContext,
     slotAccountPolicy, rememberPlaylistOwner, resolvePlaylistOwner, authKindOf, chartIdOf, curatedIdsOf, authFor, verifierFor,
     accountFor, credentialsFor, adoptProvider, providerNames, loginAvailable, logoutAvailable,
     beginSlotLogin, logoutProvider, accountRevisionOf, adoptLogin, attachPlayback, catalogCache,
@@ -556,7 +561,12 @@ function catalogHandler(services) {
           }
           const level = services.audioSettings?.levelFor?.() || 'lossless';
           const allowLow = services.audioSettings?.allowLow?.() === true;
-          return services.withAccount(account, () => provider.resolvePlayback(id, {authenticated: Boolean(account), level, allowLow}));
+          const opts = {authenticated: Boolean(account), level, allowLow};
+          const run = (fn) => services.withAccount(account, fn);
+          return services.unavailableMatcher.resolveWithFallback({
+            provider, providerName: name, rawId: id, opts, run,
+            resolveOriginal: () => run(() => provider.resolvePlayback(id, opts)),
+          });
         },
       });
     } catch (error) {

@@ -7,6 +7,7 @@ const {randomBytes, randomUUID} = require('node:crypto');
 const {discoverEntryModules} = require('../entries');
 const {installedPluginsInDir, installPluginBuffer} = require('../plugins');
 const {createAudioSettingsStore} = require('../catalog/audio-settings');
+const {createUnavailablePolicyStore} = require('../catalog/unavailable-policy');
 const {createSlotAccountsStore} = require('../accounts/slot-accounts');
 const {createPlaylistOrderStore} = require('../catalog/playlist-order');
 const {recordDiagnostic, readDiagnostics} = require('../diagnostics');
@@ -102,6 +103,9 @@ function createPanelServer(options = {}) {
   const audioSettings = options.audioSettings || createAudioSettingsStore(
     options.audioSettingsFile || (options.stateDir ? path.join(options.stateDir, 'audio-settings.json') : null),
   );
+  const unavailablePolicy = options.unavailablePolicy || createUnavailablePolicyStore(
+    options.unavailablePolicyFile || (options.stateDir ? path.join(options.stateDir, 'unavailable-policy.json') : null),
+  );
   const slotAccounts = options.slotAccounts || createSlotAccountsStore(
     options.slotAccountsFile || (options.stateDir ? path.join(options.stateDir, 'slot-accounts.json') : null),
   );
@@ -177,11 +181,11 @@ function createPanelServer(options = {}) {
 
   function recordPanel(res, {
     status = 'pass', code, syscall, client, count, bound, running, quality, allowLowBitrate,
-    ignoreClientQuality, replaced, unchanged, hostReloaded, gatewayReloaded, needsGatewayRestart,
+    ignoreClientQuality, unavailableMode, autoMatchUnavailable, replaced, unchanged, hostReloaded, gatewayReloaded, needsGatewayRestart,
   } = {}) {
     recordDiagnostic(options.stateDir, {
       kind: 'panel', action: res.panelAction, status, code, syscall, client, count, bound, running, quality,
-      allowLowBitrate, ignoreClientQuality, replaced, unchanged, hostReloaded, gatewayReloaded, needsGatewayRestart,
+      allowLowBitrate, ignoreClientQuality, unavailableMode, autoMatchUnavailable, replaced, unchanged, hostReloaded, gatewayReloaded, needsGatewayRestart,
     });
   }
 
@@ -625,6 +629,15 @@ function createPanelServer(options = {}) {
       note(res, {kind: 'audio', quality: saved.quality, ignoreClientQuality: saved.ignoreClientQuality}, saved);
       return ok(res, saved);
     }
+    if (m === 'GET' && r === '/panel/v1/unavailable') return ok(res, unavailablePolicy.get());
+    if (m === 'PUT' && r === '/panel/v1/unavailable') {
+      res.panelAction = 'unavailable';
+      const saved = unavailablePolicy.save(await jsonBody(req));
+      if (typeof options.onSyncCatalog === 'function') await options.onSyncCatalog().catch(() => {});
+      note(res, {kind: 'unavailable', mode: saved.mode, autoMatch: saved.autoMatch},
+        {unavailableMode: saved.mode, autoMatchUnavailable: saved.autoMatch});
+      return ok(res, saved);
+    }
     if (m === 'GET' && r === '/panel/v1/helper') {
       const helperStatus = options.macHelper && typeof options.macHelper.status === 'function'
         ? await options.macHelper.status()
@@ -880,7 +893,7 @@ function createPanelServer(options = {}) {
         const currentGateway = await gateway.status().catch(() => null);
         const installedPlugins = options.pluginsDir ? installedPluginsInDir(options.pluginsDir) : [];
         const result = await writeDesktopLog({
-          audio: audioSettings.get(), clients: discovered, selected, health: lastHealth,
+          audio: audioSettings.get(), unavailable: unavailablePolicy.get(), clients: discovered, selected, health: lastHealth,
           certificate: lastCert, plugin: lastPlugin, gateway: currentGateway, installedPlugins, events: history,
         });
         recordPanel(res);

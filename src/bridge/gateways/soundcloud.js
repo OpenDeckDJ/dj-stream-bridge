@@ -12,6 +12,7 @@ const {createEncoder} = require('./audio-source');
 const {inspectMp3} = require('../../host/catalog/mp3');
 const {commitCatalogWrite, providerStatus} = require('../../host/catalog/write');
 const {createAudioSettingsStore} = require('../../host/catalog/audio-settings');
+const {createUnavailablePolicyStore, createUnavailableMatcher, applyUnavailablePolicy} = require('../../host/catalog/unavailable-policy');
 const {createPlaybackDiagnostics} = require('./playback-diagnostics');
 const {writeAacHls, inspectAac} = require('./aac-fmp4');
 const shared = require('./shared');
@@ -19,7 +20,7 @@ const shared = require('./shared');
 const {sendJson: json, coverUrl, proxyCover, serveLocalFile, resolveFfmpeg,
   readAudioCache, markAudioCache, requestSignal, readJsonBody, normalizeBridgeClient, clientFromOAuth,
   trackMeta, copyPlaylistMeta, resolvePrimaryProvider, createFileLogger,
-  createLoginGate, maybeServeLoginGatePage, appLabelForRedirect, handoffPage, isTrackUnavailable, createGatewayHelpers} = shared;
+  createLoginGate, maybeServeLoginGatePage, appLabelForRedirect, handoffPage, inspectTrackAvailability, createGatewayHelpers} = shared;
 
 const LOCAL_TOKEN = 'dj-music-bridge-soundcloud';
 const PARTNER_HOST = 'https://api-partners.soundcloud.com';
@@ -108,7 +109,24 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
   const libraryCache = services.catalogCache || null;
   const gw = createGatewayHelpers({services, primary, catalog, libraryCache, logPath, cacheScope: 'sc'});
   const audioSettings = services.audioSettings || createAudioSettingsStore();
+  const unavailablePolicy = services.unavailablePolicy || createUnavailablePolicyStore();
+  const unavailableMatcher = services.unavailableMatcher || createUnavailableMatcher(unavailablePolicy);
   const loginGate = createLoginGate({services, provider: primary});
+
+  function applyTrack(track, {allowHide = true} = {}) {
+    if (!track || typeof track !== 'object') return track;
+    const matchState = unavailableMatcher.getCachedMatch(primary, String(track.id));
+    return applyUnavailablePolicy(track, unavailablePolicy.get(), matchState, {allowHide});
+  }
+
+  function mapTracks(items) {
+    const out = [];
+    for (const row of Array.isArray(items) ? items : []) {
+      const next = applyTrack(row, {allowHide: true});
+      if (next) out.push(trackBody(next));
+    }
+    return out;
+  }
   const log = createFileLogger(logPath);
   const {record, observeFfmpeg} = createPlaybackDiagnostics(logPath, 'soundcloud');
 
@@ -245,7 +263,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       genre: track.album?.title || '', tag_list: '', hls_hq: hls, hls_sq: hls,
       stream_url: 'https://api.soundcloud.com/v2/tracks/' + numeric + '/stream',
       media_href: PARTNER_HOST + '/tracks/' + urn + '/play',
-      policy: 'ALLOW', access: meta.availability === 'unavailable' ? 'blocked' : (meta.availability === 'preview' ? 'preview' : 'playable'),
+      policy: meta.availability === 'unavailable' ? 'BLOCK' : 'ALLOW', access: meta.availability === 'unavailable' ? 'blocked' : (meta.availability === 'preview' ? 'preview' : 'playable'),
       monetization_model: 'SUB_HIGH_TIER', track_authorization: 'local',
       transcoding: hlsTc, media: {transcoding: hlsTc, transcodings: [hlsTc, transcodingOf(numeric, duration, 'progressive')]},
       streamable: meta.availability !== 'unavailable', downloadable: false, embeddable_by: 'all',
@@ -271,7 +289,10 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     const isOwned = row.owned === true || (row.owned !== false && !row.favorited && (row.creator?.id == null || String(row.creator.id) === meUid));
     const creatorId = isOwned ? meId : hashId('creator:' + (row.creator?.id || row.creator?.name || 'unknown'));
     const creatorName = row.creator?.name || (isOwned ? (account.nickname || account.nick || account.name || '本地桥') : '本地桥');
-    const mapped = Array.isArray(tracks) ? tracks.map(trackBody) : [];
+    const mapped = Array.isArray(tracks) ? mapTracks(tracks) : [];
+    const hiddenDelta = Array.isArray(tracks) ? tracks.length - mapped.length : 0;
+    const rawCount = row.trackCount ?? mapped.length;
+    const effectiveCount = hiddenDelta > 0 && Array.isArray(tracks) && tracks.length >= rawCount ? mapped.length : rawCount;
     const createdAt = row._orderedAt || row.createdAt || '2020-01-01T00:00:00Z';
     const lastModified = row._orderedAt || latestIso(row.trackUpdatedAt, row.updatedAt) || createdAt;
     const urn = 'soundcloud:playlists:' + numeric;
@@ -282,7 +303,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       tracks_uri: PARTNER_HOST + '/playlists/' + urn + '/tracks',
       user_id: creatorId,
       title: row.title, description: row.description || '',
-      track_count: row.trackCount ?? mapped.length,
+      track_count: effectiveCount,
       duration: mapped.reduce((sum, item) => sum + Number(item.duration || 0), 0),
       is_album: false, playlist_type: 'playlist', set_type: 'playlist',
       sharing: shareMode, public: shareMode !== 'private', secret_token: null,
@@ -478,13 +499,17 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     return json(res, m.status, {error: m.error, code: m.code});
   };
   async function checkPlayable(raw) {
-    const unavailable = await isTrackUnavailable(catalog, raw, (fn) => gw.runWithPlaybackAccount(fn));
-    if (unavailable) {
+    const checked = await inspectTrackAvailability(catalog, raw, (fn) => gw.runWithPlaybackAccount(fn));
+    const policy = unavailablePolicy.get();
+    const cachedMatch = unavailableMatcher.getCachedMatch(primary, String(raw));
+    const blocked = checked.state === 'preview'
+      || (checked.state === 'unavailable' && (!policy.autoMatch || cachedMatch === null));
+    if (blocked) {
       const opts = playbackOpts();
       for (const kind of ['djay', 'hls']) published.delete(mediaKey(raw, opts, kind));
       record('source', 'failed', {code: 'PLAYBACK_UNAVAILABLE', httpStatus: 403});
     }
-    return unavailable;
+    return blocked;
   }
 
   // SoundCloud 协议最高输出 256k AAC (HLS fMP4) 或 320k MP3，无 FLAC 档位；
@@ -494,11 +519,24 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     return {authenticated: Boolean(gw.playbackAccount() || gw.accountUid()), level: q === 'lossless' ? 'exhigh' : q, allowLow: audioSettings.allowLow()};
   };
   async function withScSource(raw, opts, dir, use) {
-    async function resolve(options) {
+    const policy = unavailablePolicy.get();
+    const checked = policy.autoMatch
+      ? await inspectTrackAvailability(catalog, raw, (fn) => gw.runWithPlaybackAccount(fn))
+      : {state: 'ok', track: null};
+    async function resolve(options, allowAutoMatch = false) {
       const started = Date.now();
       let source;
       try {
-        source = await gw.runWithPlaybackAccount(() => provider.resolvePlayback(raw, options));
+        const resolveOriginal = () => gw.runWithPlaybackAccount(() => provider.resolvePlayback(raw, options));
+        source = (allowAutoMatch || checked.state === 'unavailable')
+          ? await unavailableMatcher.resolveWithFallback({
+            provider, providerName: primary, rawId: raw,
+            origTrack: checked.track, opts: options,
+            run: (fn) => gw.runWithPlaybackAccount(fn),
+            skipOriginal: checked.state === 'unavailable',
+            resolveOriginal,
+          })
+          : await resolveOriginal();
       } catch (error) {
         record(error.code === 'PLAYBACK_LOW_BITRATE' ? 'bitrate' : 'source', 'failed',
           {started, quality: options.level, allowLow: options.allowLow, error});
@@ -506,12 +544,13 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       }
       return withAudioFile(source, {...options, dir, record, inspectAac}, use);
     }
+    const canFallbackLossless = !opts.preferAac && opts.level === 'exhigh' && audioSettings.get().quality === 'lossless';
     try {
-      return await resolve(opts);
+      return await resolve(opts, !canFallbackLossless);
     } catch (error) {
-      if (!opts.preferAac && opts.level === 'exhigh' && audioSettings.get().quality === 'lossless'
+      if (canFallbackLossless
         && (error.code === 'PLAYBACK_LOW_BITRATE' || error.code === 'NOT_FOUND' || (error.code === 'PLAYBACK_UNAVAILABLE' && !error.status))) {
-        return resolve({...opts, level: 'lossless'});
+        return resolve({...opts, level: 'lossless'}, true);
       }
       throw error;
     }
@@ -819,7 +858,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
         const hlsUrl = prefix + (prepared ? djayPath(prepared) : '/hls.m3u8');
         const progressive = prepared && prepared.mediaName !== 'stream.mp3' ? '' : streamUrl;
         const sessionId = crypto.randomUUID();
-        const trackObj = trackBody(await gw.runWithAccount(() => catalog.track(raw)));
+        const trackObj = trackBody(applyTrack(await gw.runWithAccount(() => catalog.track(raw)), {allowHide: false}));
         if (prepared) {
           trackObj.hls_hq = trackObj.hls_sq = hlsUrl;
           trackObj.stream_url = progressive;
@@ -894,8 +933,8 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
         const page = await gw.cachedRead('search', '', limit, offset, (wantsPl ? 'playlists:' : 'tracks:') + query,
           () => gw.runWithAccount(() => catalog.search(wantsPl ? '/search/playlists' : '/search/tracks', new URLSearchParams({query, limit: String(limit), offset: String(offset)}))),
           requestSignal(req, res));
-        const rows = page.items.map(wantsPl ? (row) => playlistBody(row) : trackBody);
-        return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, pageTotal(page), rows.length)});
+        const rows = wantsPl ? page.items.map((row) => playlistBody(row)) : mapTracks(page.items);
+        return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, pageTotal(page), page.items.length)});
       } catch { return json(res, 200, {collection: [], next_href: null}); }
     }
 
@@ -912,8 +951,8 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
           return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, pageTotal(page), rows.length)});
         }
         const page = await gw.cachedLikedWindow(uid, limit, offset, requestSignal(req, res));
-        const rows = page.items.map(trackBody);
-        return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, pageTotal(page), rows.length)});
+        const rows = mapTracks(page.items);
+        return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, pageTotal(page), page.items.length)});
       } catch (error) { return sendFailure(res, error); }
     }
 
@@ -924,8 +963,8 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       try {
         if (match[2]) {
           const page = await gw.cachedPlaylistWindow(raw, limit, offset, sig, {withAccount: true});
-          const rows = page.items.map(trackBody);
-          return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, pageTotal(page), rows.length)});
+          const rows = mapTracks(page.items);
+          return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, pageTotal(page), page.items.length)});
         }
         const [row, page] = await Promise.all([
           gw.cachedRead('playlist', raw, 1, 0, 'meta', () => gw.runWithPlaylistOwner(raw, () => catalog.playlist(raw)), sig),
@@ -961,8 +1000,8 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
         if (!uid) throw Object.assign(new Error('未登录'), {status: 401, code: 'login_required'});
         if (typeof catalog.likedTracks !== 'function') return json(res, 501, {error: '当前曲库不支持该功能', code: 'unsupported'});
         const page = await gw.cachedLikedWindow(uid, limit, offset, requestSignal(req, res));
-        const rows = page.items.map(trackBody);
-        return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, pageTotal(page), rows.length)});
+        const rows = mapTracks(page.items);
+        return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, pageTotal(page), page.items.length)});
       } catch (error) { return sendFailure(res, error); }
     }
     if (path === '/me/likes/playlists' || /^\/users\/([^/]+)\/(?:likes\/playlists|tracks\/uploads)$/.test(path)) {
@@ -988,7 +1027,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       try {
         if (!chartId) return json(res, 200, {collection: [], next_href: null});
         const page = await gw.runWithAccount(() => catalog.playlistTracks(chartId, {limit, offset}));
-        return json(res, 200, {collection: page.items.map(trackBody), next_href: null});
+        return json(res, 200, {collection: mapTracks(page.items), next_href: null});
       } catch { return json(res, 200, {collection: [], next_href: null}); }
     }
 
@@ -996,7 +1035,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     if (match) {
       const ref = parseRef(match[1]);
       if (match[2]) return serveStream(req, res, ref.id, match[2].endsWith('.mp3'));
-      return json(res, 200, trackBody(await gw.runWithAccount(() => catalog.track(rawId(ref.id)))));
+      return json(res, 200, trackBody(applyTrack(await gw.runWithAccount(() => catalog.track(rawId(ref.id))), {allowHide: false})));
     }
 
     match = /\/images\/([^/]+)/.exec(path);

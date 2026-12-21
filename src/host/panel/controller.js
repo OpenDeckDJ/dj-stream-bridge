@@ -9,6 +9,7 @@ const {startPluginHost} = require('../index');
 const {installedPlugins, loadPlugin, buildRegistry, resolvePluginFile, installPluginBuffer} = require('../plugins');
 const {createTransport, stateRoot} = require('../transport');
 const {createAudioSettingsStore} = require('../catalog/audio-settings');
+const {createUnavailablePolicyStore} = require('../catalog/unavailable-policy');
 const {createSlotAccountsStore} = require('../accounts/slot-accounts');
 const {createPlaylistOrderStore} = require('../catalog/playlist-order');
 const {collectPlaylistSnapshot} = require('../catalog/cache');
@@ -252,13 +253,21 @@ function accountApi(root, store, services) {
       };
       qrSessions.set(id, sess);
       (async () => {
+        let consecutiveNetErrors = 0;
         while (!sess.done && !sess.cancelled && !abort.signal.aborted) {
           if (Date.now() >= flow.deadline) { finishQrSession(sess, 'expired', '二维码已过期，请刷新后重试。'); return; }
           let state;
-          try { state = await auth.checkLogin(flow); }
+          try { state = await auth.checkLogin(flow); consecutiveNetErrors = 0; }
           catch (err) {
             if (sess.cancelled || abort.signal.aborted) return finishQrSession(sess, 'cancelled', '已取消登录');
-            sess.message = '连接中断，正在重试…';
+            const isNetErr = err instanceof TypeError
+              || err?.name === 'TimeoutError'
+              || /ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|fetch failed|network|socket|timeout/i.test(String(err?.cause?.code || err?.code || err?.message || ''));
+            if (!isNetErr || ++consecutiveNetErrors >= 5) {
+              console.error('[qr-login] ' + providerId + ': ' + (err?.code || 'ERROR') + ' ' + (err?.message || ''));
+              return finishQrSession(sess, 'error', err?.message || '扫码登录失败，请刷新二维码后重试。');
+            }
+            sess.message = '网络波动，正在重试（' + consecutiveNetErrors + '/5）…';
             await sleepAbort(1500, abort.signal);
             continue;
           }
@@ -410,6 +419,7 @@ async function runMaintenance(argv) {
 
   const accountsManager = accountApi(root, host?.bindings, services);
   const audioSettings = services?.audioSettings || createAudioSettingsStore(path.join(resolveSharedDir(root), 'audio-settings.json'));
+  const unavailablePolicy = services?.unavailablePolicy || createUnavailablePolicyStore(path.join(resolveSharedDir(root), 'unavailable-policy.json'));
   const slotAccounts = services?.slotAccounts || createSlotAccountsStore(path.join(resolveSharedDir(root), 'slot-accounts.json'));
   const playlistOrder = services?.playlistOrder || createPlaylistOrderStore(path.join(resolveSharedDir(root), 'playlist-order.json'));
   const gwCtrlMod = tryRequire('../../bridge/gateways/controller');
@@ -522,7 +532,7 @@ async function runMaintenance(argv) {
   const panel = await createPanelServer({
     startupVerification,
     port: options.port, stateDir, recovery, integration, registry, networkPlan, gateway, macHelper, slotAccounts, playlistOrder,
-    bindings: bindingApi(host?.bindings, root), accounts: accountsManager, audioSettings, cacheRoot: path.join(root, '.state', 'cache'),
+    bindings: bindingApi(host?.bindings, root), accounts: accountsManager, audioSettings, unavailablePolicy, cacheRoot: path.join(root, '.state', 'cache'),
     pluginsDir, onOpenPluginsDir: () => openFolder(pluginsDir),
     onInstallPlugin: installPlugin,
     onSyncCatalog: syncCatalog,

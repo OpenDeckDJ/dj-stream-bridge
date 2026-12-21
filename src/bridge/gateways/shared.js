@@ -357,14 +357,24 @@ async function maybeServeLoginGatePage(loginGate, req, res, next) {
   return true;
 }
 
-async function isTrackUnavailable(catalog, id, run) {
-  if (typeof catalog.track !== 'function') return false;
+async function inspectTrackAvailability(catalog, id, run) {
+  if (typeof catalog.track !== 'function') return {state: 'ok', track: null};
   try {
     const row = await run(() => catalog.track(id));
-    return row?.availability === 'unavailable' || row?.availability === 'preview';
+    if (row?.availability === 'preview') return {state: 'preview', track: row};
+    if (row?.availability === 'unavailable') return {state: 'unavailable', track: row};
+    return {state: 'ok', track: row || null};
   } catch (error) {
-    return error?.code === 'PLAYBACK_UNAVAILABLE' || error?.code === 'playback_unavailable';
+    if (error?.code === 'PLAYBACK_UNAVAILABLE' || error?.code === 'playback_unavailable') {
+      return {state: 'unavailable', track: null};
+    }
+    return {state: 'ok', track: null};
   }
+}
+
+async function isTrackUnavailable(catalog, id, run) {
+  const {state} = await inspectTrackAvailability(catalog, id, run);
+  return state === 'unavailable' || state === 'preview';
 }
 
 function prefixPlaylistRow(row, tag) {
@@ -711,5 +721,5 @@ module.exports = {
   resolveFfmpeg, detectAacEncoder, pruneAudioCache, readAudioCache, markAudioCache,
   requestSignal, readJsonBody, normalizeBridgeClient, extractClientFromToken, clientFromOAuth,
   trackMeta, copyPlaylistMeta, resolvePrimaryProvider, createFileLogger,
-  createLoginGate, maybeServeLoginGatePage, appLabelForRedirect, handoffPage, isTrackUnavailable, createGatewayHelpers,
+  createLoginGate, maybeServeLoginGatePage, appLabelForRedirect, handoffPage, inspectTrackAvailability, isTrackUnavailable, createGatewayHelpers,
 };

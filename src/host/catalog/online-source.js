@@ -8,6 +8,7 @@ const {createLoginFlowCoordinator} = require('../accounts/login-flows');
 const {createCatalogCache, dedupePlaylists, dedupeTracks, playlistAccess, hostPlaylistRevision} = require('./cache');
 const {createCatalogWriter} = require('./write');
 const {createAudioSettingsStore} = require('./audio-settings');
+const {applyUnavailablePolicy} = require('./unavailable-policy');
 
 const LOGIN_TIMEOUT_MS = 180000;
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -360,25 +361,50 @@ function createOnlineSource(options = {}) {
     const context = await loadAccount(ctx);
     if (aborted(signal, ctx.res)) return;
     const revAcc = hasPersonalUid(context) ? (accountRevisionFor(ctx, context) || '') : '';
+    const policyStore = ctx.services?.unavailablePolicy || null;
+    const matcher = ctx.services?.unavailableMatcher || null;
+    const policy = policyStore?.get?.() || null;
+    const filterAndApply = (rows) => {
+      if (!policy) return rows;
+      const out = [];
+      for (const row of rows) {
+        const s = unwrap(row);
+        if (!s || typeof s !== 'object') { out.push(row); continue; }
+        const matchState = matcher?.getCachedMatch?.(ctx.providerName, String(s.id));
+        const next = applyUnavailablePolicy(s, policy, matchState, {allowHide: true});
+        if (!next) continue;
+        out.push(row && row.item && typeof row.type === 'string' ? {...row, item: next} : next);
+      }
+      return out;
+    };
+    const hideUnavailable = policy?.mode === 'hide';
     let page, resourceId = parsed.kind, kept, total;
     if (parsed.kind === 'chart') {
       if (typeof ctx.provider.getPlaylistTracks !== 'function') fail(501, 'unsupported', '当前曲库不支持榜单');
       const chartId = chartOf(ctx);
       if (!chartId) fail(404, 'not_found', '文件夹不存在');
       resourceId = chartId;
-      page = await cachedRead(ctx, {context, accountRevision: revAcc, kind: 'playlist', rawResourceId: chartId, offset, limit, signal},
-        (_c, inner) => runAs(ctx, context, () => ctx.provider.getPlaylistTracks(chartId, {limit, offset, signal: inner || signal})));
-      total = readTotal(page, offset);
-      const rawSlice = offset < total ? page.items.slice(0, limit) : [];
-      kept = dedupeTracks(rawSlice);
-      total -= rawSlice.length - kept.length;
+      if (hideUnavailable) {
+        const snap = await loadSnapshot(ctx, {context, accountRevision: revAcc, kind: 'playlist', rawResourceId: chartId, signal},
+          (po, pl, inner) => runAs(ctx, context, () => ctx.provider.getPlaylistTracks(chartId, {limit: pl, offset: po, signal: inner || signal})), Math.max(limit, 100));
+        if (aborted(signal, ctx.res)) return;
+        const merged = filterAndApply(dedupeTracks(snap.rows));
+        total = merged.length; kept = merged.slice(offset, offset + limit); page = {revision: snap.revision};
+      } else {
+        page = await cachedRead(ctx, {context, accountRevision: revAcc, kind: 'playlist', rawResourceId: chartId, offset, limit, signal},
+          (_c, inner) => runAs(ctx, context, () => ctx.provider.getPlaylistTracks(chartId, {limit, offset, signal: inner || signal})));
+        total = readTotal(page, offset);
+        const rawSlice = offset < total ? page.items.slice(0, limit) : [];
+        kept = filterAndApply(dedupeTracks(rawSlice));
+        total -= rawSlice.length - kept.length;
+      }
     } else if (parsed.kind === 'liked') {
       if (!hasPersonalUid(context)) fail(401, 'login_required', '请先登录当前曲库');
       if (typeof ctx.provider.getLikedTracks !== 'function') fail(501, 'unsupported', '当前曲库不支持喜欢的曲目');
       const snap = await loadSnapshot(ctx, {context, accountRevision: revAcc, kind: 'liked', rawResourceId: 'liked', signal},
         (po, pl, inner) => runAs(ctx, context, () => ctx.provider.getLikedTracks(uidOf(context), {limit: pl, offset: po, signal: inner})), limit);
       if (aborted(signal, ctx.res)) return;
-      const merged = dedupeTracks(snap.rows);
+      const merged = filterAndApply(dedupeTracks(snap.rows));
       total = merged.length; kept = merged.slice(offset, offset + limit); page = {revision: snap.revision};
     } else {
       if (!isAuthenticated(context)) fail(401, 'login_required', '请先登录当前曲库');
@@ -388,10 +414,18 @@ function createOnlineSource(options = {}) {
         || ctx.services?.slotAccountPolicy?.(ctx.providerName, {client: ctx.client, slot: ctx.slot})?.libraryProfiles?.[0] || null;
       const plCtx = ownerProf ? {authenticated: true, account: {...ownerProf, provider: ctx.providerName}} : context;
       const plRev = ownerProf ? ('p:' + ownerProf.id + ':' + (ownerProf.revision || '')) : revAcc;
-      page = await cachedRead(ctx, {context: plCtx, accountRevision: plRev, kind: 'playlist', rawResourceId: resourceId, offset, limit, signal},
-        (_c, inner) => runAs(ctx, plCtx, () => ctx.provider.getPlaylistTracks(resourceId, {limit, offset, signal: inner || signal})));
-      total = readTotal(page, offset);
-      kept = offset < total ? page.items.slice(0, limit) : [];
+      if (hideUnavailable) {
+        const snap = await loadSnapshot(ctx, {context: plCtx, accountRevision: plRev, kind: 'playlist', rawResourceId: resourceId, signal},
+          (po, pl, inner) => runAs(ctx, plCtx, () => ctx.provider.getPlaylistTracks(resourceId, {limit: pl, offset: po, signal: inner || signal})), Math.max(limit, 100));
+        if (aborted(signal, ctx.res)) return;
+        const merged = filterAndApply(snap.rows);
+        total = merged.length; kept = merged.slice(offset, offset + limit); page = {revision: snap.revision};
+      } else {
+        page = await cachedRead(ctx, {context: plCtx, accountRevision: plRev, kind: 'playlist', rawResourceId: resourceId, offset, limit, signal},
+          (_c, inner) => runAs(ctx, plCtx, () => ctx.provider.getPlaylistTracks(resourceId, {limit, offset, signal: inner || signal})));
+        total = readTotal(page, offset);
+        kept = filterAndApply(offset < total ? page.items.slice(0, limit) : []);
+      }
     }
     if (aborted(signal, ctx.res)) return;
     const revision = hostPlaylistRevision({provider: ctx.providerName, accountRevision: revAcc, rawPlaylistId: resourceId, native: page.revision});
@@ -423,7 +457,16 @@ function createOnlineSource(options = {}) {
     try {
       const snap = await loadSnapshot(ctx, {context, accountRevision: isAuthenticated(context) ? (accountRevisionFor(ctx, context) || '') : '', kind: 'search', query: q, signal},
         (po, pl, inner) => runAs(ctx, context, () => ctx.provider.searchTracks(q, {limit: pl, offset: po, signal: inner || signal})), limit);
-      const merged = dedupeTracks(snap.rows);
+      const rawMerged = dedupeTracks(snap.rows);
+      const policy = ctx.services?.unavailablePolicy?.get?.() || null;
+      const matcher = ctx.services?.unavailableMatcher || null;
+      const merged = policy ? rawMerged.reduce((acc, row) => {
+        const s = unwrap(row);
+        if (!s || typeof s !== 'object') { acc.push(row); return acc; }
+        const next = applyUnavailablePolicy(s, policy, matcher?.getCachedMatch?.(ctx.providerName, String(s.id)), {allowHide: true});
+        if (next) acc.push(row && row.item && typeof row.type === 'string' ? {...row, item: next} : next);
+        return acc;
+      }, []) : rawMerged;
       if (aborted(signal, ctx.res)) return;
       ctx.json(200, pageBody(ctx, offset, limit, merged.length, merged.slice(offset, offset + limit).map((row) => projectTrack(row, ctx.slot, ctx.providerName))));
     } catch (e) { if (!aborted(signal, ctx.res)) throw e; }
@@ -441,11 +484,19 @@ function createOnlineSource(options = {}) {
     const pbCtx = slotPolicy?.hasOverride && slotPolicy.playbackProfile
       ? {authenticated: true, account: {...slotPolicy.playbackProfile, provider: ctx.providerName}} : context;
     const settings = ctx.services?.audioSettings || audioSettings;
-    const offer = await runAs(ctx, pbCtx, () => ctx.provider.resolvePlayback(parsed.rawTrackId, {
+    const playOpts = {
       authenticated: isAuthenticated(pbCtx),
       level: settings.levelFor(),
       allowLow: settings.allowLow(),
-    }));
+    };
+    const matcher = ctx.services?.unavailableMatcher || null;
+    const offer = matcher
+      ? await matcher.resolveWithFallback({
+        provider: ctx.provider, providerName: ctx.providerName, rawId: parsed.rawTrackId,
+        opts: playOpts, run: (fn) => runAs(ctx, pbCtx, fn),
+        resolveOriginal: () => runAs(ctx, pbCtx, () => ctx.provider.resolvePlayback(parsed.rawTrackId, playOpts)),
+      })
+      : await runAs(ctx, pbCtx, () => ctx.provider.resolvePlayback(parsed.rawTrackId, playOpts));
     return verifiedPlayback(offer, settings, async (source, audioFile) => {
       if (revBefore) {
         const retired = loginFlows.isRetired?.(ctx.providerName, revBefore), after = await loadAccount(ctx);

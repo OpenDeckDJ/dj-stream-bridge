@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const {version} = require('../../../package.json');
 const {normalizeAudioSettings} = require('../catalog/audio-settings');
+const {normalizeUnavailablePolicy} = require('../catalog/unavailable-policy');
 const {profiles} = require('../router');
 
 const CHECKS = new Set(['catalog', 'entry', 'directory', 'certificate', 'plugin', 'proxy', 'recovery', 'discover', 'health', 'login']);
@@ -38,12 +39,13 @@ function safeVersion(value) {
   return /^\d{1,5}(\.\d{1,6}){0,3}$/.test(normalized) ? normalized : '未知';
 }
 
-function formatLog(at, {audio, clients, selected, health, certificate, plugin, gateway, installedPlugins, events}) {
+function formatLog(at, {audio, unavailable, clients, selected, health, certificate, plugin, gateway, installedPlugins, events}) {
   const lines = [
     'DJ Music Bridge 程序日志  v' + version,
     '导出时间（UTC）  ' + at,
     '运行环境  ' + process.platform + '  ' + process.arch + '  Node.js ' + process.version,
     '', '【音频设置】', fields(normalizeAudioSettings(audio)),
+    ...(unavailable ? ['', '【无版权曲目策略】', fields(normalizeUnavailablePolicy(unavailable))] : []),
     '', '【已发现的 DJ 软件】',
   ];
   const known = clients.filter((c) => profiles.has(c.clientId));

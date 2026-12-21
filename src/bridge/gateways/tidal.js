@@ -14,13 +14,14 @@ const {createCatalogCache} = require('../../host/catalog/cache');
 const {commitCatalogWrite, providerStatus} = require('../../host/catalog/write');
 const {DEFAULT_CUK, issueTidalJwt} = require('./kuvo');
 const {createAudioSettingsStore} = require('../../host/catalog/audio-settings');
+const {createUnavailablePolicyStore, createUnavailableMatcher, applyUnavailablePolicy} = require('../../host/catalog/unavailable-policy');
 const {createPlaybackDiagnostics} = require('./playback-diagnostics');
 const shared = require('./shared');
 
 const {pageOf: page, emptyPage, resolveFfmpeg, pruneAudioCache,
   readAudioCache, markAudioCache, serveLocalFile, requestSignal, readJsonBody, normalizeBridgeClient,
   clientFromOAuth, proxyCover, trackMeta, copyPlaylistMeta, resolvePrimaryProvider,
-  createFileLogger, createLoginGate, maybeServeLoginGatePage, appLabelForRedirect, handoffPage, isTrackUnavailable, createGatewayHelpers} = shared;
+  createFileLogger, createLoginGate, maybeServeLoginGatePage, appLabelForRedirect, handoffPage, inspectTrackAvailability, createGatewayHelpers} = shared;
 
 const DEFAULT_AUDIO_DIR = path.join(os.tmpdir(), 'dj-bridge-gateway');
 const LOCAL_TOKEN = 'dj-music-bridge-local';
@@ -143,7 +144,40 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
   const libraryCache = services.catalogCache || createCatalogCache();
   const gw = createGatewayHelpers({services, primary, catalog, libraryCache, logPath, cacheScope: 'tidal'});
   const audioSettings = services.audioSettings || createAudioSettingsStore();
+  const unavailablePolicy = services.unavailablePolicy || createUnavailablePolicyStore();
+  const unavailableMatcher = services.unavailableMatcher || createUnavailableMatcher(unavailablePolicy);
   const loginGate = createLoginGate({services, provider: primary});
+
+  function rawTrackIdOf(track) {
+    if (!track || track.id == null) return '';
+    try { return String(catalog.resolveTrackId(track.id)); } catch { return String(track.id); }
+  }
+
+  function applyEntryPolicy(entry, {allowHide = true} = {}) {
+    const inner = entry && entry.item ? entry.item : entry;
+    if (!inner || typeof inner !== 'object') return entry;
+    const rawId = rawTrackIdOf(inner);
+    const matchState = unavailableMatcher.getCachedMatch(primary, rawId);
+    const next = applyUnavailablePolicy(inner, unavailablePolicy.get(), matchState, {allowHide});
+    if (!next) return null;
+    return entry && entry.item ? {...entry, item: next} : next;
+  }
+
+  function mapTrackList(items, mapFn) {
+    const out = [];
+    for (const entry of Array.isArray(items) ? items : []) {
+      const next = applyEntryPolicy(entry, {allowHide: true});
+      if (next) out.push(mapFn(next));
+    }
+    return out;
+  }
+
+  function adjustedTotal(rawItems, mappedItems, rawTotal, offset) {
+    if (rawTotal == null) return null;
+    if (mappedItems.length === rawItems.length) return rawTotal;
+    if (offset === 0 && rawItems.length >= rawTotal) return mappedItems.length;
+    return rawTotal;
+  }
   const chartIdOf = (name) => (typeof services.chartIdOf === 'function' ? services.chartIdOf(name) : (provider.chartPlaylistId || null));
   const curatedIdsOf = (name) => {
     if (typeof services.curatedIdsOf === 'function') return services.curatedIdsOf(name);
@@ -238,11 +272,24 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
     const run = (fn) => (typeof services.withAccount === 'function' ? services.withAccount(account ? {...account, provider: primary} : null, fn) : fn());
     let source;
     try {
-      if (await isTrackUnavailable(catalog, id, run)) {
+      const rawId = catalog.resolveTrackId(id);
+      const checked = await inspectTrackAvailability(catalog, id, run);
+      if (checked.state === 'preview') {
+        throw Object.assign(new Error('曲目不可播放'), {status: 403, code: 'PLAYBACK_UNAVAILABLE'});
+      }
+      const policy = unavailablePolicy.get();
+      const cachedMatch = unavailableMatcher.getCachedMatch(primary, rawId);
+      if (checked.state === 'unavailable' && (!policy.autoMatch || cachedMatch === null)) {
         throw Object.assign(new Error('曲目不可播放'), {status: 403, code: 'PLAYBACK_UNAVAILABLE'});
       }
       const allowLow = audioSettings.allowLow();
-      source = await run(() => provider.resolvePlayback(catalog.resolveTrackId(id), {authenticated: Boolean(account), level, allowLow}));
+      const opts = {authenticated: Boolean(account), level, allowLow};
+      source = await unavailableMatcher.resolveWithFallback({
+        provider, providerName: primary, rawId,
+        origTrack: checked.track ? {...checked.track, id: String(rawId)} : null,
+        opts, run, skipOriginal: checked.state === 'unavailable',
+        resolveOriginal: () => run(() => provider.resolvePlayback(rawId, opts)),
+      });
     } catch (error) {
       record(error?.code === 'PLAYBACK_LOW_BITRATE' ? 'bitrate' : 'source', 'failed', {started, quality: level, error});
       if (account && ['UPSTREAM_RISK_CONTROL', 'ACCESS_DENIED', 'LOGIN_REQUIRED'].includes(error?.code)) markAccountInvalid();
@@ -564,7 +611,8 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
         const uid = gw.accountUid();
         if (!uid) throw Object.assign(new Error('未登录'), {code: 'LOGIN_REQUIRED'});
         const result = await gw.runWithAccount(() => catalog.likedTracks(uid, {limit, offset}), true);
-        return json(res, 200, {limit, offset, totalNumberOfItems: result.totalNumberOfItems, items: result.items.map((row) => ({type: 'track', cut: null, addedAt: row?.created || '2024-01-01T00:00:00.000+0000', item: unwrapTrack(row)}))});
+        const mapped = mapTrackList(result.items, (row) => ({type: 'track', cut: null, addedAt: row?.created || '2024-01-01T00:00:00.000+0000', item: unwrapTrack(row)}));
+        return json(res, 200, {limit, offset, totalNumberOfItems: adjustedTotal(result.items, mapped, result.totalNumberOfItems, offset), items: mapped});
       } catch (error) { return sendStrict(res, error); }
     }
 
@@ -591,7 +639,8 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
       if (typeof catalog.likedTracks !== 'function') return json(res, 501, {error: '当前曲库不支持该功能', code: 'unsupported'});
       try {
         const result = await gw.cachedLikedWindow(uid, limit, offset, requestSignal(req, res));
-        return json(res, 200, {...result, items: result.items.map((entry) => ({created: '2024-01-01T00:00:00.000+0000', ...(entry?.item ? {type: 'track', cut: null} : {}), item: unwrapTrack(entry)}))});
+        const mapped = mapTrackList(result.items, (entry) => ({created: '2024-01-01T00:00:00.000+0000', ...(entry?.item ? {type: 'track', cut: null} : {}), item: unwrapTrack(entry)}));
+        return json(res, 200, {...result, totalNumberOfItems: adjustedTotal(result.items, mapped, result.totalNumberOfItems, offset), items: mapped});
       } catch (error) { return sendStrict(res, error); }
     }
 
@@ -644,7 +693,8 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
         const searchQ = new URLSearchParams({query: q.get('query') || '', limit: String(limit), offset: String(offset)});
         if (wanted.includes('TRACKS')) {
           const t = await gw.cachedRead('search', '', limit, offset, 'tracks:' + (q.get('query') || ''), () => catalog.search('/search/tracks', searchQ), requestSignal(req, res));
-          out.tracks = {...t, items: t.items.map(trackBody)};
+          const mapped = mapTrackList(t.items, trackBody);
+          out.tracks = {...t, totalNumberOfItems: adjustedTotal(t.items, mapped, t.totalNumberOfItems, offset), items: mapped};
         }
         if (wanted.includes('PLAYLISTS')) {
           const pl = await gw.cachedRead('search', '', limit, offset, 'playlists:' + (q.get('query') || ''), () => catalog.search('/search/playlists', searchQ), requestSignal(req, res));
@@ -660,8 +710,11 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
       if (kind === 'albums' || kind === 'artists' || kind === 'videos') return json(res, 200, emptyPage(limit, offset));
       try {
         const result = await gw.cachedRead('search', '', limit, offset, kind + ':' + (q.get('query') || q.get('q') || ''), () => catalog.search(kind === 'playlists' ? '/search/playlists' : '/search/tracks', q), requestSignal(req, res));
-        if (kind === 'tracks') result.items = result.items.map(trackBody);
-        else if (kind === 'playlists') result.items = result.items.map(playlistBody);
+        if (kind === 'tracks') {
+          const mapped = mapTrackList(result.items, trackBody);
+          return json(res, 200, {...result, totalNumberOfItems: adjustedTotal(result.items, mapped, result.totalNumberOfItems, offset), items: mapped});
+        }
+        if (kind === 'playlists') return json(res, 200, {...result, items: result.items.map(playlistBody)});
         return json(res, 200, result);
       } catch (error) { return sendStrict(res, error); }
     }
@@ -705,7 +758,8 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
         if (!uid) throw Object.assign(new Error('未登录'), {code: 'LOGIN_REQUIRED'});
         if (kind === 'songs' || kind === 'recently-added') {
           const r = await gw.cachedLikedWindow(uid, limit, offset, requestSignal(req, res));
-          return json(res, 200, {limit, offset, totalNumberOfItems: r.totalNumberOfItems, items: r.items.map((row) => wrap(unwrapTrack(row), 'track', row?.created))});
+          const mapped = mapTrackList(r.items, (row) => wrap(unwrapTrack(row), 'track', row?.created));
+          return json(res, 200, {limit, offset, totalNumberOfItems: adjustedTotal(r.items, mapped, r.totalNumberOfItems, offset), items: mapped});
         }
         if (kind === 'playlists') {
           const r = await gw.cachedUserPlaylists(uid, limit, offset, requestSignal(req, res));
@@ -724,7 +778,8 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
         if (sub) {
           if (offset > 0 || !chartId) return json(res, 200, emptyPage(limit, offset));
           const items = await catalog.playlistTracks(chartId, {limit, offset: 0});
-          return json(res, 200, {...items, items: items.items.map(sub === '/tracks' ? unwrapTrack : wrapTrack)});
+          const mapped = mapTrackList(items.items, sub === '/tracks' ? unwrapTrack : wrapTrack);
+          return json(res, 200, {...items, totalNumberOfItems: adjustedTotal(items.items, mapped, items.totalNumberOfItems, 0), items: mapped});
         }
         if (!chartId) return json(res, 200, placeholder);
         try { return json(res, 200, playlistBody(await catalog.playlist(chartId))); } catch { return json(res, 200, placeholder); }
@@ -735,7 +790,8 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
         const catalogId = primary + ':' + mapped;
         if (sub) {
           const items = await gw.cachedPlaylistWindow(catalogId, limit, offset, requestSignal(req, res), {fallbackQuery: sub});
-          return json(res, 200, {...items, items: items.items.map(sub === '/tracks' ? unwrapTrack : wrapTrack)});
+          const mapped = mapTrackList(items.items, sub === '/tracks' ? unwrapTrack : wrapTrack);
+          return json(res, 200, {...items, totalNumberOfItems: adjustedTotal(items.items, mapped, items.totalNumberOfItems, offset), items: mapped});
         }
         try {
           const meta = await gw.cachedRead('playlist', catalogId, 1, 0, 'meta', () => catalog.playlist(catalogId), requestSignal(req, res));
@@ -749,10 +805,11 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
         const hashTag = (val) => crypto.createHash('sha1').update(String(val)).digest('hex').slice(0, 12);
         if (sub) {
           const items = await gw.cachedPlaylistWindow(id, limit, offset, requestSignal(req, res), {fallbackQuery: sub});
-          const mapped = items.items.map(sub === '/tracks' ? unwrapTrack : wrapTrack);
+          const mapped = mapTrackList(items.items, sub === '/tracks' ? unwrapTrack : wrapTrack);
+          const total = adjustedTotal(items.items, mapped, items.totalNumberOfItems ?? items.total, offset);
           const idsSig = mapped.slice(0, 8).map((e) => e?.item?.id ?? e?.id ?? '').join(',') + '|' + mapped.slice(-4).map((e) => e?.item?.id ?? e?.id ?? '').join(',');
-          res.setHeader('ETag', '"djb-' + hashTag((items.totalNumberOfItems ?? items.total ?? mapped.length) + ':' + offset + ':' + idsSig) + '"');
-          return json(res, 200, {...items, items: mapped});
+          res.setHeader('ETag', '"djb-' + hashTag((total ?? mapped.length) + ':' + offset + ':' + idsSig + ':' + unavailablePolicy.get().mode) + '"');
+          return json(res, 200, {...items, totalNumberOfItems: total, items: mapped});
         }
         const meta = await gw.cachedRead('playlist', id, 1, 0, 'meta', () => gw.runWithPlaylistOwner(id, () => catalog.playlist(id)), requestSignal(req, res));
         const pl = playlistBody(meta, {ownedUserId: 1});
@@ -764,7 +821,8 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
     if (/^\/tracks\/([^/]+)\/radio$/.test(p)) {
       try {
         const r = chartId ? await catalog.playlistTracks(chartId, {limit, offset}) : emptyPage(limit, offset);
-        return json(res, 200, {limit, offset, totalNumberOfItems: r.totalNumberOfItems, items: r.items.map((e) => ({item: unwrapTrack(e), type: 'track', cut: null, source: 'radio'}))});
+        const mapped = mapTrackList(r.items, (e) => ({item: unwrapTrack(e), type: 'track', cut: null, source: 'radio'}));
+        return json(res, 200, {limit, offset, totalNumberOfItems: adjustedTotal(r.items, mapped, r.totalNumberOfItems, offset), items: mapped});
       } catch { return json(res, 200, emptyPage(limit, offset)); }
     }
     if (/^\/users\/[^/]+\/favorites\/playlists\/[^/]+$/.test(p)) {
@@ -781,13 +839,16 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
     if (p === '/tracks' && q.get('ids')) {
       const items = [];
       for (const tid of String(q.get('ids')).split(',').map((s) => s.trim()).filter(Boolean)) {
-        try { items.push(trackBody(await catalog.track(tid))); } catch {}
+        try {
+          const next = applyEntryPolicy(await catalog.track(tid), {allowHide: false});
+          if (next) items.push(trackBody(next));
+        } catch {}
       }
       return json(res, 200, page(items, items.length, limit, offset));
     }
     const detail = /^\/tracks\/([^/]+)$/.exec(p);
     if (detail) {
-      try { return json(res, 200, trackBody(await catalog.track(decodeURIComponent(detail[1])))); }
+      try { return json(res, 200, trackBody(applyEntryPolicy(await catalog.track(decodeURIComponent(detail[1])), {allowHide: false}))); }
       catch (error) { return sendStrict(res, error); }
     }
 

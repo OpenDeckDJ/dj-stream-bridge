@@ -1745,6 +1745,33 @@ function audioOptions() {
   ];
 }
 
+function unavailableOptions() {
+  const cfg = state.unavailable || {mode: 'mark', autoMatch: false};
+  const mode = el('select', {'aria-label': '无版权歌曲显示方式'}, [
+    el('option', {value: 'mark'}, ['灰显并标注「（无版权）」（默认）']),
+    el('option', {value: 'grey'}, ['仅灰显（保持原歌名）']),
+    el('option', {value: 'hide'}, ['不加载（在歌单与搜索中隐藏）']),
+  ]);
+  mode.value = cfg.mode || 'mark';
+  const autoMatch = el('input', {type: 'checkbox', checked: cfg.autoMatch === true});
+  const save = action('保存', async () => {
+    state.unavailable = await api('/panel/v1/unavailable', {method: 'PUT', body: {
+      mode: mode.value, autoMatch: autoMatch.checked,
+    }});
+    save.disabled = true;
+    notice('good', '已保存无版权曲目处理方式。在 DJ 软件里刷新歌单即可生效。');
+  }, 'primary');
+  save.disabled = true;
+  for (const input of [mode, autoMatch]) input.onchange = () => { save.disabled = false; };
+  return [
+    el('label', {class: 'split'}, ['无版权歌曲显示', mode]),
+    muted('若平台已提供官方可播替代版本，会自动直连播放；没有官方替代版本时，按上方方式处理。'),
+    el('label', {class: 'check'}, [autoMatch, '自动匹配并替换为同曲其他可播版本']),
+    muted('当平台未提供官方替代版本时，播放时会自动在当前曲库检索同一艺人、同歌名且时长一致的其他可播版本，跳过翻唱、伴奏与现场版。'),
+    actions(save),
+  ];
+}
+
 function gatewayOptions() {
   const gw = state.gateway;
   const controls = [];
@@ -1936,6 +1963,7 @@ function renderSettings() {
   });
   const groups = [
     settingsGroup('播放音质', '所有 DJ 软件共用，下一首歌开始生效', 'music', audioOptions()),
+    settingsGroup('无版权曲目处理', '设置无版权歌曲的灰显、标注、隐藏与同曲替代', 'music', unavailableOptions()),
     settingsGroup('曲库插件', '添加或更新插件，查看插件目录', 'upload', [
       ...plugins, state.data.pluginsDir ? muted(state.data.pluginsDir) : null, pluginManager(),
     ]),
@@ -2000,6 +2028,7 @@ async function main() {
       }, 600);
     };
     state.audio = await api('/panel/v1/audio');
+    state.unavailable = await api('/panel/v1/unavailable').catch(() => ({mode: 'mark', autoMatch: false}));
     await sync({scan: true, start: true});
     state.tab = state.clients.some((c) => activeSlots(c).length) ? 'home' : 'wizard';
     paint(true);
