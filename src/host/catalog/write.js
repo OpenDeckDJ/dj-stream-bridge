@@ -178,18 +178,30 @@ function trackRefs(ctx, values) {
   return out;
 }
 
+function normalizeResourceId(providerName, rawId) {
+  if (!rawId) return '';
+  const stripped = String(rawId).replace(/^pl_/, '');
+  const pfx = providerName ? providerName + ':' : '';
+  return pfx && stripped.startsWith(pfx) ? stripped.slice(pfx.length) : stripped;
+}
+
 function releasePluginCache(target, payload) {
   const cache = target?.cache || target?.catalogCache;
   const provider = target?.provider;
   const providerName = target?.providerName || payload.provider;
-  cache?.invalidate?.(payload);
+  const normId = normalizeResourceId(providerName, payload.rawResourceId || payload.rawPlaylistId || '');
+  const normalized = normId ? {...payload, rawResourceId: normId, rawPlaylistId: normId} : payload;
+  cache?.invalidate?.(normalized);
+  if (typeof target?.broadcastSync === 'function') {
+    try { target.broadcastSync(); } catch {}
+  }
   if (typeof provider?.invalidateCache !== 'function') return;
-  try { provider.invalidateCache(payload); }
+  try { provider.invalidateCache(normalized); }
   catch (error) {
     const msg = '[catalog-write] invalidateCache failed: ' + (error?.message || String(error));
     if (typeof target?.log === 'function') target.log(msg); else console.error(msg);
     if (typeof cache?.invalidateProvider === 'function') return cache.invalidateProvider(providerName, {reason: 'plugin-invalidate-failed'});
-    if (typeof cache?.invalidate === 'function') return cache.invalidate({...payload, kinds: ['all'], abortInflight: true, reason: 'plugin-invalidate-failed'});
+    if (typeof cache?.invalidate === 'function') return cache.invalidate({...normalized, kinds: ['all'], abortInflight: true, reason: 'plugin-invalidate-failed'});
     fail(502, 'upstream_error');
   }
 }

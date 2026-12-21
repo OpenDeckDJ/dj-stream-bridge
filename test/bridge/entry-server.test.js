@@ -23,20 +23,20 @@ function dummyProvider(tag) {
   };
 }
 
-function sendReq(port, {host = 'api.tidal.com', url = '/__version', method = 'GET', headers = {}} = {}) {
+function sendReq(port, {host = 'api.tidal.com', url = '/__version', method = 'GET', headers = {}, body} = {}) {
   return new Promise((resolve, reject) => {
     const req = http.request({hostname: '127.0.0.1', port, path: url, method, headers: {Host: host, ...headers}}, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
       res.on('end', () => {
         const text = Buffer.concat(chunks).toString('utf8');
-        let body = null;
-        try { body = text ? JSON.parse(text) : null; } catch {}
-        resolve({status: res.statusCode, headers: res.headers, text, body});
+        let parsed = null;
+        try { parsed = text ? JSON.parse(text) : null; } catch {}
+        resolve({status: res.statusCode, headers: res.headers, text, body: parsed});
       });
     });
     req.on('error', reject);
-    req.end();
+    req.end(body);
   });
 }
 
@@ -599,4 +599,122 @@ test('TIDAL and SoundCloud share one raw library snapshot across default slot ov
   const pol = services.slotAccountPolicy('alpha', {client: 'djay', slot: 'one'});
   assert.equal(pol.policyKey, '');
   assert.equal(pol.playbackProfile.id, vipProf.id);
+});
+
+test('SC <-> TIDAL cross-slot writes and external/phone playlist edits sync on first refresh', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-entry-cross-sync-'));
+  const prevProbeEnv = process.env.BRIDGE_PLAYLIST_PROBE_MS;
+  process.env.BRIDGE_PLAYLIST_PROBE_MS = '15';
+  const tracks = {
+    t1: {provider: 'alpha', id: 't1', title: 'Track 1', durationMs: 180000, artists: [{id: 'a1', name: 'Art'}], album: {id: 'al1', title: 'Alb', cover: ''}},
+    t2: {provider: 'alpha', id: 't2', title: 'Track 2', durationMs: 200000, artists: [{id: 'a1', name: 'Art'}], album: {id: 'al1', title: 'Alb', cover: ''}},
+  };
+  let playlists = [{
+    provider: 'alpha', id: 'pl-1', title: 'Base Set', trackCount: 1, owned: true, favorited: false,
+    editable: true, deletable: true, creator: {id: '100', name: 'DJ'}, updatedAt: '2026-12-20T00:00:00.000Z',
+  }];
+  const plTracks = {'pl-1': ['t1']};
+  let seq = 2;
+  const provider = {
+    authKind: 'cookie',
+    getUserPlaylists: (_uid, {limit = 100, offset = 0} = {}) => ({items: playlists.slice(offset, offset + limit), total: playlists.length, limit, offset}),
+    getPlaylist: (id) => playlists.find((p) => p.id === id) || null,
+    getPlaylistTracks: (id, {limit = 100, offset = 0} = {}) => {
+      const ids = plTracks[id] || [];
+      return {items: ids.slice(offset, offset + limit).map((tid) => tracks[tid]), total: ids.length, limit, offset};
+    },
+    getTrack: (id) => tracks[id],
+    createPlaylist: (name) => {
+      const id = 'pl-' + (seq++);
+      const row = {provider: 'alpha', id, title: name, trackCount: 0, owned: true, favorited: false, editable: true, deletable: true, creator: {id: '100', name: 'DJ'}, updatedAt: new Date().toISOString()};
+      playlists = [row, ...playlists];
+      plTracks[id] = [];
+      return row;
+    },
+    addPlaylistTracks: (id, ids) => {
+      plTracks[id] = [...(plTracks[id] || []), ...ids];
+      playlists = playlists.map((p) => (p.id === id ? {...p, trackCount: plTracks[id].length, updatedAt: new Date().toISOString()} : p));
+      return {added: ids.length, count: plTracks[id].length};
+    },
+  };
+  const sharedDir = path.join(dir, 'shared');
+  const services = createServices('generic', {stateDir: path.join(dir, 'state'), sharedDir, providers: {alpha: provider}});
+  const peerServices = createServices('generic', {stateDir: path.join(dir, 'state2'), sharedDir, providers: {alpha: provider}});
+  services.accounts.saveProvider('alpha', {uid: '100', cookie: 'MUSIC_U=ok'});
+
+  const liveSnapshot = {
+    hasClient: (c) => c === 'djay',
+    get: (c, slot) => (c === 'djay' && (slot === 'one' || slot === 'two') ? {provider: 'alpha'} : null),
+  };
+  const server = http.createServer(createEntryHandler({
+    services, audioDir: path.join(dir, 'audio'), bindingStore: {current: () => liveSnapshot},
+  }));
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(async () => {
+    if (prevProbeEnv === undefined) delete process.env.BRIDGE_PLAYLIST_PROBE_MS;
+    else process.env.BRIDGE_PLAYLIST_PROBE_MS = prevProbeEnv;
+    await new Promise((r) => { server.close(r); server.closeAllConnections?.(); });
+    services.close();
+    peerServices.close();
+    fs.rmSync(dir, {recursive: true, force: true});
+  });
+  const port = server.address().port;
+  const ua = {'user-agent': 'djay/6.0.3'};
+
+  // Warm both TIDAL and SoundCloud caches (including pl-1 tracks on TIDAL)
+  const tdInit = await sendReq(port, {host: 'api.tidal.com', url: '/v1/users/1/playlistsAndFavoritePlaylists?limit=50&offset=0', headers: ua});
+  const tdTrBefore = await sendReq(port, {host: 'api.tidal.com', url: '/v1/playlists/pl_alpha:pl-1/items?limit=50&offset=0', headers: ua});
+  const scInit = await sendReq(port, {host: 'api-partners.soundcloud.com', url: '/me/playlists?limit=50&offset=0', headers: ua});
+  assert.equal(tdInit.body.items.length, 1);
+  assert.equal(tdTrBefore.body.items.length, 1);
+  const etagBefore = tdTrBefore.headers.etag;
+  assert.equal(scInit.body.collection.length, 1);
+  // Seed track numeric mapping for t2 so SoundCloud can reference it
+  const scT2 = await sendReq(port, {host: 'api-partners.soundcloud.com', url: '/tracks/t2', headers: ua});
+  const t2Urn = scT2.body.urn;
+  const pl1Urn = scInit.body.collection[0].urn;
+
+  // 1) Create playlist + add track on SoundCloud -> TIDAL immediately sees both without waiting for TTL
+  const scCreate = await sendReq(port, {
+    method: 'POST', host: 'api-partners.soundcloud.com', url: '/playlists',
+    headers: {...ua, 'content-type': 'application/json'}, body: JSON.stringify({playlist: {title: 'From SC'}}),
+  });
+  assert.equal(scCreate.status, 201);
+  const scAdd = await sendReq(port, {
+    method: 'POST', host: 'api-partners.soundcloud.com', url: '/playlists/' + encodeURIComponent(pl1Urn) + '/tracks',
+    headers: {...ua, 'content-type': 'application/json'}, body: JSON.stringify({track_urns: [t2Urn]}),
+  });
+  assert.equal(scAdd.status, 200);
+
+  const tdAfterSc = await sendReq(port, {host: 'api.tidal.com', url: '/v1/users/1/playlistsAndFavoritePlaylists?limit=50&offset=0', headers: ua});
+  assert.equal(tdAfterSc.body.items.length, 2);
+  assert.equal(tdAfterSc.body.items[0].playlist.title, 'From SC');
+  const tdTrAfterSc = await sendReq(port, {host: 'api.tidal.com', url: '/v1/playlists/pl_alpha:pl-1/items?limit=50&offset=0', headers: ua});
+  assert.equal(tdTrAfterSc.body.items.length, 2);
+  assert.notEqual(tdTrAfterSc.headers.etag, etagBefore);
+
+  // Cross-process broadcast triggered on sibling services
+  await new Promise((r) => setTimeout(r, 520));
+  assert.equal(peerServices.checkExternalSync(), true);
+
+  // 2) Create playlist on TIDAL -> SoundCloud immediately sees it
+  const tdCreate = await sendReq(port, {
+    method: 'POST', host: 'api.tidal.com', url: '/v1/users/1/playlists',
+    headers: {...ua, 'content-type': 'application/json'}, body: JSON.stringify({title: 'From TIDAL'}),
+  });
+  assert.equal(tdCreate.status, 201);
+  const scAfterTd = await sendReq(port, {host: 'api-partners.soundcloud.com', url: '/me/playlists?limit=50&offset=0', headers: ua});
+  assert.equal(scAfterTd.body.collection.length, 3);
+  assert.equal(scAfterTd.body.collection[0].title, 'From TIDAL');
+
+  // 3) Phone adds a new playlist and renames an existing one -> VERY FIRST refresh returns fresh data immediately
+  await new Promise((r) => setTimeout(r, 30));
+  playlists = [
+    {provider: 'alpha', id: 'pl-phone', title: 'Phone New Set', trackCount: 1, owned: true, favorited: false, creator: {id: '100', name: 'DJ'}, updatedAt: '2026-12-22T05:00:00.000Z'},
+    ...playlists.map((p) => (p.id === 'pl-1' ? {...p, title: 'Renamed On Phone'} : p)),
+  ];
+  const firstRefresh = await sendReq(port, {host: 'api.tidal.com', url: '/v1/users/1/playlistsAndFavoritePlaylists?limit=50&offset=0', headers: ua});
+  assert.equal(firstRefresh.body.items.length, 4);
+  assert.equal(firstRefresh.body.items[0].playlist.title, 'Phone New Set');
+  assert.ok(firstRefresh.body.items.some((x) => x.playlist.title === 'Renamed On Phone'));
 });

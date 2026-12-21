@@ -614,6 +614,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       const base = {
         provider, cache: libraryCache, catalog, providerName: primary,
         accountRevision: gw.accountRevision(), resolveTrackId: resolveClientTrack, log,
+        broadcastSync: () => services?.syncCatalog?.({broadcast: true, clearLocal: false}),
       };
       const run = (work) => gw.runWithAccount(work, true);
       const runForPlaylist = (id, work) => gw.runWithPlaylistOwner(id, work, true);
@@ -639,7 +640,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
         if (initialRefs.length) {
           await run(() => commitCatalogWrite({...base, op: 'add', playlistId: String(created.id), trackIds: initialRefs}));
         }
-        gw.resetHeadProbe?.();
+        gw.onLibraryMutated?.();
         numericId(String(created.id), 'playlist');
         writeIdStoreNow();
         let tracks = [];
@@ -691,7 +692,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
         if (!updated && !hasTracks) {
           updated = await runForPlaylist(id, () => commitCatalogWrite({...base, op: 'update', playlistId: id, name: newTitle}));
         }
-        gw.resetHeadProbe?.();
+        gw.onLibraryMutated?.();
         const {meta, items} = await loadUpdatedPlaylist(id, updated || {id, title: newTitle || ''});
         log('[sc-write] ' + req.method + ' playlist status=200');
         return json(res, 200, playlistBody(meta, items)), true;
@@ -699,7 +700,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       if (playlistOne && req.method === 'DELETE') {
         const id = rawId(parseRef(playlistOne[1]).id, 'playlist');
         await runForPlaylist(id, () => commitCatalogWrite({...base, op: 'delete', playlistId: id}));
-        gw.resetHeadProbe?.();
+        gw.onLibraryMutated?.();
         log('[sc-write] DELETE playlist status=200');
         return json(res, 200, {id, deleted: true}), true;
       }
@@ -707,7 +708,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
         const id = rawId(parseRef(playlistTracks[1]).id, 'playlist');
         const list = collectWriteTrackRefs(playlistTracks[2], body, plBody, q);
         const r = await runForPlaylist(id, () => commitCatalogWrite({...base, op: 'add', playlistId: id, trackIds: list}));
-        gw.resetHeadProbe?.();
+        gw.onLibraryMutated?.();
         const {meta, items} = await loadUpdatedPlaylist(id, {id, title: '歌单', owned: true, editable: true, deletable: true});
         log('[sc-write] ' + req.method + ' playlist-tracks status=200 added=' + list.length);
         return json(res, 200, {...playlistBody(meta, items), changed: Number.isFinite(r.added) ? r.added : list.length}), true;
@@ -721,7 +722,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
           const r = await runForPlaylist(id, () => commitCatalogWrite({...base, op: 'remove', playlistId: id, trackId: String(parseRef(ref).id)}));
           if (Number.isFinite(r?.removed)) changed += r.removed;
         }
-        gw.resetHeadProbe?.();
+        gw.onLibraryMutated?.();
         const {meta, items} = await loadUpdatedPlaylist(id, {id, title: '歌单', owned: true, editable: true, deletable: true});
         log('[sc-write] DELETE playlist-tracks status=200 removed=' + changed);
         return json(res, 200, {...playlistBody(meta, items), changed: changed || list.length}), true;

@@ -108,8 +108,8 @@ function createServices(client, {
     }
   }
 
-  function syncCatalog({broadcast = true} = {}) {
-    clearCatalogMemory();
+  function syncCatalog({broadcast = true, clearLocal = true} = {}) {
+    if (clearLocal) clearCatalogMemory();
     if (!broadcast) return;
     try {
       fs.mkdirSync(sharedDir, {recursive: true});

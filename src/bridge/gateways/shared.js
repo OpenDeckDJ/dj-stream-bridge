@@ -383,7 +383,7 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
   };
   const headProbeCooldown = Number.isFinite(probeCooldownMs)
     ? probeCooldownMs
-    : (process.env.BRIDGE_PLAYLIST_PROBE_MS != null ? Number(process.env.BRIDGE_PLAYLIST_PROBE_MS) : 20_000);
+    : (process.env.BRIDGE_PLAYLIST_PROBE_MS != null ? Number(process.env.BRIDGE_PLAYLIST_PROBE_MS) : 15_000);
   const canShareRaw = typeof catalog?.userPlaylistsRaw === 'function' && typeof catalog?.projectPlaylist === 'function';
   let headProbes;
   if (canShareRaw && libraryCache && typeof libraryCache === 'object') {
@@ -395,11 +395,17 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
   } else {
     headProbes = new Map();
   }
+  const normalizePlaylistId = (id) => {
+    const raw = String(id || '').replace(/^pl_/, '');
+    const pfx = primary + ':';
+    return raw.startsWith(pfx) ? raw.slice(pfx.length) : raw;
+  };
   const itemStampOf = (row) => {
-    const id = String(row?.id ?? row?.uuid ?? '');
+    const id = normalizePlaylistId(row?.id ?? row?.uuid ?? '');
     const count = row?.trackCount ?? row?.numberOfTracks ?? '';
     const upd = row?.trackUpdatedAt ?? row?.updatedAt ?? row?.lastUpdated ?? '';
-    return {id, stamp: count + ':' + upd};
+    const title = row?.title ?? row?.name ?? '';
+    return {id, stamp: count + ':' + upd + ':' + title};
   };
   const headFingerprint = (items, total) => {
     const slice = Array.isArray(items) ? items.slice(0, 50) : [];
@@ -469,9 +475,10 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
   const cachedRead = (kind, rawResourceId, limit, offset, query, load, signal) => {
     checkSync();
     if (!libraryCache || typeof libraryCache.read !== 'function') return load();
+    const resId = kind === 'playlist' ? normalizePlaylistId(rawResourceId) : String(rawResourceId || '');
     return libraryCache.read({
       provider: primary, accountRevision: accountRevision(), kind,
-      rawResourceId: String(rawResourceId || ''), query: scopedQuery(query),
+      rawResourceId: resId, query: scopedQuery(query),
       offset, limit, signal, load,
     });
   };
@@ -577,14 +584,31 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
       });
       return snapshot;
     };
-    const maybeProbeHead = () => {
-      if (offset !== 0 || !(headProbeCooldown > 0) || !libraryCache || typeof libraryCache.invalidate !== 'function') return;
+    const waitBounded = (promise, ms) => new Promise((resolve) => {
+      let settled = false;
+      const done = (val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        resolve(val);
+      };
+      const onAbort = () => done(null);
+      const timer = setTimeout(() => done(null), ms);
+      timer.unref?.();
+      signal?.addEventListener('abort', onAbort, {once: true});
+      promise.then(done, () => done(null));
+    });
+    const probeAndRefresh = async () => {
+      if (offset !== 0 || !(headProbeCooldown > 0) || !libraryCache || typeof libraryCache.invalidate !== 'function') return null;
       const entry = headProbes.get(probeKey);
-      if (!entry || entry.inflight || Date.now() - entry.checkedAt < headProbeCooldown) return;
+      if (!entry) return null;
+      if (entry.inflight) return waitBounded(entry.inflight, 3500);
+      if (Date.now() - entry.checkedAt < headProbeCooldown) return null;
       // 刚触发 SWR 或已有全量歌单刷新在途时，不再并行发起冗余的 50 条头部探测。
       if (libraryCache.isRefreshing?.(libKeyReq)) {
         entry.checkedAt = Date.now();
-        return;
+        return null;
       }
       entry.checkedAt = Date.now();
       const job = (async () => {
@@ -594,12 +618,12 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
           const nextFp = headFingerprint(head?.items, headTotal);
           const totalChanged = nextFp.total != null && entry.total != null && nextFp.total !== entry.total;
           const sigChanged = nextFp.sig !== entry.sig;
-          if (!totalChanged && !sigChanged) return;
-          if (libraryCache.isRefreshing?.(libKeyReq)) return;
-          // 仅精准失效发生曲目数或更新时间变化的单个歌单，同时后台并行刷新歌单全量快照。
+          if (!totalChanged && !sigChanged) return null;
+          if (libraryCache.isRefreshing?.(libKeyReq)) return null;
+          // 精准失效发生曲目数、更新时间或歌单名变化的歌单（规范化 ID 同时覆盖 TIDAL 与 SoundCloud 缓存），并立即刷新全量歌单快照。
           for (const [id, stamp] of nextFp.stamps) {
-            if (entry.stamps.has(id) && entry.stamps.get(id) !== stamp) {
-              const rawPid = id.replace(/^pl_/, '').replace(new RegExp('^' + primary + ':'), '');
+            if (!entry.stamps.has(id) || entry.stamps.get(id) !== stamp) {
+              const rawPid = normalizePlaylistId(id);
               for (const rid of new Set([id, rawPid, primary + ':' + rawPid, 'pl_' + primary + ':' + rawPid])) {
                 libraryCache.invalidate({provider: primary, accountRevision: accRev, kinds: ['playlist'], rawResourceId: rid});
               }
@@ -607,16 +631,20 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
             }
           }
           libraryCache.invalidate({provider: primary, accountRevision: accRev, kinds: ['library']});
-          await libraryCache.read({
+          return await libraryCache.read({
             ...libKeyReq, background: true,
             load: (inner) => collectPlaylistSnapshot(fetchPage, {signal: inner, pageSize: 100}).then(tagOwners),
           });
-        } catch {}
+        } catch {
+          return null;
+        }
       })().finally(() => {
         const cur = headProbes.get(probeKey);
         if (cur && cur.inflight === job) cur.inflight = null;
       });
       entry.inflight = job;
+      // 前台有界等待轻量探测（无变化 ~350ms，有变化含 4 并发拉取 ~1.2s），确保用户首次刷新或切源即可立刻看到手机/跨槽位新歌单。
+      return waitBounded(job, 3500);
     };
     const wasLoaded = headProbes.has(probeKey);
     const read = libraryCache && typeof libraryCache.read === 'function'
@@ -625,9 +653,9 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
         load: (inner) => collectPlaylistSnapshot(fetchPage, {signal: inner, pageSize: 100}).then(tagOwners),
       })
       : collectPlaylistSnapshot(fetchPage, {signal, pageSize: 100}).then(tagOwners);
-    return Promise.resolve(read).then((snap) => {
-      if (wasLoaded) maybeProbeHead();
-      return toPage(snap);
+    return Promise.resolve(read).then(async (snap) => {
+      const fresh = wasLoaded ? await probeAndRefresh() : null;
+      return toPage(fresh || snap);
     });
   };
   const cachedPlaylistWindow = async (id, limit, offset, signal, {withAccount = false, fallbackQuery = 'tracks'} = {}) => {
@@ -655,12 +683,26 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
     }
     return cachedRead('liked', String(uid), limit, offset, query, () => runWithAccount(() => catalog.likedTracks(uid, {limit, offset}), true), signal);
   };
-  return {
+    const resetHeadProbe = () => {
+      for (const key of [...headProbes.keys()]) {
+        if (key.startsWith(primary + '\0')) headProbes.delete(key);
+      }
+    };
+    const onLibraryMutated = ({refreshLibrary = true} = {}) => {
+      resetHeadProbe();
+      try { services?.syncCatalog?.({broadcast: true, clearLocal: false}); } catch {}
+      if (!refreshLibrary) return;
+      const uid = accountUid();
+      if (!uid) return;
+      // 写操作完成后静默在后台预热共享歌单快照，切去另一个槽位（SC ↔ TIDAL）时直接秒出最新歌单。
+      Promise.resolve().then(() => cachedUserPlaylists(uid, 50, 0, undefined, {withAccount: true})).catch(() => {});
+    };
+    return {
     policy, libraryAccounts, currentAccount, playbackAccount, accountUid,
     runWithAccount, runWithPlaybackAccount, runWithPlaylistOwner,
     accountRevision, playbackRevision, playbackCacheScope, requireWriter,
     cachedRead, cachedUserPlaylists, cachedPlaylistWindow, cachedLikedWindow,
-    resetHeadProbe: () => headProbes.clear(),
+    resetHeadProbe, onLibraryMutated,
   };
 }
 

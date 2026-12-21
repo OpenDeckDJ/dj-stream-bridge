@@ -2,6 +2,7 @@
 
 // TIDAL v1 façade for legacy DJ clients' built-in streaming entry (Serato / djay / rekordbox / VirtualDJ).
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -395,6 +396,7 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
       const base = {
         provider, cache: libraryCache, catalog, providerName: primary,
         accountRevision: gw.accountRevision(), resolveTrackId: (v) => catalog.resolveTrackId(v), log,
+        broadcastSync: () => services?.syncCatalog?.({broadcast: true, clearLocal: false}),
       };
       const run = (work) => gw.runWithAccount(work, true);
       const rawPid = (id) => (id.startsWith(primary + ':') ? id.slice(primary.length + 1) : id);
@@ -411,7 +413,7 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
       }
       if ((createRoute || v2CreateRoute) && (req.method === 'POST' || req.method === 'PUT')) {
         const created = await run(() => commitCatalogWrite({...base, op: 'create', name: title}));
-        gw.resetHeadProbe?.();
+        gw.onLibraryMutated?.();
         const pl = playlistBody(await readCreatedPlaylist(created.id));
         if (v2CreateRoute) {
           const ts = new Date().toISOString();
@@ -423,12 +425,12 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
         const id = stripPlaylistPrefix(decodeURIComponent(playlistRoute[1])), pid = rawPid(id);
         if (['POST', 'PUT', 'PATCH'].includes(req.method)) {
           await run(() => commitCatalogWrite({...base, op: 'update', playlistId: pid, catalogPlaylistId: id, name: title}));
-          gw.resetHeadProbe?.();
+          gw.onLibraryMutated?.();
           return json(res, 200, playlistBody(await readCreatedPlaylist(id))), true;
         }
         if (req.method === 'DELETE') {
           await run(() => commitCatalogWrite({...base, op: 'delete', playlistId: pid, catalogPlaylistId: id}));
-          gw.resetHeadProbe?.();
+          gw.onLibraryMutated?.();
           return json(res, 200, {deleted: true}), true;
         }
       }
@@ -436,7 +438,7 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
         const id = stripPlaylistPrefix(decodeURIComponent(itemsRoute[1]));
         const trackIds = parseTrackIds(body.trackIds ?? body.trackId ?? q?.get('trackIds') ?? q?.get('trackId'));
         const r = await run(() => commitCatalogWrite({...base, op: 'add', playlistId: rawPid(id), catalogPlaylistId: id, trackIds}));
-        gw.resetHeadProbe?.();
+        gw.onLibraryMutated?.();
         return json(res, 200, {version: Date.now(), itemIds: [], totalNumberOfItems: Number.isFinite(r.count) ? r.count : null, changed: Number.isFinite(r.added) ? r.added : null}), true;
       }
       if (itemRoute && req.method === 'DELETE') {
@@ -456,7 +458,7 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
             if (Number.isFinite(last?.removed)) totalRemoved += last.removed;
           }
         }
-        gw.resetHeadProbe?.();
+        gw.onLibraryMutated?.();
         return json(res, 200, {totalNumberOfItems: Number.isFinite(last?.count) ? last.count : null, changed: totalRemoved || (Number.isFinite(last?.removed) ? last.removed : null)}), true;
       }
       return json(res, 405, {error: '不支持该请求方法', code: 'method_not_allowed'}), true;
@@ -744,14 +746,17 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
       }
       if (strictCatalog && !gw.accountUid()) return json(res, 401, {error: '未登录', code: 'login_required'});
       try {
+        const hashTag = (val) => crypto.createHash('sha1').update(String(val)).digest('hex').slice(0, 12);
         if (sub) {
           const items = await gw.cachedPlaylistWindow(id, limit, offset, requestSignal(req, res), {fallbackQuery: sub});
-          res.setHeader('ETag', '"djb-' + (items.totalNumberOfItems ?? items.total ?? items.items.length) + '"');
-          return json(res, 200, {...items, items: items.items.map(sub === '/tracks' ? unwrapTrack : wrapTrack)});
+          const mapped = items.items.map(sub === '/tracks' ? unwrapTrack : wrapTrack);
+          const idsSig = mapped.slice(0, 8).map((e) => e?.item?.id ?? e?.id ?? '').join(',') + '|' + mapped.slice(-4).map((e) => e?.item?.id ?? e?.id ?? '').join(',');
+          res.setHeader('ETag', '"djb-' + hashTag((items.totalNumberOfItems ?? items.total ?? mapped.length) + ':' + offset + ':' + idsSig) + '"');
+          return json(res, 200, {...items, items: mapped});
         }
         const meta = await gw.cachedRead('playlist', id, 1, 0, 'meta', () => gw.runWithPlaylistOwner(id, () => catalog.playlist(id)), requestSignal(req, res));
         const pl = playlistBody(meta, {ownedUserId: 1});
-        res.setHeader('ETag', '"djb-' + (meta?.revision || pl.numberOfTracks) + '"');
+        res.setHeader('ETag', '"djb-' + hashTag([pl.title, pl.numberOfTracks, pl.lastUpdated, meta?.revision || ''].join('|')) + '"');
         return json(res, 200, pl);
       } catch (error) { return sendStrict(res, error); }
     }
