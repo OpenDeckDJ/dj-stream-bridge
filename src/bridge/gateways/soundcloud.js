@@ -478,7 +478,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       return await resolve(opts);
     } catch (error) {
       if (!opts.preferAac && opts.level === 'exhigh' && audioSettings.get().quality === 'lossless'
-        && (error.code === 'PLAYBACK_LOW_BITRATE' || (error.code === 'PLAYBACK_UNAVAILABLE' && !error.status))) {
+        && (error.code === 'PLAYBACK_LOW_BITRATE' || error.code === 'NOT_FOUND' || (error.code === 'PLAYBACK_UNAVAILABLE' && !error.status))) {
         return resolve({...opts, level: 'lossless'});
       }
       throw error;
@@ -673,8 +673,12 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       if (!djayClient(req)) return json(res, 200, {url: prefix + '/hls.m3u8'});
       const raw = rawId(media[1]);
       if (await checkPlayable(raw)) return json(res, 403, {error: '曲目不可播放', code: 'playback_unavailable'});
-      const item = await prepareMedia(raw, playbackOpts(), 'djay', 'media');
-      return json(res, 200, {url: prefix + djayPath(item)});
+      try {
+        const item = await prepareMedia(raw, playbackOpts(), 'djay', 'media');
+        return json(res, 200, {url: prefix + djayPath(item)});
+      } catch (error) {
+        return sendFailure(res, error);
+      }
     }
     if (/^\/tracks\/([^/]+)\/(?:play\/)?beacons(?:&ts=\d+)?$/.test(path)) {
       if (['POST', 'PUT', 'PATCH'].includes(req.method)) req.resume();
@@ -696,10 +700,10 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       const beacons = {play: beaconUrl, pause: beaconUrl, stop: beaconUrl, checkpoint: beaconUrl};
       if (isRekordbox) return json(res, 200, {media: {http: streamUrl, hls: '', rtmp: '', http_hq: '', preview_mp3_128_url: streamUrl, hls_hq: '', hls_sq: ''}, beacons});
       const opts = playbackOpts();
-      const prepared = isDjay ? await prepareMedia(raw, opts, 'djay', 'play') : null;
-      const hlsUrl = prefix + (prepared ? djayPath(prepared) : '/hls.m3u8');
-      const progressive = prepared && prepared.mediaName !== 'stream.mp3' ? '' : streamUrl;
       try {
+        const prepared = isDjay ? await prepareMedia(raw, opts, 'djay', 'play') : null;
+        const hlsUrl = prefix + (prepared ? djayPath(prepared) : '/hls.m3u8');
+        const progressive = prepared && prepared.mediaName !== 'stream.mp3' ? '' : streamUrl;
         const sessionId = crypto.randomUUID();
         const trackObj = trackBody(await gw.runWithAccount(() => catalog.track(raw)));
         if (prepared) {
@@ -721,8 +725,9 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
           session_id: sessionId, play_session_id: sessionId, beacons,
         });
       } catch (error) {
-        record('source', 'failed', {error, httpStatus: 404});
-        return json(res, 404, {error: '曲目不可用'});
+        const mapped = providerStatus(error);
+        record('source', 'failed', {error, httpStatus: mapped.status});
+        return json(res, mapped.status, {error: mapped.error, code: mapped.code});
       }
     }
 
@@ -889,7 +894,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
   return async function handler(req, res) {
     try { await route(req, res, new URL(req.url, 'https://' + (req.headers.host || 'api.soundcloud.com'))); }
     catch (error) {
-      log('[sc-error] ' + req.method + ' ' + (error.status || 502));
+      log('[sc-error] ' + req.method + ' ' + (error.status || 502) + (error.code ? ' ' + error.code : ''));
       if (res.headersSent) { res.end(); return; }
       json(res, error.status || 502, {error: error.status && error.status < 500 ? error.message : '上游服务或媒体暂时不可用'});
     }

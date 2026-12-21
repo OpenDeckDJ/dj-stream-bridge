@@ -131,3 +131,42 @@ test('an incomplete or repeated playlist page never replaces a full library snap
   assert.equal((await read()).items.length, 3);
   assert.deepEqual((await collectPlaylistSnapshot(() => ({items: [], total: 0}))).items, []);
 });
+
+test('collectPlaylistSnapshot parallelizes known-total pages in order and SWR ignores caller abort', async () => {
+  const {collectPlaylistSnapshot} = require('../../src/host/catalog/cache');
+  const rows = Array.from({length: 450}, (_, i) => ({id: 'p' + i, title: 'List ' + i}));
+  let active = 0, peak = 0;
+  const snap = await collectPlaylistSnapshot(async ({limit, offset}) => {
+    active += 1;
+    peak = Math.max(peak, active);
+    await new Promise((r) => setTimeout(r, 15));
+    active -= 1;
+    return {items: rows.slice(offset, offset + limit), total: rows.length, offset, limit};
+  }, {pageSize: 100, concurrency: 4});
+  assert.equal(snap.items.length, 450);
+  assert.equal(snap.items[0].id, 'p0');
+  assert.equal(snap.items[449].id, 'p449');
+  assert.ok(peak >= 2, 'expected concurrent page fetching, got peak=' + peak);
+
+  // Stale-while-revalidate background refresh must not abort when caller's HTTP request closes immediately
+  let clock = 1000, calls = 0;
+  const cache = createCatalogCache({now: () => clock, libraryFreshMs: 100, libraryStaleMs: 1000});
+  const first = await cache.read({provider: 'amber', accountRevision: 'a1.1', kind: 'library', offset: 0, limit: 1, load: () => ({v: ++calls})});
+  assert.deepEqual(first, {v: 1});
+  clock += 200;
+  const caller = new AbortController();
+  let bgAborted = false;
+  const stale = await cache.read({
+    provider: 'amber', accountRevision: 'a1.1', kind: 'library', offset: 0, limit: 1, signal: caller.signal,
+    load: async (sig) => {
+      await new Promise((r) => setTimeout(r, 25));
+      if (sig?.aborted) { bgAborted = true; throw new Error('aborted'); }
+      return {v: ++calls};
+    },
+  });
+  assert.deepEqual(stale, {v: 1});
+  caller.abort(); // Simulates HTTP response finishing immediately after returning cached value
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(bgAborted, false);
+  assert.deepEqual(await cache.read({provider: 'amber', accountRevision: 'a1.1', kind: 'library', offset: 0, limit: 1, load: () => ({v: 99})}), {v: 2});
+});

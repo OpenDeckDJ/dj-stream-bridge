@@ -18,6 +18,7 @@ const TEXT = {
   ambiguous_item: '无法确定要移除的重复曲目', outcome_unknown: '写入结果无法确认',
   payload_too_large: '请求正文超出大小限制', unsupported_media_type: '请求正文类型不受支持',
   precondition_required: '缺少歌单版本条件', unsupported: '当前曲库不支持该功能',
+  playback_low_bitrate: '当前音源码率低于所选音质要求', playback_unavailable: '当前曲目暂不可播放',
   upstream_error: '曲库或音频暂时不可用', rate_limited: '上游请求过于频繁，请稍后再试',
 };
 
@@ -36,6 +37,8 @@ const STATUS_TABLE = {
   ambiguous_item: [409, 'ambiguous_item'], revision_conflict: [409, 'revision_conflict'],
   outcome_unknown: [409, 'outcome_unknown'],
   UPSTREAM_RISK_CONTROL: [429, 'rate_limited'], rate_limited: [429, 'rate_limited'],
+  PLAYBACK_LOW_BITRATE: [403, 'playback_low_bitrate'], playback_low_bitrate: [403, 'playback_low_bitrate'],
+  PLAYBACK_UNAVAILABLE: [403, 'playback_unavailable'], playback_unavailable: [403, 'playback_unavailable'],
 };
 
 const fail = (status, code) => { throw Object.assign(new Error(TEXT[code] || '请求失败'), {status, code}); };

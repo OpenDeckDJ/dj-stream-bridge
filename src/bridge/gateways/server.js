@@ -298,8 +298,11 @@ function createEntryHandler({
       return tidalPassthrough(req, res, {targetHost: host});
     }
     if (/(^|\.)tidal\.com$/i.test(host) || SOUNDCLOUD_HOSTS.test(host)) {
-      const cover = /^\/images\/(n[12]_.+?)(?:\/\d+x\d+\.[a-z0-9]+|\/)?$/i.exec(pathname);
-      if (cover) return proxyCover(res, cover[1], () => { appendLog('[cover-404] ' + pathname); sendJson(res, 404, {error: 'no image'}); });
+      const cover = /^\/images\/(n[12]_.+?)(?:\/(?:(\d+)x\d+|origin)\.[a-z0-9]+|\/)?$/i.exec(pathname);
+      if (cover) {
+        const size = cover[2] ? Number(cover[2]) : undefined;
+        return proxyCover(res, cover[1], () => { appendLog('[cover-404] ' + pathname); sendJson(res, 404, {error: 'no image'}); }, 0, 0, {method: req.method, size, log: appendLog});
+      }
     }
 
     let detected = (typeof resolveClient === 'function' ? await resolveClient(req) : null) || detectClientFromRequest(req, {allowEmptyUa: false});

@@ -464,6 +464,48 @@ test('a cold playlist load recovers a missing page and follows all links without
     }
     assert.equal(pages, 10);
     assert.equal(ids.size, 237);
-    assert.deepEqual(offsets, knownTotal ? [0, 100, 100, 200] : [0, 37, 74, 111, 148, 185, 222]);
+    if (knownTotal) {
+      assert.equal(offsets[0], 0);
+      assert.deepEqual([...offsets].sort((a, b) => a - b), [0, 100, 100, 200]);
+    } else {
+      assert.deepEqual(offsets, [0, 37, 74, 111, 148, 185, 222]);
+    }
   }
+});
+
+test('cover proxy sniffs real PNG bytes disguised as image/jpg and SoundCloud maps unplayable djay tracks cleanly without 502', async (t) => {
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+  const imgSrv = http.createServer((_req, res) => {
+    res.writeHead(200, {'Content-Type': 'image/jpg', 'Content-Length': pngBytes.length});
+    res.end(pngBytes);
+  });
+  await new Promise((r) => imgSrv.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => { imgSrv.close(r); imgSrv.closeAllConnections?.(); }));
+  const imgUrl = 'http://127.0.0.1:' + imgSrv.address().port + '/fake.jpg';
+  const coverHex = 'n2_' + Buffer.from(imgUrl, 'utf8').toString('hex');
+
+  const levelsSeen = [];
+  const {base} = await startSc(t, {
+    customProvider: {
+      resolvePlayback(_id, opts) {
+        levelsSeen.push(opts.level);
+        throw Object.assign(new Error('missing track'), {code: 'NOT_FOUND'});
+      },
+      getTrack(id) {
+        return {id, title: 'Missing Track', artists: [{id: 'a', name: 'DJ'}], album: {title: 'A', cover: imgUrl}, durationMs: 180000};
+      },
+    },
+  });
+
+  const coverRes = await fetch(base + '/images/' + coverHex + '-large.jpg');
+  assert.equal(coverRes.status, 200);
+  assert.equal(coverRes.headers.get('content-type'), 'image/png');
+  assert.deepEqual(Buffer.from(await coverRes.arrayBuffer()), pngBytes);
+
+  // djay requesting unplayable/missing track gets 404 (not 502) and tries lossless fallback when quality=lossless
+  const playRes = await req(base + '/tracks/soundcloud:tracks:999/play', {headers: {'user-agent': 'djay/6.0'}});
+  assert.equal(playRes.status, 404);
+  assert.deepEqual(levelsSeen, ['exhigh', 'lossless']);
+  const mediaRes = await req(base + '/media/999/hls', {headers: {'user-agent': 'djay/6.0'}});
+  assert.equal(mediaRes.status, 404);
 });

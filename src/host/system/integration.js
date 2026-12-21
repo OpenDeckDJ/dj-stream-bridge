@@ -14,6 +14,7 @@ const {generateLocalCA, generateServerCert, generateCRL, certHasCrlUrl} = requir
 const execFileAsync = promisify(execFile);
 const LISTEN_PORTS = [17650, 443, 3000];
 const DEFAULT_CRL_URL = 'http://127.0.0.1:17650/ca.crl';
+const DEPLOYMENT_VERSION = 2;
 const PROXY_PORT = 7890;
 const NO_DOMAINS = {status: 'skipped', code: 'NO_DOMAINS', message: '未配置需要接管的域名'};
 const DISPLAY_NAMES = {djay: 'djay Pro', serato: 'Serato DJ Pro', rekordbox: 'rekordbox', virtualdj: 'VirtualDJ', traktor: 'Traktor Pro'};
@@ -768,10 +769,55 @@ function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve
     };
   }
 
+  async function hasWinCrlInstalled() {
+    if (process.platform !== 'win32') return true;
+    if (!fs.existsSync(paths.caCrl)) return false;
+    try {
+      const crlSha1 = crypto.createHash('sha1').update(fs.readFileSync(paths.caCrl)).digest('hex').toLowerCase();
+      const {stdout} = await execFileAsync('certutil', ['-store', 'CA'], {windowsHide: true, timeout: 8000});
+      const text = String(stdout || '').toLowerCase();
+      return text.includes(crlSha1) || text.includes('dj-music-bridge-local-ca');
+    } catch { return false; }
+  }
+
+  async function checkDeployment() {
+    const hasExistingCert = fs.existsSync(paths.caCert);
+    if (!hasExistingCert) {
+      return {version: DEPLOYMENT_VERSION, hasExistingCert: false, needsRedeploy: false, reasons: []};
+    }
+    const reasons = [];
+    if (!fs.existsSync(paths.caCrl)) reasons.push('缺少本地证书吊销列表（ca.crl）');
+    if (fs.existsSync(paths.serverCert) && crlUrl) {
+      try {
+        const pem = fs.readFileSync(paths.serverCert, 'utf8');
+        if (!certHasCrlUrl(pem, crlUrl)) reasons.push('旧版服务器证书缺少吊销检查地址（CDP）');
+      } catch { reasons.push('服务器证书文件异常，需要重新生成'); }
+    }
+    if (process.platform === 'win32' && fs.existsSync(paths.caCrl)) {
+      const hasCrlStore = await hasWinCrlInstalled();
+      if (!hasCrlStore) reasons.push('Windows 本机证书存储缺少离线吊销列表，需要重新部署证书');
+    }
+    return {version: DEPLOYMENT_VERSION, hasExistingCert: true, needsRedeploy: reasons.length > 0, reasons};
+  }
+
+  async function resetDeployment() {
+    const report = await recovery.restore(null, {kinds: ['hosts', 'ca']}).catch(() => ({restored: [], failed: [], conflicts: []}));
+    if (fs.existsSync(paths.caCert)) {
+      const caState = await readCa().catch(() => null);
+      if (caState?.systemTrusted) await removeTrust(paths.caCert).catch(() => {});
+    }
+    for (const f of [paths.caCert, paths.caKey, paths.caCrl, paths.serverCert, paths.serverKey]) {
+      if (inside(f, certificates)) await fsp.rm(f, {force: true}).catch(() => {});
+    }
+    return {ok: !(report.failed?.length || report.conflicts?.length), report};
+  }
+
   const isPortListening = async (port) => (await listenState(port)) === 'listen';
   return {
-    inspect, ensureMaterials, verifyCert, installCert, installVirtualDJPlugin, uninstallVirtualDJPlugin,
+    inspect, ensureMaterials, verifyCert, installCert, checkDeployment, resetDeployment,
+    installVirtualDJPlugin, uninstallVirtualDJPlugin,
     startManagedHosts, stopManagedHosts, readHosts, readManagedDomains, isPortListening, health,
+    deploymentVersion: DEPLOYMENT_VERSION,
     paths: {
       caCert: paths.caCert, caCrl: paths.caCrl, serverCert: paths.serverCert, serverKey: paths.serverKey,
       hostsScript: paths.hostsScript, hostsFile: paths.hostsFile, hostsMarker: paths.hostsMarker,
@@ -781,6 +827,7 @@ function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve
 
 module.exports = {
   createPlatformIntegration,
+  DEPLOYMENT_VERSION,
   normalizeAppVersion,
   summarizeClientEntries,
   isIpv6LoopbackUsable,

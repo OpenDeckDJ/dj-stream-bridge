@@ -206,6 +206,25 @@ main:not(:has(.dashboard)), body:has(.settings, .account) .notice { max-width: 8
   gap: 10px;
   font-size: 14px;
 }
+.upgrade-banner {
+  border-color: var(--amber);
+  background: linear-gradient(180deg, var(--tint), var(--card));
+}
+.upgrade-banner h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--amber);
+  margin-bottom: 6px;
+}
+.upgrade-reasons {
+  margin: 0;
+  padding-left: 20px;
+  color: var(--muted);
+  font-size: 14px;
+  display: grid;
+  gap: 4px;
+}
 .notice .quiet { margin-left: auto; }
 .notice:not([hidden]) + main { padding-top: 24px; }
 #activity {

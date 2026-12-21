@@ -1334,3 +1334,71 @@ test('Windows hosts 写入支持在 IPv6 不可用时仅写 IPv4，并可精确�
   assert.equal(rolledWithTail.removed, 1);
   assert.deepEqual(rolledWithTail.contents, Buffer.from('\ufeff# 测试\r\n127.0.0.1 localhost\r\n127.0.0.1 user.local\r\n', 'utf8'));
 });
+
+test('旧版本部署检测提示重置，支持一键重置重新部署，且关闭时向 SSE 推送 shutdown 事件', async (t) => {
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const stateDir = path.join(dir, 'state');
+  let redeployed = false, resetCalls = 0, installCalls = 0, gatewayStarts = 0;
+
+  const panel = await openPanel({
+    stateDir,
+    networkPlan: () => ({needsHosts: true, needsCert: true, interceptDomains: ['api.tidal.com']}),
+    bindings: {
+      snapshot: () => ({revision: 1, clients: [{client: 'serato', slots: [{slot: 'one', providerId: 'blue'}]}]}),
+      providers: () => [{id: 'blue'}],
+    },
+    accounts: {list: () => [{providerId: 'blue', signedIn: true, profiles: [{id: 'p1', active: true, signedIn: true}]}]},
+    integration: {
+      deploymentVersion: 2,
+      inspect: async () => ({
+        clients: [{clientId: 'serato', displayName: 'Serato DJ Pro', version: '4.0.10.213', installCount: 1, running: false}],
+        certificate: {status: 'pass', filesPresent: true, systemTrusted: true},
+      }),
+      checkDeployment: async () => ({
+        version: 2,
+        hasExistingCert: true,
+        needsRedeploy: !redeployed,
+        reasons: redeployed ? [] : ['缺少本地证书吊销列表（ca.crl）'],
+      }),
+      resetDeployment: async () => { resetCalls += 1; return {ok: true}; },
+      installCert: async () => { installCalls += 1; redeployed = true; return {status: 'pass', filesPresent: true, systemTrusted: true}; },
+      health: async () => ({checks: [{id: 'catalog', status: 'pass'}, {id: 'entry', status: 'pass'}, {id: 'certificate', status: 'pass'}]}),
+    },
+    gateway: {
+      status: async () => ({supported: true, running: gatewayStarts > 0, managedByPanel: gatewayStarts > 0, hostsManaged: gatewayStarts > 0, needsGateway: true, domains: ['api.tidal.com'], activeDomains: gatewayStarts > 0 ? ['api.tidal.com'] : []}),
+      start: async () => { gatewayStarts += 1; return {status: 'pass', gateway: {running: true, managedByPanel: true, hostsManaged: true, domains: ['api.tidal.com'], activeDomains: ['api.tidal.com']}}; },
+      stop: async () => ({status: 'pass', gateway: {running: false}}),
+    },
+  });
+  t.after(() => panel.close());
+
+  const session = await sessionFor(panel);
+  const boot = await request(panel.port, {method: 'GET', path: '/panel/v1/bootstrap', headers: {host: '127.0.0.1:' + panel.port, cookie: session.cookie}});
+  assert.equal(boot.json.data.upgradeNotice.required, true);
+  assert.match(boot.json.data.upgradeNotice.reasons[0], /ca\.crl/);
+
+  await request(panel.port, {method: 'POST', path: '/panel/v1/discovery/scan', headers: writeHeaders(panel, session), body: '{}'});
+  const red = await request(panel.port, {method: 'POST', path: '/panel/v1/maintenance/redeploy', headers: writeHeaders(panel, session), body: '{}'});
+  assert.equal(red.status, 200);
+  assert.equal(resetCalls, 1);
+  assert.equal(installCalls, 1);
+  assert.equal(gatewayStarts, 1);
+  assert.equal(red.json.data.upgradeNotice.required, false);
+
+  // SSE stream receives explicit shutdown event before panel closes
+  const sseText = await new Promise((resolve, reject) => {
+    let data = '';
+    const req = http.get({host: '127.0.0.1', port: panel.port, path: '/panel/v1/events', headers: {host: '127.0.0.1:' + panel.port, cookie: session.cookie}}, (res) => {
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        data += chunk;
+        if (data.includes('"kind":"shutdown"')) { req.destroy(); resolve(data); }
+      });
+      res.on('end', () => resolve(data));
+      setImmediate(() => panel.notifyShutdown('shutdown'));
+    });
+    req.on('error', (err) => { if (data.includes('"kind":"shutdown"')) resolve(data); else reject(err); });
+  });
+  assert.match(sseText, /"kind":"shutdown"/);
+});

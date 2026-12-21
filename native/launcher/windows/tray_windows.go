@@ -68,6 +68,8 @@ const (
 	niifInfo         = 0x00000001
 
 	mfString         = 0x00000000
+	mfGrayed         = 0x00000001
+	mfDisabled       = 0x00000002
 	mfSeparator      = 0x00000800
 	tpmRightButton   = 0x0002
 	tpmBottomAlign   = 0x0020
@@ -267,13 +269,17 @@ func showTrayContextMenu(hwnd syscall.Handle) {
 	}
 	defer procDestroyMenu.Call(menu)
 
-	procAppendMenuW.Call(menu, mfString, menuOpenPanel, uintptr(unsafe.Pointer(utf16Ptr("打开控制面板"))))
-	procAppendMenuW.Call(menu, mfString, menuOpenPlugins, uintptr(unsafe.Pointer(utf16Ptr("打开插件目录"))))
-	procAppendMenuW.Call(menu, mfSeparator, 0, 0)
-	procAppendMenuW.Call(menu, mfString, menuRestoreNet, uintptr(unsafe.Pointer(utf16Ptr("停止网关并还原网络"))))
-	procAppendMenuW.Call(menu, mfSeparator, 0, 0)
-	procAppendMenuW.Call(menu, mfString, menuQuitApp, uintptr(unsafe.Pointer(utf16Ptr("退出 DJ Music Bridge"))))
-	procSetMenuDefaultItem.Call(menu, menuOpenPanel, 0)
+	if trayQuitting {
+		procAppendMenuW.Call(menu, mfString|mfGrayed|mfDisabled, 0, uintptr(unsafe.Pointer(utf16Ptr("正在退出并还原网络…"))))
+	} else {
+		procAppendMenuW.Call(menu, mfString, menuOpenPanel, uintptr(unsafe.Pointer(utf16Ptr("打开控制面板"))))
+		procAppendMenuW.Call(menu, mfString, menuOpenPlugins, uintptr(unsafe.Pointer(utf16Ptr("打开插件目录"))))
+		procAppendMenuW.Call(menu, mfSeparator, 0, 0)
+		procAppendMenuW.Call(menu, mfString, menuRestoreNet, uintptr(unsafe.Pointer(utf16Ptr("停止网关并还原网络"))))
+		procAppendMenuW.Call(menu, mfSeparator, 0, 0)
+		procAppendMenuW.Call(menu, mfString, menuQuitApp, uintptr(unsafe.Pointer(utf16Ptr("退出 DJ Music Bridge"))))
+		procSetMenuDefaultItem.Call(menu, menuOpenPanel, 0)
+	}
 
 	var pt point
 	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
@@ -287,15 +293,30 @@ func beginTrayQuit() {
 		return
 	}
 	trayQuitting = true
-	activeTrayNID.uFlags = nifTip
-	copyUTF16(activeTrayNID.szTip[:], "DJ Music Bridge 正在停止后台服务…")
+	activeTrayNID.uFlags = nifTip | nifInfo
+	activeTrayNID.dwInfoFlags = niifInfo
+	copyUTF16(activeTrayNID.szTip[:], "DJ Music Bridge 正在退出并还原网络…")
+	copyUTF16(activeTrayNID.szInfoTitle[:], "正在退出 DJ Music Bridge")
+	copyUTF16(activeTrayNID.szInfo[:], "正在停止后台服务并还原网络设置，完成后图标会自动消失。")
 	procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&activeTrayNID)))
 	// cmd.Wait posts wmQuitRequested once the backend has actually exited.
 	go activeTrayCB.onQuit()
 }
 
+func forceDeleteTrayIcon() {
+	if activeTrayNID.hWnd != 0 {
+		procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&activeTrayNID)))
+	}
+}
+
 func trayWndProc(hwnd syscall.Handle, message uint32, wParam, lParam uintptr) uintptr {
-	if trayQuitting && (message == wmTrayCallback || message == wmCommand) {
+	if trayQuitting && message == wmCommand {
+		return 0
+	}
+	if trayQuitting && message == wmTrayCallback {
+		if uint32(lParam) == wmRButtonUp || uint32(lParam) == wmContextMenu {
+			showTrayContextMenu(hwnd)
+		}
 		return 0
 	}
 	switch message {

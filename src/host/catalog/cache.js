@@ -1,9 +1,9 @@
 'use strict';
 
-const LIBRARY_FRESH_MS = 60 * 1000;
-const LIBRARY_STALE_MS = 5 * 60 * 1000;
-const PLAYLIST_FRESH_MS = 2 * 60 * 1000;
-const LIKED_FRESH_MS = 2 * 60 * 1000;
+const LIBRARY_FRESH_MS = 3 * 60 * 1000;
+const LIBRARY_STALE_MS = 15 * 60 * 1000;
+const PLAYLIST_FRESH_MS = 5 * 60 * 1000;
+const LIKED_FRESH_MS = 5 * 60 * 1000;
 const SEARCH_FRESH_MS = 15 * 1000;
 const REASON_KINDS = {
   create: ['library', 'search'], update: ['library', 'playlist', 'search'], delete: ['library', 'playlist', 'search'],
@@ -56,29 +56,56 @@ function dedupePlaylists(rows) {
   return order.map((k) => map.get(k));
 }
 
-async function collectPlaylistSnapshot(loadPage, {pageSize = 100, signal} = {}) {
-  let offset = 0, reported = null;
-  const items = [];
-  for (;;) {
+async function collectPlaylistSnapshot(loadPage, {pageSize = 100, concurrency = 4, signal} = {}) {
+  let reported = null;
+  async function readAt(offset) {
     if (signal?.aborted) throw abortError();
-    let page, batch;
     for (let attempt = 0; ; attempt++) {
-      page = await loadPage({limit: pageSize, offset, signal});
-      batch = page?.items;
+      const page = await loadPage({limit: pageSize, offset, signal});
+      const batch = page?.items;
       const t = page?.totalNumberOfItems ?? page?.total;
       if (t != null && Number.isFinite(Number(t))) reported = Number(t);
       const wrongPage = page?.offset != null && Number(page.offset) !== offset;
       const prematureEnd = !batch?.length && reported != null && offset < reported;
-      if (Array.isArray(batch) && !wrongPage && !prematureEnd) break;
+      if (Array.isArray(batch) && !wrongPage && !prematureEnd) return {page, batch};
       if (signal?.aborted) throw abortError();
       if (attempt) throw Object.assign(new Error('歌单分页未完整返回，请刷新重试'), {code: 'UPSTREAM_ERROR', status: 502});
     }
-    if (!batch.length) break;
-    items.push(...batch);
-    offset += batch.length;
-    const effectiveLimit = page.limit > 0 ? Math.min(pageSize, page.limit) : pageSize;
-    if (reported != null ? offset >= reported : batch.length < effectiveLimit) break;
-    if (offset >= 20000) throw Object.assign(new Error('歌单分页超出读取上限'), {code: 'UPSTREAM_ERROR', status: 502});
+  }
+  const first = await readAt(0);
+  const items = [...first.batch];
+  let offset = first.batch.length;
+  const effectiveLimit = first.page.limit > 0 ? Math.min(pageSize, first.page.limit) : pageSize;
+
+  if (first.batch.length && (reported != null ? offset < reported : first.batch.length >= effectiveLimit)) {
+    if (reported != null && reported > offset) {
+      if (reported > 20000) throw Object.assign(new Error('歌单分页超出读取上限'), {code: 'UPSTREAM_ERROR', status: 502});
+      const step = Math.max(1, first.batch.length);
+      const offsets = [];
+      for (let o = offset; o < reported; o += step) offsets.push(o);
+      const pages = new Array(offsets.length);
+      const workers = Math.max(1, Math.min(concurrency, offsets.length));
+      let cursor = 0;
+      await Promise.all(Array.from({length: workers}, async () => {
+        while (cursor < offsets.length) {
+          const idx = cursor++;
+          pages[idx] = await readAt(offsets[idx]);
+        }
+      }));
+      for (const entry of pages) {
+        if (entry?.batch?.length) items.push(...entry.batch);
+      }
+      offset = offsets[offsets.length - 1] + (pages[pages.length - 1]?.batch?.length || 0);
+    }
+    while (reported != null ? offset < reported : true) {
+      if (offset >= 20000) throw Object.assign(new Error('歌单分页超出读取上限'), {code: 'UPSTREAM_ERROR', status: 502});
+      const {page, batch} = await readAt(offset);
+      if (!batch.length) break;
+      items.push(...batch);
+      offset += batch.length;
+      const lim = page.limit > 0 ? Math.min(pageSize, page.limit) : pageSize;
+      if (reported != null ? offset >= reported : batch.length < lim) break;
+    }
   }
   const deduped = dedupePlaylists(items), total = reported == null ? null : deduped.length;
   return {items: deduped, totalNumberOfItems: total, total, limit: deduped.length, offset: 0};
@@ -235,7 +262,8 @@ function createCatalogCache(options = {}) {
       if (age >= 0 && age <= fresh) return Promise.resolve(cached.value);
       if (staleMs[request.kind] != null && age <= staleMs[request.kind]) {
         if (!refreshInflight.has(key)) {
-          const job = join({...request, background: true}, key, gen, pGen).finally(() => { if (refreshInflight.get(key) === job) refreshInflight.delete(key); });
+          // 后台刷新不绑定本次调用方 HTTP 连接的 signal，避免响应立即返回后把后台刷新中止（ABORT_ERR）。
+          const job = join({...request, background: true, signal: undefined}, key, gen, pGen).finally(() => { if (refreshInflight.get(key) === job) refreshInflight.delete(key); });
           refreshInflight.set(key, job);
           job.catch(() => {});
         }

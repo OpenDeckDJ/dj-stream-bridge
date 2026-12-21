@@ -117,12 +117,46 @@ function createPanelServer(options = {}) {
     options.cacheRoot || path.join(options.stateDir || path.join(__dirname, '..', '.state'), 'cache'),
     async () => (typeof options.activeFiles === 'function' ? options.activeFiles() : []),
   );
-  let discovered = [], selected = [], lastCert = null, lastPlugin = null, lastHealth = null, boundPort = 0;
+  let discovered = [], selected = [], lastCert = null, lastPlugin = null, lastHealth = null, lastDeployment = null, boundPort = 0;
 
   let selectionExplicit = false, startJob = null, stopped = false, startError = null;
+  const deploymentVersion = Number.isInteger(integration.deploymentVersion) ? integration.deploymentVersion : 2;
   const preferencesFile = options.stateDir && path.join(options.stateDir, 'panel-preferences.json');
   let preferences = preferencesFile && fs.existsSync(preferencesFile)
     ? JSON.parse(fs.readFileSync(preferencesFile, 'utf8')) : {};
+
+  async function refreshDeployment() {
+    if (typeof integration.checkDeployment !== 'function') {
+      lastDeployment = {version: deploymentVersion, hasExistingCert: false, needsRedeploy: false, reasons: []};
+      return lastDeployment;
+    }
+    try { lastDeployment = await integration.checkDeployment(); }
+    catch { lastDeployment = {version: deploymentVersion, hasExistingCert: false, needsRedeploy: false, reasons: []}; }
+    if (lastDeployment.hasExistingCert && !lastDeployment.needsRedeploy && preferences.deploymentVersion == null) {
+      savePreferences({deploymentVersion});
+    }
+    return lastDeployment;
+  }
+
+  function upgradeNotice() {
+    const dep = lastDeployment;
+    if (!dep || !dep.hasExistingCert) return {required: false, toVersion: deploymentVersion, reasons: []};
+    const storedVer = Number.isInteger(preferences.deploymentVersion) ? preferences.deploymentVersion : null;
+    const outdatedSchema = storedVer != null && storedVer < deploymentVersion;
+    const required = Boolean(dep.needsRedeploy || outdatedSchema);
+    if (!required) return {required: false, fromVersion: storedVer || deploymentVersion, toVersion: deploymentVersion, reasons: []};
+    const reasons = Array.isArray(dep.reasons) && dep.reasons.length
+      ? dep.reasons
+      : ['检测到从旧版本升级，当前版本的本机证书与连接部署方式已更新'];
+    return {
+      required: true,
+      fromVersion: storedVer || 1,
+      toVersion: deploymentVersion,
+      title: '检测到旧版本部署配置，请先重置并重新部署',
+      message: '新版本升级了本机证书与吊销校验机制。请点击下方「重置并重新部署」，程序会保留您的音乐账号、插件和曲库配置，仅重建证书与连接设置。',
+      reasons,
+    };
+  }
 
   function savePreferences(patch) {
     const next = {...preferences, ...patch};
@@ -427,7 +461,10 @@ function createPanelServer(options = {}) {
     if (auth.status) return fail(res, auth.status, auth.code, auth.message, auth.status === 409);
     const r = url.pathname, m = req.method;
 
-    if (m === 'GET' && r === '/panel/v1/bootstrap') return ok(res, {csrfToken: auth.session.csrf, showProxyNotice: preferences.hideProxyNotice !== true, wizard: plan(), environment: {platform: process.platform, panelPort: boundPort}});
+    if (m === 'GET' && r === '/panel/v1/bootstrap') {
+      await refreshDeployment();
+      return ok(res, {csrfToken: auth.session.csrf, showProxyNotice: preferences.hideProxyNotice !== true, wizard: plan(), upgradeNotice: upgradeNotice(), environment: {platform: process.platform, panelPort: boundPort}});
+    }
     if (m === 'POST' && r === '/panel/v1/proxy-notice/dismiss') {
       savePreferences({hideProxyNotice: true});
       return ok(res, {showProxyNotice: false});
@@ -448,9 +485,10 @@ function createPanelServer(options = {}) {
       }
       if (snap.certificate) lastCert = snap.certificate;
       if (snap.plugin) lastPlugin = snap.plugin;
+      await refreshDeployment();
       note(res, {kind: 'scan', count: discovered.length});
       return ok(res, {
-        clients: discovered, selected, environment: snap.externalProxy || null, wizard: plan(),
+        clients: discovered, selected, environment: snap.externalProxy || null, wizard: plan(), upgradeNotice: upgradeNotice(),
         catalogRunning: snap.ports ? snap.ports[17650] === 'listen' && Boolean(options.bindings) : null,
         scanFailed: Boolean(snap.discoveryError),
       });
@@ -464,8 +502,10 @@ function createPanelServer(options = {}) {
         return ok(res, {status: 'skipped', code: 'NO_DOMAINS', message: '所选曲库无需安装证书。', wizard: plan()});
       }
       const result = lastCert = await integration.installCert({domains: network.interceptDomains});
+      if (result?.systemTrusted) savePreferences({deploymentVersion});
+      await refreshDeployment();
       note(res, {kind: 'certificate', status: result.status}, result);
-      return ok(res, {...result, wizard: plan()});
+      return ok(res, {...result, wizard: plan(), upgradeNotice: upgradeNotice()});
     }
     if (m === 'POST' && r === '/panel/v1/integration/verify-cert') {
       res.panelAction = 'certificate_verify';
@@ -715,6 +755,34 @@ function createPanelServer(options = {}) {
       }
     }
     if (m === 'GET' && r === '/panel/v1/recovery') return ok(res, {receipts: recovery ? recovery.receipts() : []});
+    if (m === 'POST' && r === '/panel/v1/maintenance/redeploy') {
+      res.panelAction = 'redeploy';
+      if (typeof integration.resetDeployment !== 'function') return fail(res, 501, 'UNSUPPORTED', '当前模式不支持一键重置部署。');
+      await stopBridge();
+      const reset = await integration.resetDeployment();
+      lastCert = null;
+      const network = networkPlan();
+      let certResult = null;
+      let gatewayResult = null;
+      if (network.needsCert) {
+        certResult = lastCert = await integration.installCert({domains: network.interceptDomains});
+        if (!certResult?.systemTrusted) {
+          await refreshDeployment();
+          note(res, {kind: 'redeploy', status: 'fail'}, {status: 'fail', code: certResult?.code || 'TLS_NOT_TRUSTED'});
+          return fail(res, 422, certResult?.code || 'TLS_NOT_TRUSTED', certResult?.authorizationError || '证书未完成系统信任，请授权后重试。', true);
+        }
+      }
+      savePreferences({deploymentVersion});
+      await refreshDeployment();
+      if (network.needsHosts && configuredSlot()) {
+        stopped = false;
+        gatewayResult = await startBridge({automatic: false}).catch((err) => ({status: 'fail', error: err.message}));
+      }
+      if (integration.health) await checkHealth().catch(() => {});
+      const gwState = gatewayResult?.gateway || await gateway.status().catch(() => null);
+      note(res, {kind: 'redeploy', status: 'pass', running: gwState?.running === true});
+      return ok(res, {status: 'pass', reset, certificate: certResult, gateway: gwState, upgradeNotice: upgradeNotice(), wizard: plan()});
+    }
     if (m === 'POST' && (r === '/panel/v1/recovery/restore' || r === '/panel/v1/maintenance/uninstall')) {
       const isRestore = r.endsWith('/restore');
       res.panelAction = isRestore ? 'restore' : 'uninstall';
@@ -725,8 +793,17 @@ function createPanelServer(options = {}) {
         : await recovery.uninstall({removeUserData: (await jsonBody(req)).removeUserData === true});
       const failed = result.ok === false || result.report?.failed?.length || result.report?.conflicts?.length;
       note(res, {kind: res.panelAction, ...(isRestore ? {} : {ok: result.ok})}, {status: failed ? 'fail' : 'pass'});
+      if (typeof options.onShutdown === 'function') {
+        let fired = false;
+        const trigger = () => {
+          if (fired) return;
+          fired = true;
+          setImmediate(() => options.onShutdown(isRestore ? 'restore' : 'uninstall'));
+        };
+        res.once('finish', trigger);
+        setTimeout(trigger, 150).unref?.();
+      }
       ok(res, result);
-      if (typeof options.onShutdown === 'function') setImmediate(() => options.onShutdown(isRestore ? 'restore' : 'uninstall'));
       return;
     }
     return fail(res, 404, 'NOT_FOUND', '没有这个面板功能');
@@ -777,8 +854,14 @@ function createPanelServer(options = {}) {
           return 'http://127.0.0.1:' + boundPort + '/?token=' + fresh;
         },
         stopBridge,
+        notifyShutdown(reason = 'shutdown') {
+          const payload = 'data: ' + JSON.stringify({at: Date.now(), kind: 'shutdown', reason}) + '\n\n';
+          for (const s of streams) { try { s.write(payload); } catch {} }
+        },
         async close() {
           stopped = true;
+          const payload = 'data: ' + JSON.stringify({at: Date.now(), kind: 'shutdown', reason: 'shutdown'}) + '\n\n';
+          for (const s of streams) { try { s.write(payload); } catch {} }
           await new Promise((done) => { server.close(() => done()); server.closeAllConnections?.(); });
           if (startJob) await Promise.allSettled([startJob]);
         },

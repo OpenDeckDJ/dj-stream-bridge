@@ -454,7 +454,7 @@ async function runMaintenance(argv) {
     bindings: bindingApi(host?.bindings, root), accounts: accountsManager, audioSettings, cacheRoot: path.join(root, '.state', 'cache'),
     pluginsDir, onOpenPluginsDir: () => openFolder(pluginsDir),
     onInstallPlugin: installPlugin,
-    onShutdown: async () => shutdown(),
+    onShutdown: async () => stop(),
   });
 
   // The launcher sends shutdown and closes stdin. Both must await the same cleanup.
@@ -463,6 +463,7 @@ async function runMaintenance(argv) {
     return closing;
   }
   async function closeResources() {
+    panel.notifyShutdown?.('shutdown');
     accountsManager.close?.();
     await panel.close();
     await gateway.stop({onlyIfManaged: true}).catch((e) => console.error('停止替换网关失败：' + e.message));

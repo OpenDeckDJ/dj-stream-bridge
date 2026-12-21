@@ -39,7 +39,7 @@ function coverUrl(cover) {
   if (!cover) return null;
   if (/^https?:\/\//.test(cover)) return cover;
   const cleaned = String(cover)
-    .replace(/\/\d+x\d+\.(jpg|jpeg|png|webp)$/i, '')
+    .replace(/\/(?:\d+x\d+|origin)\.(jpg|jpeg|png|webp)$/i, '')
     .replace(/-(?:large|t\d+x\d+|crop|badge|small|tiny|mini|original)\.(jpg|jpeg|png|webp)$/i, '')
     .replace(/\.(jpg|jpeg|png|webp)$/i, '')
     .replace(/\/+$/, '');
@@ -55,36 +55,103 @@ function coverUrl(cover) {
   } catch { return null; }
 }
 
-function proxyCover(res, encoded, notFound = () => sendJson(res, 404, {error: 'no image'}), redirects = 0, attempt = 0) {
-  const target = coverUrl(encoded);
-  if (!target) return notFound();
+function normalizeCoverTarget(target, requestedSize) {
+  try {
+    const parsed = new URL(target);
+    if (/(^|\.)music\.126\.net$/i.test(parsed.hostname)) {
+      if (parsed.protocol === 'http:') parsed.protocol = 'https:';
+      const dim = Number.isFinite(requestedSize) && requestedSize >= 80 && requestedSize <= 1280 ? Math.round(requestedSize) : 500;
+      // 网易云 ?param=500y500 对部分 PNG 原图会以 image/jpg 头返回 PNG 字节，改用 imageView&type=jpeg 输出真 JPEG 且体积小 10~20 倍。
+      if (!parsed.searchParams.has('imageView') || !parsed.searchParams.has('type')) {
+        parsed.searchParams.delete('param');
+        parsed.searchParams.set('imageView', '1');
+        parsed.searchParams.set('thumbnail', dim + 'y' + dim);
+        parsed.searchParams.set('type', 'jpeg');
+      }
+      return parsed.href;
+    }
+    return parsed.href;
+  } catch { return target; }
+}
+
+function coverRequestHeaders(target) {
+  const headers = {'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15'};
+  try {
+    const host = new URL(target).hostname;
+    if (/(^|\.)music\.126\.net$/i.test(host)) headers.Referer = 'https://music.163.com/';
+    else if (/(^|\.)(gtimg\.cn|qq\.com)$/i.test(host)) headers.Referer = 'https://y.qq.com/';
+  } catch {}
+  return headers;
+}
+
+function sniffImageMime(chunk, fallback) {
+  if (Buffer.isBuffer(chunk) && chunk.length >= 4) {
+    if (chunk[0] === 0xff && chunk[1] === 0xd8 && chunk[2] === 0xff) return 'image/jpeg';
+    if (chunk[0] === 0x89 && chunk[1] === 0x50 && chunk[2] === 0x4e && chunk[3] === 0x47) return 'image/png';
+    if (chunk.length >= 12 && chunk.toString('ascii', 0, 4) === 'RIFF' && chunk.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
+    if (chunk.toString('ascii', 0, 4) === 'GIF8') return 'image/gif';
+  }
+  return fallback;
+}
+
+function proxyCover(res, encoded, notFound = () => sendJson(res, 404, {error: 'no image'}), redirects = 0, attempt = 0, options = {}) {
+  const rawTarget = coverUrl(encoded);
+  if (!rawTarget) return notFound();
+  const target = normalizeCoverTarget(rawTarget, options?.size);
+  const headOnly = options?.method === 'HEAD';
   const req = (target.startsWith('http:') ? http : https).get(target, {
-    headers: {'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15'},
+    headers: coverRequestHeaders(target),
     timeout: 10000,
   }, (r) => {
     const status = r.statusCode || 200;
     if ([301, 302, 303, 307, 308].includes(status) && r.headers.location && redirects < 3) {
       r.resume();
-      try { return proxyCover(res, new URL(r.headers.location, target).href, notFound, redirects + 1, 0); }
+      try { return proxyCover(res, new URL(r.headers.location, target).href, notFound, redirects + 1, 0, options); }
       catch { return notFound(); }
     }
     const rawType = String(r.headers['content-type'] || 'image/jpeg').trim();
     const ok = status >= 200 && status < 300;
-    const contentType = /^(?:image\/jpg|application\/octet-stream)\b/i.test(rawType) ? 'image/jpeg' : rawType;
-    const headers = {
-      'Content-Type': contentType,
-      'Cache-Control': ok ? 'public, max-age=86400' : 'no-store',
+    const baseType = /^(?:image\/jpg|application\/octet-stream)\b/i.test(rawType) ? 'image/jpeg' : rawType;
+    if (!ok) options?.log?.('[cover-err] status=' + status);
+    const sendHeaders = (contentType) => {
+      const headers = {
+        'Content-Type': contentType,
+        'Cache-Control': ok ? 'public, max-age=86400' : 'no-store',
+      };
+      if (r.headers['content-length']) headers['Content-Length'] = r.headers['content-length'];
+      res.writeHead(status, headers);
     };
-    if (r.headers['content-length']) headers['Content-Length'] = r.headers['content-length'];
-    res.writeHead(status, headers);
-    r.pipe(res);
+    if (headOnly) {
+      r.resume();
+      sendHeaders(baseType);
+      res.end();
+      return;
+    }
+    let started = false;
+    r.on('data', (chunk) => {
+      if (!started) {
+        started = true;
+        sendHeaders(ok ? sniffImageMime(chunk, baseType) : baseType);
+      }
+      if (!res.destroyed) res.write(chunk);
+    });
+    r.on('end', () => {
+      if (!started && !res.headersSent) sendHeaders(baseType);
+      if (!res.writableEnded) res.end();
+    });
+    r.on('error', () => {
+      if (!res.headersSent) res.writeHead(502, {'Cache-Control': 'no-store'});
+      if (!res.writableEnded) res.end();
+    });
   });
   req.on('timeout', () => req.destroy(new Error('cover timeout')));
-  req.on('error', () => {
-    if (!res.headersSent && attempt < 1) return proxyCover(res, target, notFound, redirects, attempt + 1);
+  req.on('error', (err) => {
+    if (!res.headersSent && attempt < 1) return proxyCover(res, target, notFound, redirects, attempt + 1, options);
+    options?.log?.('[cover-err] ' + (err?.code || err?.message || 'network'));
     if (!res.headersSent) res.writeHead(502, {'Cache-Control': 'no-store'});
-    res.end();
+    if (!res.writableEnded) res.end();
   });
+  res.once('close', () => { if (!res.writableEnded) req.destroy(); });
   return req;
 }
 

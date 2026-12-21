@@ -329,8 +329,13 @@ func main() {
 			}
 			showErrorBox("DJ Music Bridge 运行异常", detail)
 		}
+		shuttingDown.Store(true)
 		if hwnd, ok := <-trayReady; ok {
 			requestTrayQuit(hwnd)
+			time.AfterFunc(3*time.Second, func() {
+				forceDeleteTrayIcon()
+				os.Exit(0)
+			})
 		}
 	}()
 

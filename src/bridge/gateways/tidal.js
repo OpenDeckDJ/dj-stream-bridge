@@ -176,6 +176,7 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
 
   function sendStrict(res, error) {
     const code = error?.code;
+    if (code === 'ABORT_ERR' && (res.destroyed || res.writableEnded)) return;
     if (code === 'ACCESS_DENIED') markAccountInvalid();
     const map = {
       LOGIN_REQUIRED: [401, 'login_required', error?.message || '未登录'],
@@ -191,7 +192,9 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
       playback_unavailable: [error?.status || 403, 'playback_unavailable', error?.message],
     };
     const hit = map[code];
-    return hit ? json(res, hit[0], {error: hit[2], code: hit[1]}) : json(res, 502, {error: '曲库或音频暂时不可用', code: 'upstream_error'});
+    if (hit) return json(res, hit[0], {error: hit[2], code: hit[1]});
+    log('[tidal-err] 502 ' + (code || error?.message || 'upstream_error'));
+    return json(res, 502, {error: '曲库或音频暂时不可用', code: 'upstream_error'});
   }
 
   async function readCreatedPlaylist(id) {
@@ -431,14 +434,25 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
     }
   }
 
+  function sanitizeLogPath(pathname) {
+    const parts = String(pathname || '/').split('/').filter(Boolean).slice(0, 5);
+    return '/' + parts.map((seg, idx) => {
+      if (idx === 0 && /^v\d+$/i.test(seg)) return seg;
+      if (/^(users|playlists|tracks|albums|artists|favorites|my-collection|folders|items|search|stream|images|oauth2?|auth|token|authorize|signup|sessions|me|subscription|config|configuration|playbackinfo|playbackinfopostpaywall|playlistsAndFavoritePlaylists|flattened|create-playlist|library|songs|recently-added|radio|__version)$/i.test(seg)) return seg;
+      return '*';
+    }).join('/');
+  }
+
   async function route(req, res) {
     const url = new URL(req.url, 'https://' + (req.headers.host || 'api.tidal.com'));
-    log('[tidal] ' + req.method + ' ' + url.pathname.split('/')[1]);
+    log('[tidal] ' + req.method + ' ' + sanitizeLogPath(url.pathname));
     let p = url.pathname.replace(/^\/v\d+/, '');
     if (p.length > 1 && p.endsWith('/')) p = p.replace(/\/+$/, '');
     const q = url.searchParams;
-    const limit = Number(q.get('limit') ?? (p.startsWith('/search') ? 25 : 50));
-    const offset = Number(q.get('offset') ?? 0);
+    const rawLimit = q.has('limit') && q.get('limit') !== '' ? Number(q.get('limit')) : NaN;
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : (p.startsWith('/search') ? 25 : 50);
+    const rawOffset = q.has('offset') && q.get('offset') !== '' ? Number(q.get('offset')) : NaN;
+    const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? rawOffset : 0;
     const chartId = chartIdOf(primary);
     const readOnly = req.method === 'GET' || req.method === 'HEAD';
 
@@ -556,13 +570,17 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
       try {
         const uid = gw.accountUid();
         if (!uid) throw Object.assign(new Error('未登录'), {code: 'LOGIN_REQUIRED'});
-        const rows = await gw.cachedUserPlaylists(uid, limit, offset, requestSignal(req, res));
+        const cursorRaw = q.get('cursor');
+        const cursorOffset = cursorRaw != null && /^\d+$/.test(cursorRaw) ? Number(cursorRaw) : offset;
+        const rows = await gw.cachedUserPlaylists(uid, limit, cursorOffset, requestSignal(req, res));
         const ts = '2024-01-01T00:00:00.000Z';
         const items = rows.items.map((row) => {
           const data = playlistBody(row);
-          return {id: data.uuid, itemType: 'PLAYLIST', addedAt: ts, lastModifiedAt: ts, name: data.title || '歌单', parent: null, data};
+          return {id: data.uuid, trn: 'trn:playlist:' + data.uuid, itemType: 'PLAYLIST', addedAt: ts, lastModifiedAt: ts, name: data.title || '歌单', parent: null, data};
         });
-        return json(res, 200, {lastModifiedAt: ts, totalNumberOfItems: definedTotal(rows.totalNumberOfItems, rows.total, items.length), items});
+        const total = definedTotal(rows.totalNumberOfItems, rows.total, items.length);
+        const nextCursor = Number.isFinite(total) && cursorOffset + items.length < total ? String(cursorOffset + items.length) : null;
+        return json(res, 200, {lastModifiedAt: ts, limit, offset: cursorOffset, totalNumberOfItems: total, cursor: nextCursor, items});
       } catch (error) { return sendStrict(res, error); }
     }
 
@@ -580,28 +598,32 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
 
     if ((p === '/search' || /^\/search\//.test(p)) && !readOnly) return json(res, 501, {error: '当前曲库不支持该功能', code: 'unsupported'});
     if (p === '/search' && q.get('types')) {
-      const wanted = String(q.get('types')).toUpperCase().split(',').map((s) => s.trim()).filter(Boolean);
-      const out = {artists: emptyPage(limit, offset), albums: emptyPage(limit, offset), tracks: emptyPage(limit, offset), playlists: emptyPage(limit, offset), videos: emptyPage(limit, offset)};
-      const searchQ = new URLSearchParams({query: q.get('query') || '', limit: String(limit), offset: String(offset)});
-      if (wanted.includes('TRACKS')) {
-        const t = await gw.cachedRead('search', '', limit, offset, 'tracks:' + (q.get('query') || ''), () => catalog.search('/search/tracks', searchQ), requestSignal(req, res));
-        out.tracks = {...t, items: t.items.map(trackBody)};
-      }
-      if (wanted.includes('PLAYLISTS')) {
-        const pl = await gw.cachedRead('search', '', limit, offset, 'playlists:' + (q.get('query') || ''), () => catalog.search('/search/playlists', searchQ), requestSignal(req, res));
-        out.playlists = {...pl, items: pl.items.map(playlistBody)};
-      }
-      return json(res, 200, out);
+      try {
+        const wanted = String(q.get('types')).toUpperCase().split(',').map((s) => s.trim()).filter(Boolean);
+        const out = {artists: emptyPage(limit, offset), albums: emptyPage(limit, offset), tracks: emptyPage(limit, offset), playlists: emptyPage(limit, offset), videos: emptyPage(limit, offset)};
+        const searchQ = new URLSearchParams({query: q.get('query') || '', limit: String(limit), offset: String(offset)});
+        if (wanted.includes('TRACKS')) {
+          const t = await gw.cachedRead('search', '', limit, offset, 'tracks:' + (q.get('query') || ''), () => catalog.search('/search/tracks', searchQ), requestSignal(req, res));
+          out.tracks = {...t, items: t.items.map(trackBody)};
+        }
+        if (wanted.includes('PLAYLISTS')) {
+          const pl = await gw.cachedRead('search', '', limit, offset, 'playlists:' + (q.get('query') || ''), () => catalog.search('/search/playlists', searchQ), requestSignal(req, res));
+          out.playlists = {...pl, items: pl.items.map(playlistBody)};
+        }
+        return json(res, 200, out);
+      } catch (error) { return sendStrict(res, error); }
     }
 
     const searchMatch = /^\/search(\/tracks|\/playlists|\/albums|\/artists|\/videos)?$/.exec(p);
     if (searchMatch) {
       const kind = (searchMatch[1] || '').slice(1) || 'tracks';
       if (kind === 'albums' || kind === 'artists' || kind === 'videos') return json(res, 200, emptyPage(limit, offset));
-      const result = await gw.cachedRead('search', '', limit, offset, kind + ':' + (q.get('query') || q.get('q') || ''), () => catalog.search(kind === 'playlists' ? '/search/playlists' : '/search/tracks', q), requestSignal(req, res));
-      if (kind === 'tracks') result.items = result.items.map(trackBody);
-      else if (kind === 'playlists') result.items = result.items.map(playlistBody);
-      return json(res, 200, result);
+      try {
+        const result = await gw.cachedRead('search', '', limit, offset, kind + ':' + (q.get('query') || q.get('q') || ''), () => catalog.search(kind === 'playlists' ? '/search/playlists' : '/search/tracks', q), requestSignal(req, res));
+        if (kind === 'tracks') result.items = result.items.map(trackBody);
+        else if (kind === 'playlists') result.items = result.items.map(playlistBody);
+        return json(res, 200, result);
+      } catch (error) { return sendStrict(res, error); }
     }
 
     if (!readOnly && await dispatchWrite(req, res, p, q)) return;
@@ -711,16 +733,20 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
       return json(res, 200, page(items, items.length, limit, offset));
     }
     const detail = /^\/tracks\/([^/]+)$/.exec(p);
-    if (detail) return json(res, 200, trackBody(await catalog.track(decodeURIComponent(detail[1]))));
+    if (detail) {
+      try { return json(res, 200, trackBody(await catalog.track(decodeURIComponent(detail[1])))); }
+      catch (error) { return sendStrict(res, error); }
+    }
 
     const info = /^\/tracks\/([^/]+)\/playbackinfo(?:postpaywall)?$/.exec(p);
     if (info) {
       const id = decodeURIComponent(info[1]), quality = requestedQuality(req);
       const level = sourceLevel(quality, req);
-      let item;
-      try { item = await preparePlayback(req, id, quality, level); }
-      catch (error) { return sendStrict(res, error); }
-      const track = trackBody(await catalog.track(id));
+      let item, track;
+      try {
+        item = await preparePlayback(req, id, quality, level);
+        track = trackBody(await catalog.track(id));
+      } catch (error) { return sendStrict(res, error); }
       rememberPlan(req, id, quality);
       streamSources.set(streamKey(id, level), item);
       if (streamSources.size > 128) streamSources.delete(streamSources.keys().next().value);

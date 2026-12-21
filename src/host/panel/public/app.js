@@ -7,6 +7,7 @@ const backgroundTip = '可以关闭这个页面。使用曲库时，请让音乐
 const state = {
   tab: 'home', step: 0, focus: null, csrf: '', platform: '', log: '', qrCleanup: null,
   autoDeclined: false, startError: '', refreshNeeded: false, dirty: false, busy: false,
+  exited: false, eventSource: null, upgradeNotice: null,
 };
 const view = document.querySelector('#view');
 const nav = document.querySelector('#tabs');
@@ -154,6 +155,53 @@ function stopQr() {
   state.qrCleanup = null;
 }
 
+function showExited(heading = 'DJ 音乐桥已关闭', detail = '后台服务已停止，系统网络设置已恢复。现在可以关闭这个页面；下次使用时重新打开 DJ Music Bridge 即可。') {
+  if (state.exited) return;
+  state.exited = true;
+  stopQr();
+  try { state.eventSource?.close(); } catch {}
+  state.eventSource = null;
+  feedback.hidden = true;
+  activity.hidden = true;
+  nav.inert = view.inert = state.busy = false;
+  nav.replaceChildren();
+  const exportBtn = document.querySelector('#export-logs');
+  if (exportBtn) exportBtn.disabled = true;
+  document.title = 'DJ 音乐桥 · 已关闭';
+  view.replaceChildren(el('section', {class: 'card'}, [
+    title(heading),
+    muted(detail),
+  ]));
+}
+
+function upgradeBanner() {
+  const info = state.upgradeNotice;
+  if (!info || !info.required) return null;
+  const reasons = Array.isArray(info.reasons) && info.reasons.length
+    ? el('ul', {class: 'upgrade-reasons'}, info.reasons.map((r) => el('li', {}, [r])))
+    : null;
+  const redeploy = action('重置并重新部署', async () => {
+    if (!window.confirm('将移除旧版本根证书并重新生成安装新版证书，随后自动恢复曲库连接。\n\n您的音乐账号、曲库插件和软件设置都会保留。过程中系统可能会弹出管理员授权提示，确定继续吗？')) return;
+    const result = await post('maintenance/redeploy');
+    state.upgradeNotice = result.upgradeNotice || {required: false};
+    state.refreshNeeded = false;
+    state.startError = '';
+    await sync({scan: true});
+    paint(true);
+    notice('good', '已完成重置并重新部署！如果 DJ 软件当前正在运行，请重启一次 DJ 软件以应用新证书。');
+  }, 'primary', 'rescan', '正在重置旧证书并重新部署，请留意系统授权提示…');
+  return el('section', {class: 'card upgrade-banner', role: 'alert'}, [
+    el('div', {class: 'card-head'}, [
+      el('div', {}, [
+        el('h3', {}, [icon('info'), info.title || '检测到旧版本部署配置，请先重置并重新部署']),
+        muted(info.message || '新版本升级了系统证书与连接配置。请先点击下方按钮重置并重新部署，音乐账号与插件会保留。'),
+      ]),
+    ]),
+    reasons,
+    actions(redeploy),
+  ]);
+}
+
 async function run(message, task) {
   if (state.busy) return;
   state.busy = true;
@@ -215,7 +263,10 @@ async function autoStart(retry = false) {
 }
 
 async function sync({scan = false, start = false, retry = false} = {}) {
-  if (scan) state.scan = await post('discovery/scan');
+  if (scan) {
+    state.scan = await post('discovery/scan');
+    if (state.scan.upgradeNotice) state.upgradeNotice = state.scan.upgradeNotice;
+  }
   if (start) await autoStart(retry);
   const [data, accounts, gateway, plan] = await Promise.all([
     api('/panel/v1/bindings'), api('/panel/v1/accounts'), api('/panel/v1/gateway'), api('/panel/v1/integration/plan'),
@@ -483,8 +534,9 @@ function renderHome() {
     client ? actions(el('small', {class: 'muted'}, ['上次检查 ' + formatTime(state.checkedAt)]),
       button('刷新状态', scanAgain, 'quiet', 'rescan')) : null,
   ]);
+  const banner = upgradeBanner();
   if (!client) {
-    view.replaceChildren(header, el('section', {class: 'card'}, [missingApps()]));
+    view.replaceChildren(...[banner, header, el('section', {class: 'card'}, [missingApps()])].filter(Boolean));
     return;
   }
   const choices = el('div', {class: 'clients', role: 'group', 'aria-label': '选择要查看的 DJ 软件'}, state.clients.map((item) => {
@@ -533,7 +585,7 @@ function renderHome() {
       button('管理音乐账号', () => go('accounts'), 'quiet', 'accounts'), disconnectButton(client),
     ]) : null,
   ]);
-  view.replaceChildren(header, el('div', {class: 'dashboard'}, [choices, detail]));
+  view.replaceChildren(...[banner, header, el('div', {class: 'dashboard'}, [choices, detail])].filter(Boolean));
 }
 
 function progress(index) {
@@ -1300,23 +1352,35 @@ function cacheOptions() {
 
 function maintenanceOptions() {
   function restore(uninstall) {
-    const label = uninstall ? '移除组件并退出' : '还原系统设置并退出';
+    const label = uninstall ? '彻底移除组件并退出（卸载用）' : '重置系统设置并退出（异常重部署用）';
     return action(label, async () => {
       const components = uninstall ? '根证书和 VirtualDJ 插件' : '根证书';
-      if (!window.confirm('退出前会还原网络设置，并移除音乐桥安装的' + components + '。音乐账号和其他用户数据会保留。要继续吗？')) return;
+      const warning = uninstall
+        ? '注意：这不是普通关闭按钮，仅在准备卸载时使用。\n\n继续后会还原网络设置，并移除音乐桥安装的' + components + '（音乐账号和其他用户数据会保留），随后退出音乐桥。要继续吗？'
+        : '注意：这不是普通关闭按钮！日常关闭请直接右键系统托盘（或菜单栏）选「退出」。\n\n仅在遇到连接异常需要重新部署，或版本升级后需要重建证书时使用。继续后会还原网络设置、移除旧' + components + '并退出音乐桥（音乐账号和插件会保留）。要继续吗？';
+      if (!window.confirm(warning)) return;
       const result = await (uninstall ? post('maintenance/uninstall', {removeUserData: false}) : post('recovery/restore'));
       const failed = result.ok === false || result.report?.failed?.length || result.report?.conflicts?.length;
-      nav.replaceChildren();
-      document.querySelector('#export-logs').disabled = true;
-      view.replaceChildren(el('section', {class: 'card'}, [
-        title(failed ? '有些设置未能还原' : '已还原系统设置'),
-        muted(failed ? '请运行安装包里的「紧急还原系统网络」工具，检查网络设置。' : '音乐桥正在退出，可以关闭这个页面。'),
-      ]));
+      showExited(
+        failed ? '有些设置未能还原' : '已还原系统设置，DJ 音乐桥已关闭',
+        failed ? '请运行安装包里的「紧急还原系统网络」工具检查网络设置。' : '后台服务与托盘图标正在退出，可以关闭这个页面。重新打开音乐桥即可重新部署。',
+      );
     }, 'danger');
   }
+  const redeploy = action('重置证书并原地重新部署', async () => {
+    if (!window.confirm('将清除本机旧证书并立即重新生成、安装证书并重连网关，无需退出音乐桥。音乐账号与插件会保留。确定继续吗？')) return;
+    const result = await post('maintenance/redeploy');
+    state.upgradeNotice = result.upgradeNotice || {required: false};
+    state.refreshNeeded = false;
+    state.startError = '';
+    await sync({scan: true});
+    paint(true);
+    notice('good', '已重置证书并重新部署。如果 DJ 软件正开着，重启一次 DJ 软件即可生效。');
+  }, '', 'rescan', '正在重置并重新部署，请留意系统授权提示…');
   return [
-    muted('还原系统设置会移除音乐桥安装的根证书。如果还要移除 VirtualDJ 插件，请选「移除组件并退出」。音乐账号会保留。'),
-    actions(restore(false), restore(true)),
+    muted('日常关闭音乐桥请右键点击系统托盘图标（macOS 请从菜单栏或程序坞）选择「退出」，不要点下面的按钮。'),
+    muted('仅在遇到异常需要重新部署、从旧版本升级需要重建证书，或准备卸载时使用；您的音乐账号与曲库插件都会保留。'),
+    actions(redeploy, restore(false), restore(true)),
   ];
 }
 
@@ -1339,27 +1403,48 @@ function renderSettings() {
     settingsGroup('本机连接', '查看连接状态，管理网关和证书', 'settings', gatewayOptions()),
     settingsGroup('自检与日志', '排查连接问题，下载诊断包', 'search', healthOptions()),
     cacheOptions(),
-    settingsGroup('还原与卸载', '还原系统设置或移除组件', 'back', maintenanceOptions()),
+    settingsGroup('异常重置与卸载', '仅在遇到异常需要重新部署或卸载时使用（日常关闭请从托盘/菜单栏退出）', 'back', maintenanceOptions()),
   ];
-  view.replaceChildren(
+  view.replaceChildren(...[
+    upgradeBanner(),
     el('div', {class: 'page-head'}, [title('设置与帮助'), button('打开设置向导', () => go('wizard'), 'quiet', 'rescan')]),
     el('section', {class: 'card settings'}, groups),
-  );
+  ].filter(Boolean));
 }
 
 async function main() {
   const boot = await api('/panel/v1/bootstrap');
   state.csrf = boot.csrfToken;
   state.platform = boot.environment.platform;
+  state.upgradeNotice = boot.upgradeNotice || null;
   await showWelcome(boot.showProxyNotice);
   const exportButton = document.querySelector('#export-logs');
   exportButton.addEventListener('click', exportLogsToDesktop);
   exportButton.disabled = false;
   const source = new EventSource('/panel/v1/events');
+  state.eventSource = source;
   source.onmessage = (event) => {
     state.log += event.data + '\n';
     const log = document.querySelector('#log');
     if (log) log.textContent = state.log;
+    try {
+      const parsed = JSON.parse(event.data);
+      if (parsed && parsed.kind === 'shutdown') showExited();
+    } catch {}
+  };
+  let probeTimer = null;
+  source.onerror = () => {
+    if (state.exited || probeTimer) return;
+    probeTimer = setTimeout(async () => {
+      probeTimer = null;
+      if (state.exited) return;
+      try {
+        const res = await fetch('/panel/v1/bootstrap', {headers: {accept: 'application/json'}});
+        if (!res.ok) return;
+      } catch {
+        showExited();
+      }
+    }, 600);
   };
   state.audio = await api('/panel/v1/audio');
   await sync({scan: true, start: true});
