@@ -9,10 +9,11 @@ const net = require('node:net');
 const crypto = require('node:crypto');
 const {execFile, execFileSync} = require('node:child_process');
 const {promisify} = require('node:util');
-const {generateLocalCA, generateServerCert} = require('./certificates');
+const {generateLocalCA, generateServerCert, generateCRL, certHasCrlUrl} = require('./certificates');
 
 const execFileAsync = promisify(execFile);
 const LISTEN_PORTS = [17650, 443, 3000];
+const DEFAULT_CRL_URL = 'http://127.0.0.1:17650/ca.crl';
 const PROXY_PORT = 7890;
 const NO_DOMAINS = {status: 'skipped', code: 'NO_DOMAINS', message: '未配置需要接管的域名'};
 const DISPLAY_NAMES = {djay: 'djay Pro', serato: 'Serato DJ Pro', rekordbox: 'rekordbox', virtualdj: 'VirtualDJ', traktor: 'Traktor Pro'};
@@ -296,12 +297,13 @@ const runAdminFile = (scriptFile) => execFileAsync('/usr/bin/osascript', ['-e',
 
 const shellQuote = (value) => "'" + String(value).replace(/'/g, "'\\''") + "'";
 
-function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve(__dirname, '..', '..', '..'), recovery, homeDir = os.homedir(), certDir, certDomains, hostsDomains, networkPlan} = {}) {
+function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve(__dirname, '..', '..', '..'), recovery, homeDir = os.homedir(), certDir, certDomains, hostsDomains, networkPlan, crlUrl = DEFAULT_CRL_URL} = {}) {
   if (!stateDir || !rootDir || !recovery) throw new Error('平台集成缺少状态目录或恢复引擎');
   const certificates = certDir || path.join(rootDir, 'certs');
   const pickFile = (...candidates) => candidates.find((p) => fs.existsSync(p)) || candidates[0];
   const paths = {
     caCert: path.join(certificates, 'ca.pem'), caKey: path.join(certificates, 'ca.key'),
+    caCrl: path.join(certificates, 'ca.crl'),
     serverCert: path.join(certificates, 'server.pem'), serverKey: path.join(certificates, 'server.key'),
     pluginDir: pluginDir(), pluginDest: path.join(pluginDir(), pluginFileName()),
     pluginSource: pickFile(
@@ -460,15 +462,20 @@ function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve
       }
     }
     if (process.platform === 'win32') {
+      const hasCrl = fs.existsSync(paths.caCrl);
       try {
-        return await execFileAsync('certutil', ['-addstore', 'Root', certPath], {windowsHide: true, timeout: 180000});
+        await execFileAsync('certutil', ['-addstore', 'Root', certPath], {windowsHide: true, timeout: 180000});
+        if (hasCrl) await execFileAsync('certutil', ['-addstore', 'CA', paths.caCrl], {windowsHide: true, timeout: 60000}).catch(() => {});
+        return;
       } catch {}
       const escapedCert = certPath.replace(/'/g, "''");
+      const escapedCrl = paths.caCrl.replace(/'/g, "''");
       const psCmd = [
         "$ErrorActionPreference='Stop'",
         `$c='${escapedCert}'`,
         '& certutil.exe -addstore Root $c | Out-Null',
         'if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }',
+        ...(hasCrl ? ["$ErrorActionPreference='SilentlyContinue'", `$crl='${escapedCrl}'; if (Test-Path -LiteralPath $crl) { & certutil.exe -addstore CA $crl | Out-Null }`, 'exit 0'] : []),
       ].join('; ');
       try {
         return await runWinElevatedPowerShell(psCmd, 180000);
@@ -503,7 +510,11 @@ function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve
     }
     if (process.platform === 'win32') {
       const sha1 = new crypto.X509Certificate(fs.readFileSync(certPath)).fingerprint.replace(/:/g, '').toUpperCase();
+      const crlSha1 = fs.existsSync(paths.caCrl)
+        ? crypto.createHash('sha1').update(fs.readFileSync(paths.caCrl)).digest('hex').toUpperCase()
+        : null;
       await execFileAsync('certutil', ['-user', '-delstore', 'Root', sha1], {windowsHide: true, timeout: 60000}).catch(() => {});
+      if (crlSha1) await execFileAsync('certutil', ['-user', '-delstore', 'CA', crlSha1], {windowsHide: true, timeout: 60000}).catch(() => {});
       const checkCmd = "$ErrorActionPreference='SilentlyContinue'; $tp=$env:DJ_CA_TP; "
         + "if(@(Get-ChildItem Cert:\\LocalMachine\\Root | Where-Object { $_.Thumbprint -eq $tp }).Count -gt 0){'YES'}else{'NO'}";
       const hasMachine = await execFileAsync(winPs(), ['-NoProfile', '-NonInteractive', '-Command', checkCmd],
@@ -511,6 +522,7 @@ function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve
       if (!hasMachine) return;
       try {
         await execFileAsync('certutil', ['-delstore', 'Root', sha1], {windowsHide: true, timeout: 60000});
+        if (crlSha1) await execFileAsync('certutil', ['-delstore', 'CA', crlSha1], {windowsHide: true, timeout: 60000}).catch(() => {});
         return;
       } catch {}
       const psCmd = [
@@ -518,6 +530,7 @@ function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve
         `$tp='${sha1}'`,
         '& certutil.exe -delstore Root $tp | Out-Null',
         'if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }',
+        ...(crlSha1 ? ["$ErrorActionPreference='SilentlyContinue'", `& certutil.exe -delstore CA '${crlSha1}' | Out-Null`, 'exit 0'] : []),
       ].join('; ');
       await runWinElevatedPowerShell(psCmd, 180000);
     }
@@ -530,7 +543,7 @@ function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve
       if (resource.expected && current.fingerprint && current.fingerprint !== resource.expected.fingerprint) throw Object.assign(new Error('证书指纹与回执不一致'), {code: 'CA_MISMATCH'});
       if (current.systemTrusted) await removeTrust(paths.caCert);
       if (resource.ownership === 'created') {
-        for (const f of [paths.caCert, paths.caKey, paths.serverCert, paths.serverKey]) if (inside(f, certificates)) await fsp.rm(f, {force: true});
+        for (const f of [paths.caCert, paths.caKey, paths.caCrl, paths.serverCert, paths.serverKey]) if (inside(f, certificates)) await fsp.rm(f, {force: true});
       }
     },
   });
@@ -624,14 +637,24 @@ function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve
       await fsp.writeFile(paths.caCert, ca.certPem, {mode: 0o644});
       await fsp.writeFile(paths.caKey, ca.keyPem, {mode: 0o600});
     }
-    const existing = !newCA && fs.existsSync(paths.serverCert) && fs.existsSync(paths.serverKey)
-      ? new crypto.X509Certificate(await fsp.readFile(paths.serverCert)).subjectAltName : '';
+    const caCertPem = await fsp.readFile(paths.caCert, 'utf8');
+    const caKeyPem = await fsp.readFile(paths.caKey, 'utf8');
+    if (newCA || !fs.existsSync(paths.caCrl)) {
+      const crl = generateCRL({caCertPem, caKeyPem});
+      await fsp.writeFile(paths.caCrl, crl.crlDer, {mode: 0o644});
+    }
+    const existingPem = !newCA && fs.existsSync(paths.serverCert) && fs.existsSync(paths.serverKey)
+      ? await fsp.readFile(paths.serverCert, 'utf8') : '';
+    const existing = existingPem ? new crypto.X509Certificate(existingPem).subjectAltName : '';
     const names = existing.split(', ').filter((n) => n.startsWith('DNS:')).sort();
+    const activeCrlUrls = crlUrl ? [crlUrl] : [];
+    const hasCrlDp = !crlUrl || (Boolean(existingPem) && certHasCrlUrl(existingPem, crlUrl));
     let certUpdated = false;
-    if (names.join(',') !== dnsNames.map((n) => 'DNS:' + n).join(',')) {
+    if (names.join(',') !== dnsNames.map((n) => 'DNS:' + n).join(',') || !hasCrlDp) {
       const srv = generateServerCert({
-        caCertPem: await fsp.readFile(paths.caCert, 'utf8'), caKeyPem: await fsp.readFile(paths.caKey, 'utf8'),
+        caCertPem, caKeyPem,
         dnsNames, ipAddrs: ['127.0.0.1', '::1'],
+        crlUrls: activeCrlUrls,
       });
       await fsp.writeFile(paths.serverCert, srv.certPem, {mode: 0o644});
       await fsp.writeFile(paths.serverKey, srv.keyPem, {mode: 0o600});
@@ -750,7 +773,7 @@ function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve
     inspect, ensureMaterials, verifyCert, installCert, installVirtualDJPlugin, uninstallVirtualDJPlugin,
     startManagedHosts, stopManagedHosts, readHosts, readManagedDomains, isPortListening, health,
     paths: {
-      caCert: paths.caCert, serverCert: paths.serverCert, serverKey: paths.serverKey,
+      caCert: paths.caCert, caCrl: paths.caCrl, serverCert: paths.serverCert, serverKey: paths.serverKey,
       hostsScript: paths.hostsScript, hostsFile: paths.hostsFile, hostsMarker: paths.hostsMarker,
     },
   };

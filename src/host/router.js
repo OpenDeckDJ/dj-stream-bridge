@@ -158,7 +158,8 @@ function createPeerResolver(helper) {
   return {lookup, close};
 }
 
-function catalogRouter(clients, handlerFor, fallback, bindings) {
+function catalogRouter(clients, handlerFor, fallback, bindings, options = {}) {
+  const crlFile = options.crlFile || null;
   const dynamic = Boolean(bindings && typeof bindings.current === 'function');
   const handlers = new Map();
   const helper = peerBinary();
@@ -194,6 +195,23 @@ function catalogRouter(clients, handlerFor, fallback, bindings) {
       sendClosedJson(res, 403, {code: 'forbidden', error: '拒绝外部来源'});
       return;
     }
+    if (crlFile && req.url === '/ca.crl' && (req.method === 'GET' || req.method === 'HEAD')) {
+      let der = null;
+      try { der = fs.readFileSync(crlFile); } catch {}
+      if (!der || !der.length) {
+        sendClosedJson(res, 404, {code: 'not_found', error: '请求的资源不存在'});
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': 'application/pkix-crl',
+        'Content-Length': der.length,
+        'Cache-Control': 'public, max-age=3600',
+        'X-Content-Type-Options': 'nosniff',
+        Connection: 'close',
+      });
+      res.end(req.method === 'HEAD' ? undefined : der);
+      return;
+    }
     if (!connections.has(socket)) connections.set(socket, dynamic ? peerPath(socket) : owner(socket));
     let identity;
     try { identity = await connections.get(socket); }
@@ -226,7 +244,7 @@ function catalogRouter(clients, handlerFor, fallback, bindings) {
 async function listenCatalogRouter(clients, handlerFor, options = {}) {
   const port = Number(options.port ?? process.env.BRIDGE_PORT ?? 17650);
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('BRIDGE_PORT 无效');
-  const server = catalogRouter(clients, handlerFor, options.fallback, options.bindings);
+  const server = catalogRouter(clients, handlerFor, options.fallback, options.bindings, {crlFile: options.crlFile});
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, '127.0.0.1', resolve);

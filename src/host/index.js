@@ -219,7 +219,7 @@ async function startPluginHost({
       );
       createdHandlers.push(h);
       return h;
-    }, {bindings: store, port});
+    }, {bindings: store, port, crlFile: path.join(stateRoot, 'certs', 'ca.crl')});
     store.watch();
   } catch (e) { await close(); throw e; }
   if (!quiet) console.log('曲库路由 http://127.0.0.1:' + server.address().port + '/v1/slots');

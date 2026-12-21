@@ -679,6 +679,7 @@ test('纯 Node 自签 CA 与服务器证书可直接完成真实 TLS 握手', as
   const caPem = fs.readFileSync(path.join(certDir, 'ca.pem'));
   const certPem = fs.readFileSync(path.join(certDir, 'server.pem'));
   const keyPem = fs.readFileSync(path.join(certDir, 'server.key'));
+  const crlDer = fs.readFileSync(path.join(certDir, 'ca.crl'));
   const caX = new crypto.X509Certificate(caPem);
   const srvX = new crypto.X509Certificate(certPem);
   assert.equal(caX.ca, true);
@@ -687,6 +688,37 @@ test('纯 Node 自签 CA 与服务器证书可直接完成真实 TLS 握手', as
   assert.equal(srvX.checkHost('local.example'), 'local.example');
   assert.equal(srvX.checkIP('127.0.0.1'), '127.0.0.1');
   assert.equal(srvX.checkIP('::1'), '::1');
+  assert.ok(crlDer.length > 200);
+  assert.ok(srvX.raw.includes(Buffer.from('http://127.0.0.1:17650/ca.crl', 'ascii')));
+
+  // Legacy server.pem without CRL Distribution Points is automatically upgraded while keeping the same CA
+  const {generateServerCert} = require('../../src/host/system/certificates');
+  const legacy = generateServerCert({
+    caCertPem: caPem.toString('utf8'), caKeyPem: fs.readFileSync(path.join(certDir, 'ca.key'), 'utf8'),
+    dnsNames: ['local.example', 'localhost'], ipAddrs: ['127.0.0.1', '::1'],
+  });
+  fs.writeFileSync(path.join(certDir, 'server.pem'), legacy.certPem);
+  fs.writeFileSync(path.join(certDir, 'server.key'), legacy.keyPem);
+  const upgraded = await integration.ensureMaterials();
+  assert.equal(upgraded.certUpdated, true);
+  const upgradedX = new crypto.X509Certificate(fs.readFileSync(path.join(certDir, 'server.pem')));
+  assert.ok(upgradedX.raw.includes(Buffer.from('http://127.0.0.1:17650/ca.crl', 'ascii')));
+
+  // Local 17650 router serves /ca.crl to loopback revocation checks without exposing /v1/* to unregistered clients
+  const {catalogRouter} = require('../../src/host/router');
+  const crlSrv = catalogRouter(new Map(), () => () => {}, null, null, {crlFile: path.join(certDir, 'ca.crl')});
+  await new Promise((resolve) => crlSrv.listen(0, '127.0.0.1', resolve));
+  try {
+    const port = crlSrv.address().port;
+    const got = await fetch(`http://127.0.0.1:${port}/ca.crl`);
+    assert.equal(got.status, 200);
+    assert.equal(got.headers.get('content-type'), 'application/pkix-crl');
+    assert.deepEqual(Buffer.from(await got.arrayBuffer()), crlDer);
+    const denied = await fetch(`http://127.0.0.1:${port}/v1/slots`);
+    assert.equal(denied.status, 403);
+  } finally {
+    await new Promise((resolve) => { crlSrv.close(resolve); crlSrv.closeAllConnections?.(); });
+  }
   const authorized = await new Promise((resolve, reject) => {
     const srv = tls.createServer({cert: certPem, key: keyPem}, (s) => s.end());
     srv.listen(0, '127.0.0.1', () => {

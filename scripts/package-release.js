@@ -299,6 +299,7 @@ function writeWinEmergencyRestore(dest) {
     'set /p REMOVE_CA=是否同时移除本机根证书（完全卸载输入 y，仅还原网络直接回车）[y/N]：',
     'if /I "%REMOVE_CA%"=="y" (',
     '  powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-ChildItem Cert:\\LocalMachine\\Root,Cert:\\CurrentUser\\Root -ErrorAction SilentlyContinue | Where-Object { $_.Subject -like \'*dj-music-bridge-local-ca*\' } | ForEach-Object { Remove-Item $_.PSPath -Force -ErrorAction SilentlyContinue; Write-Host (\'已移除本机根证书：\' + $_.Thumbprint) }"',
+    '  certutil -delstore CA "dj-music-bridge-local-ca" >nul 2>nul',
     ')',
     'echo.',
     'echo 全部完成！',
@@ -363,7 +364,7 @@ function compileWinResourceSyso(buildDir) {
     try {
       execFileSync(bin, ['-O', 'coff', '-F', 'pe-x86-64', 'app.rc', 'rsrc_windows_amd64.syso'], {cwd: buildDir, stdio: 'pipe'});
       console.log('已嵌入 Windows 应用图标与版本信息（windres）');
-      return true;
+      return 'windres';
     } catch {}
   }
 
@@ -382,7 +383,7 @@ function compileWinResourceSyso(buildDir) {
       execFileSync(cvtBin, ['/NOLOGO', '/MACHINE:X64', '/OUT:rsrc_windows_amd64.syso', 'app.res'], {cwd: buildDir, stdio: 'pipe'});
       fs.rmSync(path.join(buildDir, 'app.res'), {force: true});
       console.log('已嵌入 Windows 应用图标与版本信息（rc.exe + cvtres.exe）');
-      return true;
+      return 'rc';
     }
   } catch {}
   console.log('提示：未检测到 windres/rc.exe，将使用 Go 内嵌托盘图标继续编译');
@@ -461,21 +462,30 @@ function buildWinBundle() {
     fs.writeFileSync(path.join(launcherBuild, 'payload.sha256'), payloadHash + '\n');
 
     // 3. Compile Windows icon + VersionInfo resource (.syso) if rc/windres available
-    compileWinResourceSyso(launcherBuild);
+    const sysoKind = compileWinResourceSyso(launcherBuild);
 
     // 4. Build single-file GUI Win32 exe with embedded payload.zip
     const exeOut = path.join(stageDir, 'DJ Music Bridge.exe');
-    execFileSync('go', [
+    const goBuildArgs = [
       'build',
       '-tags', 'embedpayload',
       '-ldflags', '-s -w -H=windowsgui',
       '-o', exeOut,
       '.',
-    ], {
-      cwd: launcherBuild,
-      env: {...process.env, CGO_ENABLED: '0', GOOS: 'windows', GOARCH: archLabel === 'arm64' ? 'arm64' : 'amd64'},
-      stdio: 'inherit',
-    });
+    ];
+    const goEnv = {...process.env, CGO_ENABLED: '0', GOOS: 'windows', GOARCH: archLabel === 'arm64' ? 'arm64' : 'amd64'};
+    try {
+      execFileSync('go', goBuildArgs, {cwd: launcherBuild, env: goEnv, stdio: 'inherit'});
+    } catch (error) {
+      const syso = path.join(launcherBuild, 'rsrc_windows_amd64.syso');
+      if (sysoKind === 'rc' && fs.existsSync(syso)) {
+        console.warn('警告：rc.exe/cvtres.exe 生成的 .syso 与当前 Go 链接器不兼容，改用内嵌托盘图标重新编译');
+        fs.rmSync(syso, {force: true});
+        execFileSync('go', goBuildArgs, {cwd: launcherBuild, env: goEnv, stdio: 'inherit'});
+      } else {
+        throw error;
+      }
+    }
 
     // 5. Write standalone emergency restore script & quick guide beside .exe
     writeWinEmergencyRestore(path.join(stageDir, '紧急还原系统网络.bat'));

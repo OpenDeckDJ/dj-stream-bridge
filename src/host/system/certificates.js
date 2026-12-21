@@ -12,6 +12,8 @@ const OID_KEY_USAGE = [2, 5, 29, 15];
 const OID_EXT_KEY_USAGE = [2, 5, 29, 37];
 const OID_SERVER_AUTH = [1, 3, 6, 1, 5, 5, 7, 3, 1];
 const OID_SAN = [2, 5, 29, 17];
+const OID_CRL_NUMBER = [2, 5, 29, 20];
+const OID_CRL_DP = [2, 5, 29, 31];
 const OID_SKI = [2, 5, 29, 14];
 const OID_AKI = [2, 5, 29, 35];
 
@@ -102,6 +104,18 @@ function sanExt(dnsNames, ipAddrs) {
     }
   }
   return ext(OID_SAN, false, seq(...items));
+}
+
+function crlDpExt(crlUrls) {
+  const points = crlUrls.map((url) => seq(explicit(0, explicit(0, implicit(6, Buffer.from(url, 'ascii'))))));
+  return ext(OID_CRL_DP, false, seq(...points));
+}
+
+function certHasCrlUrl(certPem, url) {
+  if (!url) return true;
+  try {
+    return new crypto.X509Certificate(certPem).raw.includes(Buffer.from(url, 'ascii'));
+  } catch { return false; }
 }
 
 function readTlv(buf, offset) {
@@ -196,6 +210,7 @@ function generateServerCert({
   o = 'local',
   dnsNames = ['localhost'],
   ipAddrs = ['127.0.0.1', '::1'],
+  crlUrls = [],
   days = 397,
 } = {}) {
   const caCert = new crypto.X509Certificate(caCertPem);
@@ -205,23 +220,50 @@ function generateServerCert({
   const pubDer = publicKey.export({type: 'spki', format: 'der'});
   const ski = spkiHash(pubDer);
   const aki = spkiHash(caPubDer);
+  const urls = Array.isArray(crlUrls) ? crlUrls.filter((u) => typeof u === 'string' && u.trim()) : [];
+  const extensions = [
+    ext(OID_BASIC_CONSTRAINTS, false, seq()),
+    ext(OID_KEY_USAGE, true, keyUsageBits([0, 2])), // digitalSignature, keyEncipherment
+    ext(OID_EXT_KEY_USAGE, false, seq(oid(OID_SERVER_AUTH))),
+    sanExt(dnsNames, ipAddrs),
+    ...(urls.length ? [crlDpExt(urls)] : []),
+    ext(OID_SKI, false, octet(ski)),
+    ext(OID_AKI, false, seq(implicit(0, aki))),
+  ];
   const certPem = signCertificate({
     subject: {cn, o},
     issuerDer: extractSubjectDer(caCert),
     publicKeyDer: pubDer,
     issuerPrivateKey: caKey,
     days,
-    extensions: [
-      ext(OID_BASIC_CONSTRAINTS, false, seq()),
-      ext(OID_KEY_USAGE, true, keyUsageBits([0, 2])), // digitalSignature, keyEncipherment
-      ext(OID_EXT_KEY_USAGE, false, seq(oid(OID_SERVER_AUTH))),
-      sanExt(dnsNames, ipAddrs),
-      ext(OID_SKI, false, octet(ski)),
-      ext(OID_AKI, false, seq(implicit(0, aki))),
-    ],
+    extensions,
   });
   const keyPem = privateKey.export({type: 'pkcs8', format: 'pem'});
   return {certPem, keyPem};
 }
 
-module.exports = {generateLocalCA, generateServerCert};
+function generateCRL({caCertPem, caKeyPem, days = 3650, crlNumber = 1} = {}) {
+  const caCert = new crypto.X509Certificate(caCertPem);
+  const caPubDer = caCert.publicKey.export({type: 'spki', format: 'der'});
+  const caKey = crypto.createPrivateKey(caKeyPem);
+  const aki = spkiHash(caPubDer);
+  const now = new Date(Date.now() - 5 * 60 * 1000);
+  const nextUpdate = new Date(Date.now() + days * 24 * 3600 * 1000);
+  const sigAlg = seq(oid(OID_SHA256_RSA), derNull());
+  const tbs = seq(
+    integer(1), // X.509 CRL v2
+    sigAlg,
+    extractSubjectDer(caCert),
+    derTime(now),
+    derTime(nextUpdate),
+    explicit(0, seq(
+      ext(OID_AKI, false, seq(implicit(0, aki))),
+      ext(OID_CRL_NUMBER, false, integer(crlNumber)),
+    )),
+  );
+  const signature = crypto.sign('sha256', tbs, caKey);
+  const crlDer = seq(tbs, sigAlg, bitString(signature, 0));
+  return {crlDer, crlPem: toPem('X509 CRL', crlDer)};
+}
+
+module.exports = {generateLocalCA, generateServerCert, generateCRL, certHasCrlUrl};
