@@ -379,7 +379,10 @@ test('TIDAL startup shapes (wrapped playlistsAndFavoritePlaylists, favorites/ids
   const makeProv = (ids) => ({
     searchTracks: () => ({items: ids.map((id) => makeTrack(id, {album: {id: '3000000000', title: 'Big', cover: 'https://img.example/a.jpg'}})), total: ids.length}),
     searchPlaylists: () => ({items: [{provider: 'amber', id: 'pl-s', title: 'Search PL', trackCount: 1, creator: {id: '3999999999', name: 'BigC'}}], total: 1}),
-    getUserPlaylists: () => ({items: [{provider: 'amber', id: 'pl-1', title: 'My Set', trackCount: 2, creator: {id: '3999999999', name: 'BigC'}}], total: 1}),
+    getUserPlaylists: () => ({items: [
+      {provider: 'amber', id: 'pl-1', title: 'My Set', trackCount: 2, owned: true, creator: {id: '3999999999', name: 'BigC'}},
+      {provider: 'amber', id: 'pl-fav', title: 'Saved Set', trackCount: 3, owned: false, favorited: true, creator: {id: '1', name: 'OtherDJ'}},
+    ], total: 2}),
     getTrack: (id) => makeTrack(id),
     resolvePlayback: () => { throw Object.assign(new Error('rate limited'), {code: 'UPSTREAM_RISK_CONTROL'}); },
   });
@@ -394,14 +397,18 @@ test('TIDAL startup shapes (wrapped playlistsAndFavoritePlaylists, favorites/ids
   const id186 = firstSearch.body.items[0].id;
   assert.ok(firstSearch.body.items[0].album.id > 0 && firstSearch.body.items[0].album.id <= 2147483647);
 
-  // Wrapped playlistsAndFavoritePlaylists + favorites/ids + v2 folders + /search/playlists
+  // Wrapped playlistsAndFavoritePlaylists (real TIDAL v1 `playlist` wrapper required by djay 6.0.3) + favorites/ids + v2 folders + /search/playlists
   const wrapped = await req(base1 + '/v1/users/1/playlistsAndFavoritePlaylists');
   assert.equal(wrapped.status, 200);
   assert.equal(wrapped.body.items[0].type, 'USER_CREATED');
-  assert.equal(wrapped.body.items[0].item.uuid, 'pl_amber:pl-1');
-  assert.equal(wrapped.body.items[0].item.sharingLevel, 'PUBLIC');
-  assert.equal(wrapped.body.items[0].item.creator.type, 'USER');
-  assert.ok(wrapped.body.items[0].item.creator.id > 0 && wrapped.body.items[0].item.creator.id <= 2147483647);
+  assert.equal(wrapped.body.items[0].item, undefined);
+  assert.equal(wrapped.body.items[0].playlist.uuid, 'pl_amber:pl-1');
+  assert.equal(wrapped.body.items[0].playlist.sharingLevel, 'PUBLIC');
+  assert.equal(wrapped.body.items[0].playlist.creator.type, 'USER');
+  assert.equal(wrapped.body.items[0].playlist.creator.id, 1);
+  assert.equal(wrapped.body.items[1].type, 'USER_FAVORITE');
+  assert.equal(wrapped.body.items[1].playlist.uuid, 'pl_amber:pl-fav');
+  assert.notEqual(wrapped.body.items[1].playlist.creator.id, 1);
 
   const favIds = await req(base1 + '/v1/users/1/favorites/ids');
   assert.deepEqual(favIds.body, {TRACK: [], ALBUM: [], ARTIST: [], PLAYLIST: [], VIDEO: [], MIX: []});
@@ -410,6 +417,15 @@ test('TIDAL startup shapes (wrapped playlistsAndFavoritePlaylists, favorites/ids
   assert.equal(folders.status, 200);
   assert.equal(folders.body.items[0].itemType, 'PLAYLIST');
   assert.equal(folders.body.items[0].data.uuid, 'pl_amber:pl-1');
+
+  // Custom playlistOrder emits monotonic descending timestamps & optional sortable title prefixes for gateways
+  s1.playlistOrder.save('amber', {mode: 'original', pinnedIds: ['pl-fav'], moves: [], prefixTitles: true});
+  const orderedWrapped = await req(base1 + '/v1/users/1/playlistsAndFavoritePlaylists');
+  assert.equal(orderedWrapped.body.items[0].playlist.uuid, 'pl_amber:pl-fav');
+  assert.equal(orderedWrapped.body.items[0].playlist.title, '01 · ★ Saved Set');
+  assert.equal(orderedWrapped.body.items[1].playlist.title, '02 · My Set');
+  assert.ok(Date.parse(orderedWrapped.body.items[0].playlist.created) > Date.parse(orderedWrapped.body.items[1].playlist.created));
+  s1.playlistOrder.save('amber', {mode: 'original', pinnedIds: [], moves: [], prefixTitles: false});
 
   const plSearch = await req(base1 + '/v1/search/playlists?query=s');
   assert.equal(plSearch.body.items[0].uuid, 'pl_amber:pl-s');
@@ -469,9 +485,9 @@ test('TIDAL 透传真实歌单时间戳，offset=0 轻量探测发现新增/改�
   const v1 = await req(base + '/v1/users/1/playlistsAndFavoritePlaylists?limit=50&offset=0');
   assert.equal(v1.status, 200);
   assert.equal(v1.body.items.length, 1);
-  assert.equal(v1.body.items[0].item.created, '2026-01-01T00:00:00.000+0000');
-  assert.equal(v1.body.items[0].item.lastUpdated, '2026-12-20T10:30:00.000+0000');
-  assert.equal(v1.body.items[0].item.lastItemAddedAt, '2026-12-20T10:30:00.000+0000');
+  assert.equal(v1.body.items[0].playlist.created, '2026-01-01T00:00:00.000+0000');
+  assert.equal(v1.body.items[0].playlist.lastUpdated, '2026-12-20T10:30:00.000+0000');
+  assert.equal(v1.body.items[0].playlist.lastItemAddedAt, '2026-12-20T10:30:00.000+0000');
   const v2 = await req(base + '/v2/my-collection/playlists/folders');
   assert.equal(v2.body.items[0].lastModifiedAt, '2026-12-20T10:30:00.000Z');
   const trBefore = await req(base + '/v1/playlists/pl_amber:pl-1/tracks?limit=50&offset=0');

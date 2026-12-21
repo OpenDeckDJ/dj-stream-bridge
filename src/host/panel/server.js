@@ -788,7 +788,7 @@ function createPanelServer(options = {}) {
         ? requested : (available[0]?.id || null);
       const refresh = url.searchParams.get('refresh') === '1';
       if (!selectedProvider) {
-        return ok(res, {providers: available, selectedProvider: null, rule: {mode: 'original', pinnedIds: [], moves: []}, items: [], total: 0, signedIn: false, error: null});
+        return ok(res, {providers: available, selectedProvider: null, rule: {mode: 'original', pinnedIds: [], moves: [], prefixTitles: false}, items: [], total: 0, signedIn: false, error: null});
       }
       const rule = playlistOrder.get(selectedProvider);
       let items = [], signedIn = false, error = null;

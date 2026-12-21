@@ -60,9 +60,10 @@ function normalizeCoverTarget(target, requestedSize) {
     const parsed = new URL(target);
     if (/(^|\.)music\.126\.net$/i.test(parsed.hostname)) {
       if (parsed.protocol === 'http:') parsed.protocol = 'https:';
-      const dim = Number.isFinite(requestedSize) && requestedSize >= 80 && requestedSize <= 1280 ? Math.round(requestedSize) : 500;
-      // 网易云 ?param=500y500 对部分 PNG 原图会以 image/jpg 头返回 PNG 字节，改用 imageView&type=jpeg 输出真 JPEG 且体积小 10~20 倍。
-      if (!parsed.searchParams.has('imageView') || !parsed.searchParams.has('type')) {
+      const hasExplicitSize = Number.isFinite(requestedSize) && requestedSize >= 80 && requestedSize <= 1280;
+      const dim = hasExplicitSize ? Math.round(requestedSize) : 500;
+      // 网易云 ?param=500y500 对部分 PNG 原图会以 image/jpg 头返回 PNG 字节，改用 imageView&type=jpeg 输出真 JPEG 且按请求尺寸缩放提速。
+      if (hasExplicitSize || !parsed.searchParams.has('imageView') || !parsed.searchParams.has('type')) {
         parsed.searchParams.delete('param');
         parsed.searchParams.set('imageView', '1');
         parsed.searchParams.set('thumbnail', dim + 'y' + dim);
@@ -99,6 +100,7 @@ function proxyCover(res, encoded, notFound = () => sendJson(res, 404, {error: 'n
   if (!rawTarget) return notFound();
   const target = normalizeCoverTarget(rawTarget, options?.size);
   const headOnly = options?.method === 'HEAD';
+  const started = Date.now();
   const req = (target.startsWith('http:') ? http : https).get(target, {
     headers: coverRequestHeaders(target),
     timeout: 10000,
@@ -113,7 +115,10 @@ function proxyCover(res, encoded, notFound = () => sendJson(res, 404, {error: 'n
     const ok = status >= 200 && status < 300;
     const baseType = /^(?:image\/jpg|application\/octet-stream)\b/i.test(rawType) ? 'image/jpeg' : rawType;
     if (!ok) options?.log?.('[cover-err] status=' + status);
+    let sentType = baseType;
+    let bytes = 0;
     const sendHeaders = (contentType) => {
+      sentType = contentType;
       const headers = {
         'Content-Type': contentType,
         'Cache-Control': ok ? 'public, max-age=86400' : 'no-store',
@@ -125,19 +130,22 @@ function proxyCover(res, encoded, notFound = () => sendJson(res, 404, {error: 'n
       r.resume();
       sendHeaders(baseType);
       res.end();
+      if (ok) options?.log?.('[cover] HEAD ' + status + ' ' + sentType + ' ' + (Date.now() - started) + 'ms');
       return;
     }
-    let started = false;
+    let startedBody = false;
     r.on('data', (chunk) => {
-      if (!started) {
-        started = true;
+      bytes += chunk.length;
+      if (!startedBody) {
+        startedBody = true;
         sendHeaders(ok ? sniffImageMime(chunk, baseType) : baseType);
       }
       if (!res.destroyed) res.write(chunk);
     });
     r.on('end', () => {
-      if (!started && !res.headersSent) sendHeaders(baseType);
+      if (!startedBody && !res.headersSent) sendHeaders(baseType);
       if (!res.writableEnded) res.end();
+      if (ok) options?.log?.('[cover] ' + status + ' ' + sentType + ' ' + bytes + 'B ' + (Date.now() - started) + 'ms');
     });
     r.on('error', () => {
       if (!res.headersSent) res.writeHead(502, {'Cache-Control': 'no-store'});
@@ -476,17 +484,18 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
       throw err;
     }
   };
-  const cachedUserPlaylists = (uid, limit, offset, signal, {withAccount = false} = {}) => {
+  const cachedUserPlaylists = (uid, limit, offset, signal, {withAccount = false, reverse = false} = {}) => {
     checkSync();
     const toPage = (snapshot) => {
       const orderedItems = typeof services?.playlistOrder?.apply === 'function'
-        ? services.playlistOrder.apply(primary, snapshot?.items || [])
+        ? services.playlistOrder.apply(primary, snapshot?.items || [], {forGateway: true})
         : (snapshot?.items || []);
-      const orderedSnap = orderedItems === snapshot?.items ? snapshot : {...snapshot, items: orderedItems};
+      const finalItems = reverse && orderedItems.length > 1 ? [...orderedItems].reverse() : orderedItems;
+      const orderedSnap = finalItems === snapshot?.items ? snapshot : {...snapshot, items: finalItems};
       const page = sliceSnapshot(orderedSnap, limit, offset);
       // A complete local snapshot can drive continuation links even when the provider omits its total.
-      if (cacheScope === 'sc' && page.total == null) page.total = orderedItems.length;
-      catalogEvent('playlists', 'ok', {limit, offset, count: page.items.length, total: orderedItems.length});
+      if (cacheScope === 'sc' && page.total == null) page.total = finalItems.length;
+      catalogEvent('playlists', 'ok', {limit, offset, count: page.items.length, total: finalItems.length});
       return page;
     };
     const p = policy();

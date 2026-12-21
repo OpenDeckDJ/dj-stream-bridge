@@ -101,14 +101,21 @@ function latestIso(...vals) {
   return best;
 }
 
-function playlistBody(row) {
+function playlistBody(row, {ownedUserId} = {}) {
   const uuid = row.uuid || (row.id != null ? 'pl_' + row.id : '');
   const img = row.image || null;
   const creator = row.creator || {id: 1, name: 'bridge'};
   const ts = '2024-01-01T00:00:00.000+0000';
-  const created = tidalTimestamp(row.created || row.createdAt, ts);
-  const lastUpdated = tidalTimestamp(row.lastUpdated || latestIso(row.updatedAt, row.trackUpdatedAt), created);
-  const lastItemAddedAt = tidalTimestamp(row.lastItemAddedAt || row.trackUpdatedAt || row.updatedAt, lastUpdated);
+  const orderedTs = row._orderedAt ? tidalTimestamp(row._orderedAt, '') : '';
+  const created = orderedTs || tidalTimestamp(row.created || row.createdAt, ts);
+  const lastUpdated = orderedTs || tidalTimestamp(row.lastUpdated || latestIso(row.updatedAt, row.trackUpdatedAt), created);
+  const lastItemAddedAt = orderedTs || tidalTimestamp(row.lastItemAddedAt || row.trackUpdatedAt || row.updatedAt, lastUpdated);
+  let creatorId = safeInt31(creator.id, 1);
+  if (ownedUserId != null) {
+    const isOwned = row.owned === true || (row.owned !== false && !row.favorited);
+    if (isOwned) creatorId = ownedUserId;
+    else if (creatorId === ownedUserId) creatorId = ownedUserId + 1;
+  }
   return copyPlaylistMeta({
     uuid, title: row.title, numberOfTracks: row.numberOfTracks ?? row.trackCount ?? 0,
     numberOfVideos: 0, description: row.description || '', duration: 0,
@@ -116,7 +123,7 @@ function playlistBody(row) {
     image: img, squareImage: row.squareImage ?? img,
     type: row.type === 'EDITORIAL' ? 'EDITORIAL' : 'USER', publicPlaylist: true, sharingLevel: 'PUBLIC',
     url: 'https://listen.tidal.com/playlist/' + uuid,
-    creator: {id: safeInt31(creator.id, 1), name: creator.name || 'bridge', type: 'USER'},
+    creator: {id: creatorId, name: creator.name || 'bridge', type: 'USER'},
   }, row);
 }
 
@@ -465,7 +472,7 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
     const parts = String(pathname || '/').split('/').filter(Boolean).slice(0, 5);
     return '/' + parts.map((seg, idx) => {
       if (idx === 0 && /^v\d+$/i.test(seg)) return seg;
-      if (/^(users|playlists|tracks|albums|artists|favorites|my-collection|folders|items|search|stream|images|oauth2?|auth|token|authorize|signup|sessions|me|subscription|config|configuration|playbackinfo|playbackinfopostpaywall|playlistsAndFavoritePlaylists|flattened|create-playlist|library|songs|recently-added|radio|__version)$/i.test(seg)) return seg;
+      if (/^(users|playlists|tracks|albums|artists|favorites|my-collection|folders|items|search|stream|images|oauth2?|auth|token|authorize|signup|sessions|me|subscription|config|configuration|playbackinfo|playbackinfopostpaywall|playlistsAndFavoritePlaylists|flattened|create-playlist|library|songs|recently-added|radio|videos|rising|moods|genres|featured|pages|toptracks|recommendations|mixes|__version)$/i.test(seg)) return seg;
       return '*';
     }).join('/');
   }
@@ -603,9 +610,9 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
         const ts = '2024-01-01T00:00:00.000Z';
         let latest = ts;
         const items = rows.items.map((row) => {
-          const data = playlistBody(row);
-          const itemUpdated = latestIso(row.trackUpdatedAt, row.updatedAt) || ts;
-          const itemAdded = row.createdAt || ts;
+          const data = playlistBody(row, {ownedUserId: 1});
+          const itemUpdated = row._orderedAt || latestIso(row.trackUpdatedAt, row.updatedAt) || ts;
+          const itemAdded = row._orderedAt || row.createdAt || ts;
           if (itemUpdated > latest) latest = itemUpdated;
           return {id: data.uuid, trn: 'trn:playlist:' + data.uuid, itemType: 'PLAYLIST', addedAt: itemAdded, lastModifiedAt: itemUpdated, name: data.title || '歌单', parent: null, data};
         });
@@ -665,9 +672,15 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
         const uid = gw.accountUid();
         if (!uid) throw Object.assign(new Error('未登录'), {code: 'LOGIN_REQUIRED'});
         const rows = await gw.cachedUserPlaylists(uid, limit, offset, requestSignal(req, res));
-        const wrapped = rows.items.map((row) => ({
-          type: 'USER_CREATED', created: '2024-01-01T00:00:00.000+0000', cut: null, item: playlistBody(row),
-        }));
+        const wrapped = rows.items.map((row) => {
+          const pl = playlistBody(row, {ownedUserId: 1});
+          const isFav = row.favorited === true && row.owned !== true;
+          return {
+            type: isFav ? 'USER_FAVORITE' : 'USER_CREATED',
+            created: pl.created,
+            playlist: pl,
+          };
+        });
         return json(res, 200, pagePreservingNull(wrapped, definedTotal(rows.totalNumberOfItems, rows.total, wrapped.length), limit, offset));
       } catch (error) { return sendStrict(res, error); }
     }
@@ -733,9 +746,13 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
       try {
         if (sub) {
           const items = await gw.cachedPlaylistWindow(id, limit, offset, requestSignal(req, res), {fallbackQuery: sub});
+          res.setHeader('ETag', '"djb-' + (items.totalNumberOfItems ?? items.total ?? items.items.length) + '"');
           return json(res, 200, {...items, items: items.items.map(sub === '/tracks' ? unwrapTrack : wrapTrack)});
         }
-        return json(res, 200, playlistBody(await gw.cachedRead('playlist', id, 1, 0, 'meta', () => gw.runWithPlaylistOwner(id, () => catalog.playlist(id)), requestSignal(req, res))));
+        const meta = await gw.cachedRead('playlist', id, 1, 0, 'meta', () => gw.runWithPlaylistOwner(id, () => catalog.playlist(id)), requestSignal(req, res));
+        const pl = playlistBody(meta, {ownedUserId: 1});
+        res.setHeader('ETag', '"djb-' + (meta?.revision || pl.numberOfTracks) + '"');
+        return json(res, 200, pl);
       } catch (error) { return sendStrict(res, error); }
     }
 

@@ -263,7 +263,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     return best;
   }
 
-  function playlistBody(row, tracks, {fixedNumeric, sharing} = {}) {
+  function playlistBody(row, tracks, {fixedNumeric, sharing, omitTracks = false} = {}) {
     const numeric = fixedNumeric ?? numericId(String(row.id), 'playlist');
     const meUid = String(uidOf());
     const meId = safeInt31User(meUid);
@@ -272,11 +272,11 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     const creatorId = isOwned ? meId : hashId('creator:' + (row.creator?.id || row.creator?.name || 'unknown'));
     const creatorName = row.creator?.name || (isOwned ? (account.nickname || account.nick || account.name || '本地桥') : '本地桥');
     const mapped = Array.isArray(tracks) ? tracks.map(trackBody) : [];
-    const createdAt = row.createdAt || '2020-01-01T00:00:00Z';
-    const lastModified = latestIso(row.trackUpdatedAt, row.updatedAt) || createdAt;
+    const createdAt = row._orderedAt || row.createdAt || '2020-01-01T00:00:00Z';
+    const lastModified = row._orderedAt || latestIso(row.trackUpdatedAt, row.updatedAt) || createdAt;
     const urn = 'soundcloud:playlists:' + numeric;
     const shareMode = (sharing || row.sharing) === 'private' ? 'private' : 'public';
-    return copyPlaylistMeta({
+    const body = {
       id: numeric, kind: 'playlist', urn,
       uri: PARTNER_HOST + '/playlists/' + urn,
       tracks_uri: PARTNER_HOST + '/playlists/' + urn + '/tracks',
@@ -290,8 +290,9 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       created_at: createdAt, display_date: createdAt, last_modified: lastModified,
       permalink_url: 'https://soundcloud.com/local/sets/' + numeric,
       user: {id: creatorId, kind: 'user', urn: 'soundcloud:users:' + creatorId, username: creatorName, permalink_url: 'https://soundcloud.com/' + creatorId},
-      tracks: mapped,
-    }, row);
+    };
+    if (!omitTracks) body.tracks = mapped;
+    return copyPlaylistMeta(body, row);
   }
 
   const jobs = new Map(), published = new Map();
@@ -517,6 +518,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
   }
 
   const djayClient = req => req._bridgeClient ? req._bridgeClient === 'djay' : /djay/i.test(String(req.headers['user-agent'] || ''));
+  const seratoClient = req => req._bridgeClient ? req._bridgeClient === 'serato' : /serato/i.test(String(req.headers['user-agent'] || ''));
   const djayPath = item => item.mediaName === 'stream.mp3' ? '/djay.m3u8' : '/djay.aac.m3u8';
 
   async function serveStream(req, res, numeric, forceMp3 = false) {
@@ -644,16 +646,23 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
         try { tracks = (await run(() => catalog.playlistTracks(String(created.id), {limit: 500, offset: 0})))?.items || []; } catch {}
         const nowIso = new Date().toISOString();
         log('[sc-write] POST create-playlist status=201');
+        // djay 的 ARCSoundCloudResponseSerializer 对 /playlists 响应若看到 tracks 键会按曲目数组解析导致新建歌单被丢弃；
+        // 因此对 djay 或空歌单省略 tracks 字段，确保新建后立即插入左侧歌单列表。
         return json(res, 201, playlistBody({
           ...created, owned: true, editable: true, deletable: true,
           createdAt: created.createdAt || nowIso, updatedAt: created.updatedAt || nowIso,
           trackCount: tracks.length || created.trackCount || 0,
-        }, tracks, {sharing})), true;
+        }, tracks, {sharing, omitTracks: djayClient(req) || tracks.length === 0})), true;
       }
       if (playlistOne && (req.method === 'PUT' || req.method === 'PATCH')) {
         const id = rawId(parseRef(playlistOne[1]).id, 'playlist');
         const newTitle = plBody.title ?? plBody.name ?? body.title ?? body.name ?? body['playlist[title]'] ?? body['playlist[name]'] ?? q?.get('title') ?? q?.get('name');
-        const rawTracksField = plBody.tracks !== undefined ? plBody.tracks : body.tracks;
+        const rawTracksField = plBody.tracks !== undefined ? plBody.tracks
+          : body.tracks !== undefined ? body.tracks
+            : plBody.track_urns !== undefined ? plBody.track_urns
+              : body.track_urns !== undefined ? body.track_urns
+                : plBody.track_ids !== undefined ? plBody.track_ids
+                  : body.track_ids;
         const hasTracks = Array.isArray(rawTracksField);
         let updated = null;
         if (newTitle != null && String(newTitle).trim()) {
@@ -897,7 +906,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
         const uid = gw.accountUid();
         if (!uid) throw Object.assign(new Error('未登录'), {status: 401, code: 'login_required'});
         if (/library|playlists|collections/i.test(path)) {
-          const page = await gw.cachedUserPlaylists(uid, limit, offset, requestSignal(req, res), {withAccount: true});
+          const page = await gw.cachedUserPlaylists(uid, limit, offset, requestSignal(req, res), {withAccount: true, reverse: seratoClient(req)});
           const rows = page.items.map((row) => playlistBody(row));
           return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, pageTotal(page), rows.length)});
         }
@@ -939,7 +948,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       try {
         const uid = gw.accountUid();
         if (!uid) throw Object.assign(new Error('未登录'), {status: 401, code: 'login_required'});
-        const page = await gw.cachedUserPlaylists(uid, limit, offset, requestSignal(req, res), {withAccount: true});
+        const page = await gw.cachedUserPlaylists(uid, limit, offset, requestSignal(req, res), {withAccount: true, reverse: seratoClient(req)});
         const rows = page.items.map((row) => playlistBody(row));
         return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, pageTotal(page), rows.length)});
       } catch (error) { return sendFailure(res, error); }
@@ -967,7 +976,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       const uid = /^me$/i.test(refId) ? gw.accountUid() : (mapped !== refId ? mapped.replace(/^artist:/, '') : gw.accountUid());
       if (!uid) return json(res, 401, {error: '请先登录当前曲库', code: 'login_required'});
       try {
-        const page = await gw.cachedUserPlaylists(uid, limit, offset, requestSignal(req, res), {withAccount: true});
+        const page = await gw.cachedUserPlaylists(uid, limit, offset, requestSignal(req, res), {withAccount: true, reverse: seratoClient(req)});
         const rows = page.items.map((row) => playlistBody(row));
         return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, pageTotal(page), rows.length)});
       } catch (error) { return sendFailure(res, error); }

@@ -7,9 +7,15 @@ const MODES = new Set(['original', 'name_asc', 'name_desc', 'created_desc', 'cre
 const MAX_PINNED = 500;
 const MAX_MOVES = 500;
 const NAME_COLLATOR = new Intl.Collator('zh-Hans-CN', {numeric: true, sensitivity: 'base'});
+const ORDER_EPOCH_MS = Date.UTC(2026, 11, 1, 0, 0, 0);
 
 function defaultRule() {
-  return {mode: 'original', pinnedIds: [], moves: []};
+  return {mode: 'original', pinnedIds: [], moves: [], prefixTitles: false};
+}
+
+function isCustomRule(rule) {
+  const norm = normalizeRule(rule);
+  return norm.mode !== 'original' || norm.pinnedIds.length > 0 || norm.moves.length > 0 || norm.prefixTitles;
 }
 
 function sanitizeId(value) {
@@ -50,7 +56,7 @@ function normalizeRule(input) {
       }
     }
   }
-  return {mode, pinnedIds, moves};
+  return {mode, pinnedIds, moves, prefixTitles: src.prefixTitles === true};
 }
 
 function rawPlaylistId(row, providerName = '') {
@@ -122,10 +128,32 @@ function compareByMode(a, b, mode) {
   return a.idx - b.idx;
 }
 
-function applyPlaylistOrder(items, ruleInput, providerName = '') {
-  if (!Array.isArray(items) || items.length <= 1) return Array.isArray(items) ? items : [];
+function formatTitlePrefix(index, total, isPinned) {
+  const width = Math.max(2, String(Math.max(total, 1)).length);
+  const rank = String(index + 1).padStart(width, '0');
+  return isPinned ? (rank + ' · ★ ') : (rank + ' · ');
+}
+
+function decorateOrderedRow(row, index, total, {isPinned = false, assignTimestamps = false, prefixTitles = false} = {}) {
+  if (!row || typeof row !== 'object' || (!assignTimestamps && !prefixTitles)) return row;
+  const next = {...row};
+  if (assignTimestamps) {
+    next._orderedAt = new Date(ORDER_EPOCH_MS - index * 60_000).toISOString();
+  }
+  if (prefixTitles) {
+    const prefix = formatTitlePrefix(index, total, isPinned);
+    if (typeof next.title === 'string' && next.title && !next.title.startsWith(prefix)) next.title = prefix + next.title;
+    if (typeof next.name === 'string' && next.name && !next.name.startsWith(prefix)) next.name = prefix + next.name;
+  }
+  return next;
+}
+
+function applyPlaylistOrder(items, ruleInput, providerName = '', options = {}) {
+  if (!Array.isArray(items) || !items.length) return [];
   const rule = normalizeRule(ruleInput);
-  if (rule.mode === 'original' && !rule.pinnedIds.length && !rule.moves.length) return items;
+  const hasOrderChange = rule.mode !== 'original' || rule.pinnedIds.length > 0 || rule.moves.length > 0;
+  const forGateway = options?.forGateway === true;
+  if (!hasOrderChange && !(forGateway && rule.prefixTitles)) return items;
 
   const pinnedOrder = new Map(rule.pinnedIds.map((id, idx) => [id, idx]));
   const pinnedBuckets = new Map();
@@ -171,7 +199,14 @@ function applyPlaylistOrder(items, ruleInput, providerName = '') {
     else rest.splice(fromIdx, 0, picked);
   }
 
-  return [...pinned, ...rest].map((entry) => entry.row);
+  const combined = [...pinned, ...rest];
+  if (!forGateway) return combined.map((entry) => entry.row);
+  const pinnedCount = pinned.length;
+  return combined.map((entry, idx) => decorateOrderedRow(entry.row, idx, combined.length, {
+    isPinned: idx < pinnedCount,
+    assignTimestamps: hasOrderChange,
+    prefixTitles: rule.prefixTitles,
+  }));
 }
 
 function createPlaylistOrderStore(file) {
@@ -234,7 +269,7 @@ function createPlaylistOrderStore(file) {
     const data = loadIfNeeded();
     const rule = normalizeRule(input);
     const providers = {...data.providers};
-    if (rule.mode === 'original' && !rule.pinnedIds.length && !rule.moves.length) {
+    if (!isCustomRule(rule)) {
       delete providers[providerId];
     } else {
       providers[providerId] = rule;
@@ -243,10 +278,10 @@ function createPlaylistOrderStore(file) {
     return rule;
   }
 
-  function apply(providerId, items) {
+  function apply(providerId, items, options) {
     if (!providerId) return Array.isArray(items) ? items : [];
     const rule = get(providerId);
-    return applyPlaylistOrder(items, rule, providerId);
+    return applyPlaylistOrder(items, rule, providerId, options);
   }
 
   return {get, getAll, save, apply, rawPlaylistId};
@@ -255,6 +290,7 @@ function createPlaylistOrderStore(file) {
 module.exports = {
   PLAYLIST_SORT_MODES: [...MODES],
   normalizeRule,
+  isCustomRule,
   rawPlaylistId,
   applyPlaylistOrder,
   createPlaylistOrderStore,

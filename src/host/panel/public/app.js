@@ -1546,12 +1546,14 @@ function paintPlaylistSections(container) {
   if (pl.rule.moves.length) {
     summaryActions.push(button('清空微调', () => savePlaylistRule({...pl.rule, moves: []}, '已清空手动微调。'), 'quiet'));
   }
-  if (pl.rule.mode !== 'original' || pl.rule.pinnedIds.length || pl.rule.moves.length) {
+  if (pl.rule.mode !== 'original' || pl.rule.pinnedIds.length || pl.rule.moves.length || pl.rule.prefixTitles) {
     summaryActions.push(button('全部恢复原顺序', () => {
       if (!window.confirm('取消全部置顶与自定义排序，恢复平台原始顺序吗？')) return;
-      savePlaylistRule({mode: 'original', pinnedIds: [], moves: []}, '已恢复平台原始顺序。');
+      savePlaylistRule({mode: 'original', pinnedIds: [], moves: [], prefixTitles: false}, '已恢复平台原始顺序。');
       const sel = document.querySelector('#pl-mode-select');
       if (sel) sel.value = 'original';
+      const pref = document.querySelector('#pl-prefix-toggle');
+      if (pref) pref.checked = false;
     }, 'danger'));
   }
   parts.push(el('div', {class: 'pl-section-head'}, [muted(summaryText), actions(...summaryActions)]));
@@ -1640,11 +1642,27 @@ function renderPlaylists() {
     paintPlaylistSections(listsRoot);
   }
 
+  const prefixToggle = el('label', {class: 'check'}, [
+    el('input', {
+      id: 'pl-prefix-toggle',
+      type: 'checkbox',
+      checked: Boolean(pl.rule.prefixTitles),
+      onchange: (event) => savePlaylistRule(
+        {...pl.rule, prefixTitles: event.target.checked},
+        event.target.checked ? '已开启歌单序号前缀，Serato TIDAL 等按名称排序的软件也将按此顺序显示。' : '已关闭歌单序号前缀。',
+      ),
+    }),
+    '给歌单名加序号前缀（让 Serato TIDAL 等默认按名称排序的软件也严格按上方顺序排列）',
+  ]);
+  const sortHint = muted('说明：djay、rekordbox、Serato SoundCloud 与 VirtualDJ 会自动跟随这里排好的顺序；Serato TIDAL 默认按名称排序，如需固定置顶顺序请勾选上方「序号前缀」。');
+
   view.replaceChildren(
     header,
     el('section', {class: 'card pl-toolbar'}, [
       providerBar,
       el('div', {class: 'pl-controls'}, [modeSelect, searchInput]),
+      prefixToggle,
+      sortHint,
       listsRoot,
     ].filter(Boolean)),
   );

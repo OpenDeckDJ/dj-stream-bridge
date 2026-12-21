@@ -184,12 +184,13 @@ test('SoundCloud gateway playlist CRUD, likes, and malformed upstream write guar
   assert.equal((await req(base + '/v2/playlists/' + nested.body.id, {method: 'DELETE'})).status, 200);
 
   // djay Pro SoundCloud fixes:
-  // 1) Newly created playlist matches /me user.id & user.urn, supports form-encoded playlist[title], and includes uri/tracks_uri
+  // 1) Newly created playlist matches /me user.id & user.urn, supports form-encoded playlist[title], includes uri/tracks_uri,
+  //    and OMITS `tracks` key so djay's ARCSoundCloudResponseSerializer parses the created playlist instead of treating tracks:[] as empty page
   const me = await req(base + '/me');
   assert.equal(me.status, 200);
   const formCreated = await req(base + '/playlists', {
     method: 'POST',
-    headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+    headers: {'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': 'djayPro/6.0.3'},
     body: 'playlist%5Btitle%5D=djay%20Form%20Set&playlist%5Bsharing%5D=private',
   });
   assert.equal(formCreated.status, 201);
@@ -199,9 +200,10 @@ test('SoundCloud gateway playlist CRUD, likes, and malformed upstream write guar
   assert.equal(formCreated.body.user.id, me.body.id);
   assert.equal(formCreated.body.user.urn, me.body.urn);
   assert.equal(formCreated.body.user_id, me.body.id);
+  assert.equal('tracks' in formCreated.body, false);
   assert.match(formCreated.body.tracks_uri, /\/playlists\/soundcloud:playlists:\d+\/tracks$/);
 
-  // 2) Adding tracks via path segment POST /playlists/:urn/tracks/:trackUrn (empty body) AND {track_urns} AND {urn} all work
+  // 2) Adding tracks via path segment POST /playlists/:urn/tracks/:trackUrn (empty body), {track_urns}, AND djay PUT /playlists/:urn {track_urns}
   const addByPath = await req(base + '/playlists/' + formCreated.body.urn + '/tracks/soundcloud:tracks:' + trackNum, {method: 'POST'});
   assert.equal(addByPath.status, 200);
   assert.equal(addByPath.body.tracks.length, 1);
@@ -213,7 +215,7 @@ test('SoundCloud gateway playlist CRUD, likes, and malformed upstream write guar
   assert.equal(addByUrns.status, 200);
   assert.equal(addByUrns.body.tracks.length, 2);
 
-  // 3) Removing track via DELETE /playlists/:urn/tracks with body {track_urns} works
+  // 3) Removing track via DELETE /playlists/:urn/tracks AND djay PUT /playlists/:urn {track_urns: []}
   const delByBody = await req(base + '/playlists/' + formCreated.body.urn + '/tracks', {
     method: 'DELETE',
     body: JSON.stringify({track_urns: ['soundcloud:tracks:' + trackNum]}),
@@ -221,11 +223,33 @@ test('SoundCloud gateway playlist CRUD, likes, and malformed upstream write guar
   assert.equal(delByBody.status, 200);
   assert.equal(delByBody.body.tracks.length, 0);
 
-  // 4) Playlist order store reorders SoundCloud /me/playlists immediately without re-fetching
+  const putTrackUrnsAdd = await req(base + '/playlists/' + formCreated.body.urn, {
+    method: 'PUT',
+    headers: {'User-Agent': 'djayPro/6.0.3'},
+    body: JSON.stringify({track_urns: ['soundcloud:tracks:' + trackNum]}),
+  });
+  assert.equal(putTrackUrnsAdd.status, 200);
+  assert.equal(putTrackUrnsAdd.body.tracks.length, 1);
+
+  const putTrackUrnsClear = await req(base + '/playlists/' + formCreated.body.urn, {
+    method: 'PUT',
+    headers: {'User-Agent': 'djayPro/6.0.3'},
+    body: JSON.stringify({track_urns: []}),
+  });
+  assert.equal(putTrackUrnsClear.status, 200);
+  assert.equal(putTrackUrnsClear.body.tracks.length, 0);
+
+  // 4) Playlist order store reorders SoundCloud /me/playlists with monotonic timestamps,
+  //    and reverses order for Serato (which displays SoundCloud playlists in reverse/LIFO order)
   services.playlistOrder.save('amber', {mode: 'original', pinnedIds: ['p2'], moves: []});
-  const orderedPl = await req(base + '/me/playlists?limit=50&offset=0');
+  const orderedPl = await req(base + '/me/playlists?limit=50&offset=0', {headers: {'User-Agent': 'djayPro/6.0.3'}});
   assert.equal(orderedPl.status, 200);
   assert.equal(orderedPl.body.collection[0].title, 'Subscribed');
+  assert.ok(Date.parse(orderedPl.body.collection[0].created_at) > Date.parse(orderedPl.body.collection[1].created_at));
+
+  const seratoPl = await req(base + '/me/playlists?limit=50&offset=0', {headers: {'User-Agent': 'Serato DJ Pro'}});
+  assert.equal(seratoPl.status, 200);
+  assert.equal(seratoPl.body.collection.at(-1).title, 'Subscribed');
 });
 
 test('capabilitiesOf accurately reports write methods', () => {
