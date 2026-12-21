@@ -166,3 +166,58 @@ test('djay does not reuse a short HTTP 206, a denied track, or audio from a prev
   assert.equal(downloads, 3);
   assert.ok((await playback(options.audioDir)).some(e => e.action === 'download' && e.code === 'INCOMPLETE_AUDIO'));
 });
+
+test('SoundCloud falls back to user-writable cache directory when legacy cache dir is unwritable (EACCES)', {
+  skip: process.platform === 'win32' || (typeof process.getuid === 'function' && process.getuid() === 0),
+}, async (t) => {
+  const mp3 = mp3Frames();
+  t.mock.method(globalThis, 'fetch', async () => new Response(mp3));
+  const provider = {resolvePlayback: () => ({url: 'https://example.invalid/fixture', format: 'mp3', bitrate: 320000})};
+  const options = fixture(t, provider);
+  const locked = path.join(options.audioDir, 'sc-mp3', 'fixture');
+  fs.mkdirSync(locked, {recursive: true});
+  fs.chmodSync(locked, 0o500);
+  t.after(() => { try { fs.chmodSync(locked, 0o700); } catch {} });
+  const sc = createSoundCloudGateway(options);
+  assert.equal((await request(sc, '/tracks/77/djay.m3u8')).status, 200);
+  assert.equal((await request(sc, '/tracks/77/stream.mp3')).status, 200);
+});
+
+test('cachedUserPlaylists projects and sorts a snapshot once across paginated slices and reacts to order changes', async (t) => {
+  const {createCatalogCache} = require('../../src/host/catalog/cache');
+  const {createGatewayHelpers} = require('../../src/bridge/gateways/shared');
+  const {createPlaylistOrderStore} = require('../../src/host/catalog/playlist-order');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-pl-memo-'));
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const orderStore = createPlaylistOrderStore(path.join(dir, 'order.json'));
+  const raw = Array.from({length: 6}, (_, i) => ({id: 'p' + i, title: 'PL-' + (6 - i)}));
+  let projectCalls = 0;
+  let applyCalls = 0;
+  const origApply = orderStore.apply.bind(orderStore);
+  const wrappedOrder = {
+    ...orderStore,
+    apply(...args) { applyCalls += 1; return origApply(...args); },
+  };
+  const gw = createGatewayHelpers({
+    services: {playlistOrder: wrappedOrder},
+    primary: 'fixture',
+    cacheScope: 'sc',
+    libraryCache: createCatalogCache(),
+    probeCooldownMs: 60_000,
+    catalog: {
+      userPlaylistsRaw: async () => ({items: raw, total: raw.length, limit: 100, offset: 0}),
+      projectPlaylist: (row) => { projectCalls += 1; return {...row}; },
+    },
+  });
+  const p0 = await gw.cachedUserPlaylists('u1', 2, 0);
+  const p1 = await gw.cachedUserPlaylists('u1', 2, 2);
+  const p2 = await gw.cachedUserPlaylists('u1', 2, 4);
+  assert.deepEqual([...p0.items, ...p1.items, ...p2.items].map((r) => r.id), ['p0', 'p1', 'p2', 'p3', 'p4', 'p5']);
+  assert.equal(projectCalls, 6);
+  assert.equal(applyCalls, 1);
+
+  orderStore.save('fixture', {mode: 'name_asc', pinnedIds: ['p5']});
+  const after = await gw.cachedUserPlaylists('u1', 6, 0);
+  assert.equal(after.items[0].id, 'p5');
+  assert.equal(applyCalls, 2);
+});

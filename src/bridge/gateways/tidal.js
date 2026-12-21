@@ -19,11 +19,12 @@ const {createPlaybackDiagnostics} = require('./playback-diagnostics');
 const shared = require('./shared');
 
 const {pageOf: page, emptyPage, resolveFfmpeg, pruneAudioCache,
+  defaultUserCacheDir, ensureWritableCacheDir, isPermissionError,
   readAudioCache, markAudioCache, serveLocalFile, requestSignal, readJsonBody, normalizeBridgeClient,
   clientFromOAuth, proxyCover, trackMeta, copyPlaylistMeta, resolvePrimaryProvider,
   createFileLogger, createLoginGate, maybeServeLoginGatePage, appLabelForRedirect, handoffPage, inspectTrackAvailability, createGatewayHelpers} = shared;
 
-const DEFAULT_AUDIO_DIR = path.join(os.tmpdir(), 'dj-bridge-gateway');
+const DEFAULT_AUDIO_DIR = () => defaultUserCacheDir('dj-bridge-gateway');
 const LOCAL_TOKEN = 'dj-music-bridge-local';
 const AUTH_CODE = 'local-auth-code';
 const MIME = {flac: 'audio/flac', m4a: 'audio/mp4', mp3: 'audio/mpeg'};
@@ -136,7 +137,9 @@ const debugFlags = () => {
   catch { return {}; }
 };
 
-function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DIR, ffmpeg, log: logPath, cukStore, strictCatalog: strictCatalogOption} = {}) {
+function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logPath, cukStore, strictCatalog: strictCatalogOption} = {}) {
+  const fallbackAudioDir = DEFAULT_AUDIO_DIR();
+  let resolvedAudioDir = ensureWritableCacheDir(audioDir || fallbackAudioDir, fallbackAudioDir);
   const strictCatalog = strictCatalogOption === true || (strictCatalogOption == null && process.env.BRIDGE_STRICT_CATALOG === '1');
   const ffmpegBin = resolveFfmpeg(ffmpeg);
   const primary = resolvePrimaryProvider(services, providerName);
@@ -199,7 +202,6 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
   }
   const cukState = cukStore || {cuk: DEFAULT_CUK, get() { return this.cuk; }, set(v) { if (v && String(v).trim()) this.cuk = String(v).trim(); }};
   const recentPlans = new Map(), jobs = new Map(), streamSources = new Map();
-  fs.mkdirSync(audioDir, {recursive: true, mode: 0o700});
 
   const json = (res, status, body) => (res.setHeader('X-DJ-Music-Bridge', primary), shared.sendJson(res, status, body));
   const log = createFileLogger(logPath, 'TIDAL_GATEWAY_LOG');
@@ -330,7 +332,7 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
     if (now - pruneAt < 60_000) return;
     pruneAt = now;
     try {
-      const r = pruneAudioCache(audioDir, {
+      const r = pruneAudioCache(resolvedAudioDir, {
         maxBytes: Number(process.env.TIDAL_GATEWAY_CACHE_BYTES || 2 * 1024 ** 3),
         maxAgeMs: Number(process.env.TIDAL_GATEWAY_CACHE_DAYS || 7) * 24 * 3600 * 1000,
       });
@@ -349,11 +351,12 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
     const job = (async () => {
       const allowLow = audioSettings.allowLow();
       const source = await playbackSource(id, level);
+      resolvedAudioDir = ensureWritableCacheDir(resolvedAudioDir, fallbackAudioDir);
       maybePrune();
-      return withAudioFile(source, {dir: audioDir, level, allowLow, record, inspectAac}, async audio => {
+      return withAudioFile(source, {dir: resolvedAudioDir, level, allowLow, record, inspectAac}, async audio => {
         const started = Date.now();
         const {container, declared, direct} = planFor(req, audio, quality);
-        const file = path.join(audioDir, primary + '-' + encodeURIComponent(key) + '.' + container);
+        const file = path.join(resolvedAudioDir, primary + '-' + encodeURIComponent(key) + '.' + container);
         const fingerprint = audio.fingerprint;
         const hit = readAudioCache(file, fingerprint);
         record('cache_read', hit ? 'hit' : 'miss', {started, format: container});
@@ -367,7 +370,13 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
                 throw Object.assign(new Error('转换后的音频格式无效'), {code: 'UNSUPPORTED_TYPE'});
               }
             }
-            fs.renameSync(temp, file);
+            try { fs.renameSync(temp, file); }
+            catch (err) {
+              if (!isPermissionError(err)) throw err;
+              fs.rmSync(file, {force: true});
+              fs.rmSync(file + '.json', {force: true});
+              fs.renameSync(temp, file);
+            }
             markAudioCache(file, fingerprint);
             record('cache_write', 'ok', {started, format: container, bytes: fs.statSync(file).size});
           } finally { if (!direct) fs.rmSync(temp, {force: true}); }
@@ -539,7 +548,7 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
     const chartId = chartIdOf(primary);
     const readOnly = req.method === 'GET' || req.method === 'HEAD';
 
-    if (url.pathname === '/__version') return json(res, 200, {pid: process.pid, audioDir, provider: primary});
+    if (url.pathname === '/__version') return json(res, 200, {pid: process.pid, audioDir: resolvedAudioDir, provider: primary});
     if (/^\/oauth2\/token\/revoke$/.test(p) || /^\/auth\/logout\/?$/.test(p) || /^\/sessions\/current$/.test(p) || (p === '/sessions' && req.method === 'DELETE')) {
       log('[logout] ' + req.method + ' ' + p + ' ua=' + JSON.stringify(String(req.headers['user-agent'] || '').slice(0, 32)));
       if (process.env.BRIDGE_LOGOUT_CLEARS === '1') markAccountInvalid();

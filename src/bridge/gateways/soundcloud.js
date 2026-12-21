@@ -18,6 +18,7 @@ const {writeAacHls, inspectAac} = require('./aac-fmp4');
 const shared = require('./shared');
 
 const {sendJson: json, coverUrl, proxyCover, serveLocalFile, resolveFfmpeg,
+  defaultUserCacheDir, ensureWritableCacheDir,
   readAudioCache, markAudioCache, requestSignal, readJsonBody, normalizeBridgeClient, clientFromOAuth,
   trackMeta, copyPlaylistMeta, resolvePrimaryProvider, createFileLogger,
   createLoginGate, maybeServeLoginGatePage, appLabelForRedirect, handoffPage, inspectTrackAvailability, createGatewayHelpers} = shared;
@@ -170,29 +171,51 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       }
     } catch (error) { if (error.code !== 'ENOENT') log('[ids] 载入失败'); }
   }
-  let idSaveTimer = null;
-  function writeIdStoreNow() {
+  let idSaveTimer = null, idWriteBusy = false, idWriteDirty = false;
+  function buildIdStoreJson() {
+    return JSON.stringify({
+      v: 2,
+      tracks: Object.fromEntries(maps.track.f),
+      playlists: Object.fromEntries(maps.playlist.f),
+      ...(legacyRev.size ? {legacy: Object.fromEntries(legacyRev)} : {}),
+    });
+  }
+  async function flushIdStoreAsync() {
     if (!idStorePath) return;
+    if (idWriteBusy) { idWriteDirty = true; return; }
+    idWriteBusy = true;
+    idWriteDirty = false;
     try {
       const dir = nodePath.dirname(idStorePath);
-      fs.mkdirSync(dir, {recursive: true});
+      await fs.promises.mkdir(dir, {recursive: true});
       const tmp = idStorePath + '.' + process.pid + '.tmp';
-      const payload = {
-        v: 2,
-        tracks: Object.fromEntries(maps.track.f),
-        playlists: Object.fromEntries(maps.playlist.f),
-        ...(legacyRev.size ? {legacy: Object.fromEntries(legacyRev)} : {}),
-      };
-      fs.writeFileSync(tmp, JSON.stringify(payload), {mode: 0o644});
-      fs.renameSync(tmp, idStorePath);
+      await fs.promises.writeFile(tmp, buildIdStoreJson(), {mode: 0o644});
+      await fs.promises.rename(tmp, idStorePath);
       if (typeof process.getuid === 'function' && process.getuid() === 0) {
-        try { const owner = fs.statSync(dir); fs.chownSync(idStorePath, owner.uid, owner.gid); } catch {}
+        try { const owner = await fs.promises.stat(dir); await fs.promises.chown(idStorePath, owner.uid, owner.gid); } catch {}
       }
-    } catch (error) { log('[ids] 保存失败'); }
+    } catch {
+      log('[ids] 保存失败');
+    } finally {
+      idWriteBusy = false;
+      if (idWriteDirty) {
+        idWriteDirty = false;
+        persistIds();
+      }
+    }
+  }
+  function writeIdStoreNow() {
+    if (!idStorePath) return;
+    if (idSaveTimer) { clearTimeout(idSaveTimer); idSaveTimer = null; }
+    flushIdStoreAsync().catch(() => {});
   }
   function persistIds() {
     if (!idStorePath || idSaveTimer) return;
-    idSaveTimer = setTimeout(() => { idSaveTimer = null; writeIdStoreNow(); }, 150);
+    const delayMs = maps.track.f.size + maps.playlist.f.size >= 500 ? 1200 : 120;
+    idSaveTimer = setTimeout(() => {
+      idSaveTimer = null;
+      flushIdStoreAsync().catch(() => {});
+    }, delayMs);
     idSaveTimer.unref?.();
   }
 
@@ -317,13 +340,15 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
   }
 
   const jobs = new Map(), published = new Map();
-  const cacheBase = audioDir || nodePath.join(os.tmpdir(), 'dj-bridge-hls');
+  const fallbackCacheBase = defaultUserCacheDir('dj-bridge-hls');
+  const cacheBase = audioDir || fallbackCacheBase;
   const hlsRoot = nodePath.join(cacheBase, 'hls-fmp4', primary);
   const mp3Root = nodePath.join(cacheBase, 'sc-mp3', primary);
   const encode = createEncoder(ffmpegBin, observeFfmpeg, spawnImpl);
 
-  function ensureCacheDir(dir, format) {
-    try { fs.mkdirSync(dir, {recursive: true, mode: 0o700}); }
+  function ensureCacheDir(dir, format, fallbackSub) {
+    const fallbackDir = fallbackSub ? nodePath.join(fallbackCacheBase, ...fallbackSub) : null;
+    try { return ensureWritableCacheDir(dir, fallbackDir); }
     catch (error) { record('cache_write', 'failed', {format, error}); throw error; }
   }
 
@@ -430,14 +455,15 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     published.delete(key);
     const scope = gw.playbackCacheScope(opts.level, opts.allowLow);
     const hls = kind === 'hls';
-    const dir = hls ? nodePath.join(hlsRoot, scope, String(id)) : nodePath.join(mp3Root, scope);
-    ensureCacheDir(dir, kind);
+    const rawDir = hls ? nodePath.join(hlsRoot, scope, String(id)) : nodePath.join(mp3Root, scope);
+    const dir = ensureCacheDir(rawDir, kind, hls ? ['hls-fmp4', primary, scope, String(id)] : ['sc-mp3', primary, scope]);
     const encoder = Boolean(spawnImpl) || hasFfmpeg(ffmpegBin);
     const preferAac = hls && !encoder && provider.supportsAac === true;
     const prepare = async audio => {
       const useHls = hls || audio.codec === 'aac';
-      const outputDir = useHls && !hls ? nodePath.join(hlsRoot, scope, String(id)) : dir;
-      if (outputDir !== dir) ensureCacheDir(outputDir, 'hls');
+      const outputDir = useHls && !hls
+        ? ensureCacheDir(nodePath.join(hlsRoot, scope, String(id)), 'hls', ['hls-fmp4', primary, scope, String(id)])
+        : dir;
       const result = useHls ? await prepareHls(audio, outputDir, encoder, !hls) : await prepareMp3(audio, dir, id);
       return {...result, fingerprint: audio.fingerprint};
     };
@@ -498,7 +524,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     const m = providerStatus(error);
     return json(res, m.status, {error: m.error, code: m.code});
   };
-  async function checkPlayable(raw) {
+  async function checkPlayable(raw, {withTrack = false} = {}) {
     const checked = await inspectTrackAvailability(catalog, raw, (fn) => gw.runWithPlaybackAccount(fn));
     const policy = unavailablePolicy.get();
     const cachedMatch = unavailableMatcher.getCachedMatch(primary, String(raw));
@@ -509,7 +535,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       for (const kind of ['djay', 'hls']) published.delete(mediaKey(raw, opts, kind));
       record('source', 'failed', {code: 'PLAYBACK_UNAVAILABLE', httpStatus: 403});
     }
-    return blocked;
+    return withTrack ? {blocked, track: checked.track} : blocked;
   }
 
   // SoundCloud 协议最高输出 256k AAC (HLS fMP4) 或 320k MP3，无 FLAC 档位；
@@ -572,8 +598,8 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       }
     }
     const isDjay = djayClient(req);
-    const dir = nodePath.join(mp3Root, gw.playbackCacheScope(opts.level, opts.allowLow));
-    ensureCacheDir(dir, 'mp3');
+    const scope = gw.playbackCacheScope(opts.level, opts.allowLow);
+    const dir = ensureCacheDir(nodePath.join(mp3Root, scope), 'mp3', ['sc-mp3', primary, scope]);
     return withScSource(raw, opts, dir, async audio => {
       if (forceMp3 && (audio.format !== 'mp3' || (isDjay && audio.sampleRate !== 44100))) {
         const result = await prepareMp3(audio, dir, raw);
@@ -843,7 +869,8 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     if (playCall) {
       if (!readOnly) return json(res, 405, {error: '不支持该请求方法', code: 'method_not_allowed'});
       const numeric = String(parseRef(playCall[1]).id), raw = rawId(numeric);
-      if (await checkPlayable(raw)) return json(res, 403, {error: '曲目不可播放', code: 'playback_unavailable'});
+      const checked = await checkPlayable(raw, {withTrack: true});
+      if (checked.blocked) return json(res, 403, {error: '曲目不可播放', code: 'playback_unavailable'});
       const ua = String(req.headers['user-agent'] || '');
       const isRekordbox = req._bridgeClient ? req._bridgeClient === 'rekordbox' : /rekordbox/i.test(ua);
       const isDjay = djayClient(req);
@@ -858,7 +885,8 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
         const hlsUrl = prefix + (prepared ? djayPath(prepared) : '/hls.m3u8');
         const progressive = prepared && prepared.mediaName !== 'stream.mp3' ? '' : streamUrl;
         const sessionId = crypto.randomUUID();
-        const trackObj = trackBody(applyTrack(await gw.runWithAccount(() => catalog.track(raw)), {allowHide: false}));
+        const rawTrack = checked.track || await gw.runWithAccount(() => catalog.track(raw));
+        const trackObj = trackBody(applyTrack(rawTrack, {allowHide: false}));
         if (prepared) {
           trackObj.hls_hq = trackObj.hls_sq = hlsUrl;
           trackObj.stream_url = progressive;

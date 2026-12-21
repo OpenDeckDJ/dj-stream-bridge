@@ -334,6 +334,7 @@ function createMacHelperClient(options = {}) {
       });
     }
     const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
+    const gid = typeof process.getgid === 'function' ? process.getgid() : 0;
     const workDir = stateDir || require('node:os').tmpdir();
     await fsp.mkdir(workDir, {recursive: true});
     const stamp = process.pid + '-' + Date.now();
@@ -352,6 +353,19 @@ function createMacHelperClient(options = {}) {
     }
     if (typeof legacyPidFile === 'string' && legacyPidFile && (!stateDir || path.resolve(legacyPidFile).startsWith(path.resolve(stateDir) + path.sep))) {
       legacyCleanup.push('rm -f ' + shellQuote(legacyPidFile));
+    }
+    if (uid > 0) {
+      const ownerSpec = uid + ':' + gid;
+      const tmpBase = require('node:os').tmpdir();
+      for (const dirToFix of [
+        stateDir,
+        path.join(tmpBase, 'dj-bridge-hls'),
+        path.join(tmpBase, 'dj-bridge-gateway'),
+      ]) {
+        if (dirToFix) {
+          legacyCleanup.push('if [ -d ' + shellQuote(dirToFix) + ' ]; then chown -R ' + ownerSpec + ' ' + shellQuote(dirToFix) + ' 2>/dev/null || true; fi');
+        }
+      }
     }
 
     const script = [

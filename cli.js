@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 'use strict';
 
+try { require('node:dns').setDefaultResultOrder('ipv4first'); } catch {}
+
 const fs = require('node:fs');
 const path = require('node:path');
 const {start, runMaintenance} = require('./src/host/panel/controller');

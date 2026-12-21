@@ -5,6 +5,7 @@
 const fs = require('node:fs');
 const http = require('node:http');
 const https = require('node:https');
+const os = require('node:os');
 const path = require('node:path');
 const {execFileSync} = require('node:child_process');
 const {serveLocalFile} = require('../../host/catalog/media');
@@ -16,6 +17,30 @@ const AVAILABILITY = new Set(['full', 'preview', 'unavailable', 'unknown']);
 const KNOWN_CLIENTS = new Set(['rekordbox', 'serato', 'djay', 'virtualdj', 'traktor']);
 const encoderCache = new Map();
 const sharedHeadProbes = new WeakMap();
+const coverHttpAgent = new http.Agent({keepAlive: true, maxSockets: 16});
+const coverHttpsAgent = new https.Agent({keepAlive: true, maxSockets: 16});
+
+function defaultUserCacheDir(baseName) {
+  const uid = process.platform !== 'win32' && typeof process.getuid === 'function' ? process.getuid() : 0;
+  return path.join(os.tmpdir(), uid > 0 ? baseName + '-u' + uid : baseName);
+}
+
+function isPermissionError(error) {
+  return Boolean(error && (error.code === 'EACCES' || error.code === 'EPERM'));
+}
+
+function ensureWritableCacheDir(primaryDir, fallbackDir) {
+  try {
+    fs.mkdirSync(primaryDir, {recursive: true, mode: 0o700});
+    fs.accessSync(primaryDir, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK);
+    return primaryDir;
+  } catch (error) {
+    if (!isPermissionError(error) || !fallbackDir || path.resolve(fallbackDir) === path.resolve(primaryDir)) throw error;
+    fs.mkdirSync(fallbackDir, {recursive: true, mode: 0o700});
+    fs.accessSync(fallbackDir, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK);
+    return fallbackDir;
+  }
+}
 
 function sendJson(res, status, value) {
   const text = JSON.stringify(value);
@@ -102,7 +127,9 @@ function proxyCover(res, encoded, notFound = () => sendJson(res, 404, {error: 'n
   const target = normalizeCoverTarget(rawTarget, options?.size);
   const headOnly = options?.method === 'HEAD';
   const started = Date.now();
-  const req = (target.startsWith('http:') ? http : https).get(target, {
+  const isHttp = target.startsWith('http:');
+  const req = (isHttp ? http : https).get(target, {
+    agent: isHttp ? coverHttpAgent : coverHttpsAgent,
     headers: coverRequestHeaders(target),
     timeout: 10000,
   }, (r) => {
@@ -219,6 +246,11 @@ function readAudioCache(file, fingerprint) {
     return size > 0 && meta.size === size && meta.mtimeMs === mtimeMs && meta.fingerprint === fingerprint ? meta : null;
   } catch (error) {
     if (error.code === 'ENOENT' || error instanceof SyntaxError) return null;
+    if (isPermissionError(error)) {
+      try { fs.rmSync(file, {force: true}); } catch {}
+      try { fs.rmSync(file + '.json', {force: true}); } catch {}
+      return null;
+    }
     throw error;
   }
 }
@@ -393,7 +425,8 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
   };
   const headProbeCooldown = Number.isFinite(probeCooldownMs)
     ? probeCooldownMs
-    : (process.env.BRIDGE_PLAYLIST_PROBE_MS != null ? Number(process.env.BRIDGE_PLAYLIST_PROBE_MS) : 15_000);
+    : (process.env.BRIDGE_PLAYLIST_PROBE_MS != null ? Number(process.env.BRIDGE_PLAYLIST_PROBE_MS) : 30_000);
+  const preparedSnapshots = new WeakMap();
   const canShareRaw = typeof catalog?.userPlaylistsRaw === 'function' && typeof catalog?.projectPlaylist === 'function';
   let headProbes;
   if (canShareRaw && libraryCache && typeof libraryCache === 'object') {
@@ -518,12 +551,33 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
   const cachedUserPlaylists = (uid, limit, offset, signal, {withAccount = false, reverse = false} = {}) => {
     checkSync();
     const toPage = (snapshot) => {
-      const rawItems = snapshot?.items || [];
-      const projectedItems = canShareRaw ? rawItems.map((row) => catalog.projectPlaylist(row)) : rawItems;
-      const orderedItems = typeof services?.playlistOrder?.apply === 'function'
-        ? services.playlistOrder.apply(primary, projectedItems, {forGateway: true})
-        : projectedItems;
-      const finalItems = reverse && orderedItems.length > 1 ? [...orderedItems].reverse() : orderedItems;
+      const orderStore = services?.playlistOrder;
+      const canOrder = typeof orderStore?.apply === 'function';
+      const orderRev = canOrder && typeof orderStore.revision === 'function' ? orderStore.revision(primary) : null;
+      let orderedItems;
+      let byKey = snapshot && typeof snapshot === 'object' ? preparedSnapshots.get(snapshot) : null;
+      if (byKey && orderRev != null && byKey.orderRev === orderRev) {
+        orderedItems = byKey.ordered;
+      } else {
+        const rawItems = snapshot?.items || [];
+        const projectedItems = canShareRaw ? rawItems.map((row) => catalog.projectPlaylist(row)) : rawItems;
+        orderedItems = canOrder
+          ? orderStore.apply(primary, projectedItems, {forGateway: true})
+          : projectedItems;
+        if (snapshot && typeof snapshot === 'object' && orderRev != null) {
+          byKey = {orderRev, ordered: orderedItems, reversed: null};
+          preparedSnapshots.set(snapshot, byKey);
+        }
+      }
+      let finalItems = orderedItems;
+      if (reverse && orderedItems.length > 1) {
+        if (byKey) {
+          if (!byKey.reversed) byKey.reversed = [...orderedItems].reverse();
+          finalItems = byKey.reversed;
+        } else {
+          finalItems = [...orderedItems].reverse();
+        }
+      }
       const orderedSnap = finalItems === snapshot?.items ? snapshot : {...snapshot, items: finalItems};
       const page = sliceSnapshot(orderedSnap, limit, offset);
       // A complete local snapshot can drive continuation links even when the provider omits its total.
@@ -613,7 +667,7 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
       if (offset !== 0 || !(headProbeCooldown > 0) || !libraryCache || typeof libraryCache.invalidate !== 'function') return null;
       const entry = headProbes.get(probeKey);
       if (!entry) return null;
-      if (entry.inflight) return waitBounded(entry.inflight, 3500);
+      if (entry.inflight) return waitBounded(entry.inflight, 900);
       if (Date.now() - entry.checkedAt < headProbeCooldown) return null;
       // 刚触发 SWR 或已有全量歌单刷新在途时，不再并行发起冗余的 50 条头部探测。
       if (libraryCache.isRefreshing?.(libKeyReq)) {
@@ -653,8 +707,8 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
         if (cur && cur.inflight === job) cur.inflight = null;
       });
       entry.inflight = job;
-      // 前台有界等待轻量探测（无变化 ~350ms，有变化含 4 并发拉取 ~1.2s），确保用户首次刷新或切源即可立刻看到手机/跨槽位新歌单。
-      return waitBounded(job, 3500);
+      // 前台最多等待 900ms 轻量探测：网络正常时（~350ms）立即返回最新歌单；网络或代理抖动时先秒开缓存，探测继续在后台落盘。
+      return waitBounded(job, 900);
     };
     const wasLoaded = headProbes.has(probeKey);
     const read = libraryCache && typeof libraryCache.read === 'function'
@@ -718,6 +772,7 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
 
 module.exports = {
   sendJson, pageOf, emptyPage, coverUrl, proxyCover, serveLocalFile,
+  defaultUserCacheDir, ensureWritableCacheDir, isPermissionError,
   resolveFfmpeg, detectAacEncoder, pruneAudioCache, readAudioCache, markAudioCache,
   requestSignal, readJsonBody, normalizeBridgeClient, extractClientFromToken, clientFromOAuth,
   trackMeta, copyPlaylistMeta, resolvePrimaryProvider, createFileLogger,

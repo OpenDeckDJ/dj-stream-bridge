@@ -212,6 +212,7 @@ function applyPlaylistOrder(items, ruleInput, providerName = '', options = {}) {
 function createPlaylistOrderStore(file) {
   let cache = {version: 1, providers: {}};
   let lastMtime = -1;
+  let revCounter = 1;
 
   function loadIfNeeded() {
     if (!file) return cache;
@@ -227,8 +228,10 @@ function createPlaylistOrderStore(file) {
       }
       cache = next;
       lastMtime = stat.mtimeMs;
+      revCounter += 1;
     } catch (error) {
       if (error.code === 'ENOENT') {
+        if (lastMtime !== 0) revCounter += 1;
         cache = {version: 1, providers: {}};
         lastMtime = 0;
       }
@@ -237,7 +240,7 @@ function createPlaylistOrderStore(file) {
   }
 
   function persist(next) {
-    if (!file) { cache = next; return; }
+    if (!file) { cache = next; revCounter += 1; return; }
     const dir = path.dirname(file);
     fs.mkdirSync(dir, {recursive: true});
     const tmp = file + '.' + process.pid + '.tmp';
@@ -247,7 +250,13 @@ function createPlaylistOrderStore(file) {
       try { const owner = fs.statSync(dir); fs.chownSync(file, owner.uid, owner.gid); } catch {}
     }
     cache = next;
+    revCounter += 1;
     try { lastMtime = fs.statSync(file).mtimeMs; } catch { lastMtime = -1; }
+  }
+
+  function revision() {
+    loadIfNeeded();
+    return revCounter;
   }
 
   function get(providerId) {
@@ -284,7 +293,7 @@ function createPlaylistOrderStore(file) {
     return applyPlaylistOrder(items, rule, providerId, options);
   }
 
-  return {get, getAll, save, apply, rawPlaylistId};
+  return {get, getAll, save, apply, revision, rawPlaylistId};
 }
 
 module.exports = {
