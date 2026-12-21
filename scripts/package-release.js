@@ -21,13 +21,22 @@ const isMac = process.platform === 'darwin';
 const isWin = process.platform === 'win32';
 const osLabel = isMac ? 'macOS' : isWin ? 'Windows' : process.platform;
 const archLabel = process.arch;
-const bundleName = `DJ-Music-Bridge-${osLabel}-${archLabel}`;
+const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+function localDateStamp(d = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+const dateIdx = args.indexOf('--date');
+const buildDate = dateIdx >= 0 && /^\d{4}-\d{2}-\d{2}$/.test(args[dateIdx + 1] || '')
+  ? args[dateIdx + 1]
+  : localDateStamp();
+const releaseTag = `v${pkg.version}-${buildDate}`;
+const bundleName = `DJ-Music-Bridge-${releaseTag}-${osLabel}-${archLabel}`;
 const stageDir = path.join(outDir, bundleName);
 const vdjArtifact = isWin ? 'DJMusicBridge.dll' : 'DJMusicBridge.bundle';
 const vdjSource = path.join(root, 'native', 'virtualdj', 'build', vdjArtifact);
 const routePeerPath = peerBinary();
 const macHelperPath = isMac ? macHelperBinary() : null;
-const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
 
 function run(bin, binArgs, opts = {}) {
   return execFileSync(bin, binArgs, {cwd: root, stdio: 'inherit', ...opts});
@@ -45,12 +54,12 @@ function copyTree(src, dest) {
 }
 
 const commit = execFileSync('git', ['rev-parse', '--short', 'HEAD'], {cwd: root, encoding: 'utf8'}).trim();
-const sourceName = `DJ-Music-Bridge-${commit}-sources.tar.gz`;
+const sourceName = `DJ-Music-Bridge-${releaseTag}-${commit}-sources.tar.gz`;
 const mediaRoot = path.join(root, '.cache', 'media');
 const mediaDir = path.join(mediaRoot, process.platform + '-' + archLabel);
 
 function archiveSources() {
-  const prefix = 'DJ-Music-Bridge-' + commit + '/';
+  const prefix = `DJ-Music-Bridge-${releaseTag}-${commit}/`;
   const sources = ['ffmpeg-8.1.4.tar.xz', 'lame-3.100.tar.gz'];
   const archive = path.join(outDir, sourceName);
   // Keep Bash scripts runnable when an archive is produced on Windows.
@@ -97,7 +106,7 @@ function stageRuntimeTools(runtime, resources, nodeBin) {
   fs.writeFileSync(path.join(licenses, 'FFmpeg-buildconf.txt'), output(ffmpeg, ['-hide_banner', '-buildconf']) + '\n');
   const notices = fs.readFileSync(path.join(root, 'THIRD-PARTY-NOTICES.txt'), 'utf8');
   const text = isWin ? notices : notices.replace(/Windows builds[\s\S]*?\n\n/, '');
-  const versions = `DJ Music Bridge ${commit} | Node.js ${nodeVersion} | Go ${goVersion}\n`;
+  const versions = `DJ Music Bridge v${pkg.version} (${buildDate}, ${commit}) | Node.js ${nodeVersion} | Go ${goVersion}\n`;
   fs.writeFileSync(path.join(resources, 'THIRD-PARTY-NOTICES.txt'), text + '\n' + versions + sourceName + '\n');
   copyTree(licenses, path.join(stageDir, 'licenses'));
   copyFile(path.join(resources, 'THIRD-PARTY-NOTICES.txt'), path.join(stageDir, 'THIRD-PARTY-NOTICES.txt'));
@@ -202,10 +211,12 @@ function stageAppRuntime(appDir) {
   const manifest = {
     name: pkg.name,
     version: pkg.version,
+    buildDate,
     platform: process.platform,
     os: osLabel,
     arch: archLabel,
     commit,
+    archiveName: `${bundleName}.zip`,
     license: pkg.license,
     sourceArchive: sourceName,
     builtAt: new Date().toISOString(),
@@ -329,7 +340,7 @@ function writeWinEmergencyRestore(dest) {
 
 function writeGuide(dest) {
   const lines = isMac ? [
-    `DJ Music Bridge（macOS ${archLabel} 独立应用版 v${pkg.version}）`,
+    `DJ Music Bridge（macOS ${archLabel} 独立应用版 v${pkg.version} · ${buildDate}）`,
     '',
     '已内置 Node.js、FFmpeg 和 FFprobe。',
     '将「DJ Music Bridge.app」拖进「应用程序」文件夹或其他文件夹，双击打开。',
@@ -337,7 +348,7 @@ function writeGuide(dest) {
     '浏览器会自动打开控制面板。以后也可以从菜单栏的「DJ Bridge」重新打开。',
     '',
   ] : [
-    `DJ Music Bridge（Windows ${archLabel} 单文件版 v${pkg.version}）`,
+    `DJ Music Bridge（Windows ${archLabel} 单文件版 v${pkg.version} · ${buildDate}）`,
     '',
     '已内置 Node.js、FFmpeg 和 FFprobe。',
     '双击「DJ Music Bridge.exe」。首次启动时，音乐桥会自动解压所需文件。',

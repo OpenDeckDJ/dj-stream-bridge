@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 Add-Type -Name BridgeTray -Namespace Test -MemberDefinition @'
     [DllImport("user32.dll")] public static extern IntPtr GetShellWindow();
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string name, string title);
@@ -6,7 +6,9 @@ Add-Type -Name BridgeTray -Namespace Test -MemberDefinition @'
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
 '@
 
-$exe = Resolve-Path "$PSScriptRoot/../dist/DJ-Music-Bridge-Windows-x64/DJ Music Bridge.exe"
+$exe = Get-ChildItem -Path "$PSScriptRoot/../dist/DJ-Music-Bridge-*Windows-x64/DJ Music Bridge.exe" -ErrorAction Stop | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+if (-not $exe) { throw 'Built DJ Music Bridge.exe not found under dist/' }
+$exe = Resolve-Path $exe.FullName
 $work = [IO.Directory]::CreateTempSubdirectory('bridge-launcher-').FullName
 $start = [Diagnostics.ProcessStartInfo]::new($exe.Path)
 $start.UseShellExecute = $false
