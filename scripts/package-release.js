@@ -228,6 +228,24 @@ function stageAppRuntime(appDir) {
     },
   };
   fs.writeFileSync(path.join(appDir, 'release-manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+
+  // Verify every non-browser JS module resolves cleanly inside the standalone staged runtime.
+  execFileSync(process.execPath, ['-e', [
+    'const fs = require("node:fs");',
+    'const path = require("node:path");',
+    'function walk(dir) {',
+    '  for (const ent of fs.readdirSync(dir, {withFileTypes: true})) {',
+    '    const full = path.join(dir, ent.name);',
+    '    if (ent.isDirectory()) {',
+    '      if (full.endsWith(path.join("panel", "public"))) continue;',
+    '      walk(full);',
+    '    } else if (ent.name.endsWith(".js")) {',
+    '      require(full);',
+    '    }',
+    '  }',
+    '}',
+    'walk(path.join(process.cwd(), "src"));',
+  ].join('\n')], {cwd: appDir, stdio: 'inherit'});
 }
 
 function writeMacEmergencyRestore(dest) {

@@ -7,9 +7,19 @@ const net = require('node:net');
 const path = require('node:path');
 const {execFile} = require('node:child_process');
 const {promisify} = require('node:util');
-const {macHelperBinary} = require('../../../native/helper/macos/location');
 
 const execFileAsync = promisify(execFile);
+
+function resolveMacHelperBinary(platform = process.platform) {
+  if (platform !== 'darwin') return null;
+  try {
+    const {macHelperBinary} = require('../../../native/helper/macos/location');
+    return typeof macHelperBinary === 'function' ? macHelperBinary(platform) : null;
+  } catch (error) {
+    if (error && error.code === 'MODULE_NOT_FOUND') return null;
+    throw error;
+  }
+}
 
 const HELPER_LABEL = 'com.opendeck.dj-music-bridge.helper';
 const HELPER_PROTOCOL = 1;
@@ -238,7 +248,7 @@ function createMacHelperClient(options = {}) {
   const binPath = options.binPath || HELPER_BIN;
   const configPath = options.configPath || HELPER_CONFIG;
   const logPath = options.logPath || HELPER_LOG;
-  const sourceBinPath = options.sourceBinPath !== undefined ? options.sourceBinPath : macHelperBinary(platform);
+  const sourceBinPath = options.sourceBinPath !== undefined ? options.sourceBinPath : resolveMacHelperBinary(platform);
   const stateDir = options.stateDir || null;
   const version = options.version || '1.0.0';
   const installReadyTimeoutMs = Number.isFinite(options.installReadyTimeoutMs) ? options.installReadyTimeoutMs : 4500;

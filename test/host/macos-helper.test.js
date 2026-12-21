@@ -30,6 +30,48 @@ test('non-darwin platform reports macOS helper unsupported cleanly', async () =>
   assert.equal(un.status, 'skipped');
 });
 
+test('packaged Windows runtime without native/helper/macos loads all server modules cleanly', () => {
+  const {execFileSync} = require('node:child_process');
+  const repoRoot = path.resolve(__dirname, '..', '..');
+  const staged = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-win-staged-check-'));
+  try {
+    fs.copyFileSync(path.join(repoRoot, 'cli.js'), path.join(staged, 'cli.js'));
+    fs.copyFileSync(path.join(repoRoot, 'package.json'), path.join(staged, 'package.json'));
+    fs.cpSync(path.join(repoRoot, 'src'), path.join(staged, 'src'), {recursive: true});
+    const rpDir = path.join(staged, 'native', 'routepeer');
+    fs.mkdirSync(rpDir, {recursive: true});
+    fs.copyFileSync(path.join(repoRoot, 'native', 'routepeer', 'location.js'), path.join(rpDir, 'location.js'));
+    assert.equal(fs.existsSync(path.join(staged, 'native', 'helper')), false);
+
+    const out = execFileSync(process.execPath, ['-e', [
+      'const fs = require("node:fs");',
+      'const path = require("node:path");',
+      'const root = process.cwd();',
+      'function walk(dir) {',
+      '  for (const ent of fs.readdirSync(dir, {withFileTypes: true})) {',
+      '    const full = path.join(dir, ent.name);',
+      '    if (ent.isDirectory()) {',
+      '      if (full.endsWith(path.join("panel", "public"))) continue;',
+      '      walk(full);',
+      '    } else if (ent.name.endsWith(".js")) {',
+      '      require(full);',
+      '    }',
+      '  }',
+      '}',
+      'walk(path.join(root, "src"));',
+      'const {createMacHelperClient} = require("./src/host/system/macos-helper");',
+      'const client = createMacHelperClient({platform: "win32"});',
+      'client.status().then((st) => {',
+      '  if (st.supported !== false) process.exit(2);',
+      '  console.log("STAGED_OK");',
+      '});',
+    ].join('\n')], {cwd: staged, encoding: 'utf8'});
+    assert.match(out, /STAGED_OK/);
+  } finally {
+    fs.rmSync(staged, {recursive: true, force: true});
+  }
+});
+
 test('install and uninstall generate safe atomic LaunchDaemon scripts without touching certificates', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-helper-scripts-'));
   try {
