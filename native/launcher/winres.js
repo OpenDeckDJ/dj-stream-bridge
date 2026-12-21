@@ -89,11 +89,11 @@ function buildVersionInfoResource(meta = {}) {
 
   const strings = [
     ['CompanyName', meta.companyName || 'OpenDeck'],
-    ['FileDescription', meta.fileDescription || 'DJ Music Bridge'],
+    ['FileDescription', meta.fileDescription || 'DJ Streaming Bridge'],
     ['FileVersion', versionText],
-    ['InternalName', meta.internalName || 'DJ Music Bridge'],
-    ['OriginalFilename', meta.originalFilename || 'DJ Music Bridge.exe'],
-    ['ProductName', meta.productName || 'DJ Music Bridge'],
+    ['InternalName', meta.internalName || 'DJ Streaming Bridge'],
+    ['OriginalFilename', meta.originalFilename || 'DJ Streaming Bridge.exe'],
+    ['ProductName', meta.productName || 'DJ Streaming Bridge'],
     ['ProductVersion', versionText],
   ].map(([k, v]) => buildVersionBlock(k, encodeUtf16Z(v), 1));
 

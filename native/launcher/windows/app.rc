@@ -11,11 +11,11 @@ BEGIN
     BLOCK "040904B0"
     BEGIN
       VALUE "CompanyName", "OpenDeck"
-      VALUE "FileDescription", "DJ Music Bridge"
+      VALUE "FileDescription", "DJ Streaming Bridge"
       VALUE "FileVersion", "1.0.0"
-      VALUE "InternalName", "DJ Music Bridge"
-      VALUE "OriginalFilename", "DJ Music Bridge.exe"
-      VALUE "ProductName", "DJ Music Bridge"
+      VALUE "InternalName", "DJ Streaming Bridge"
+      VALUE "OriginalFilename", "DJ Streaming Bridge.exe"
+      VALUE "ProductName", "DJ Streaming Bridge"
       VALUE "ProductVersion", "1.0.0"
     END
   END

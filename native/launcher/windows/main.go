@@ -46,7 +46,14 @@ func resolveDataDir() string {
 			base = os.TempDir()
 		}
 	}
-	return filepath.Join(base, "DJ Music Bridge")
+	nextDir := filepath.Join(base, "DJ Streaming Bridge")
+	legacyDir := filepath.Join(base, "DJ Music Bridge")
+	if _, err := os.Stat(nextDir); os.IsNotExist(err) {
+		if _, err2 := os.Stat(legacyDir); err2 == nil {
+			return legacyDir
+		}
+	}
+	return nextDir
 }
 
 func payloadVersionTag() string {
@@ -86,7 +93,7 @@ func ensureRuntimeExtracted() (string, error) {
 	if base == "" {
 		base = os.TempDir()
 	}
-	runtimeRoot := filepath.Join(base, "DJ Music Bridge", "runtime")
+	runtimeRoot := filepath.Join(base, "DJ Streaming Bridge", "runtime")
 	tag := payloadVersionTag()
 	targetDir := filepath.Join(runtimeRoot, tag)
 	readyFile := filepath.Join(targetDir, ".ready")
@@ -187,7 +194,7 @@ func extractZip(data []byte, dest string) error {
 func main() {
 	runtimeDir, err := ensureRuntimeExtracted()
 	if err != nil {
-		showErrorBox("DJ Music Bridge 启动失败", err.Error())
+		showErrorBox("DJ 串流桥（DJ Streaming Bridge）启动失败", err.Error())
 		os.Exit(1)
 	}
 	dataDir := resolveDataDir()
@@ -260,21 +267,21 @@ func main() {
 
 	inPipe, err := cmd.StdinPipe()
 	if err != nil {
-		showErrorBox("DJ Music Bridge 启动失败", err.Error())
+		showErrorBox("DJ 串流桥（DJ Streaming Bridge）启动失败", err.Error())
 		os.Exit(1)
 	}
 	outPipe, err := cmd.StdoutPipe()
 	if err != nil {
-		showErrorBox("DJ Music Bridge 启动失败", err.Error())
+		showErrorBox("DJ 串流桥（DJ Streaming Bridge）启动失败", err.Error())
 		os.Exit(1)
 	}
 	errPipe, err := cmd.StderrPipe()
 	if err != nil {
-		showErrorBox("DJ Music Bridge 启动失败", err.Error())
+		showErrorBox("DJ 串流桥（DJ Streaming Bridge）启动失败", err.Error())
 		os.Exit(1)
 	}
 	if err := cmd.Start(); err != nil {
-		showErrorBox("DJ Music Bridge 启动失败", "无法启动内置服务："+err.Error())
+		showErrorBox("DJ 串流桥（DJ Streaming Bridge）启动失败", "无法启动内置服务："+err.Error())
 		os.Exit(1)
 	}
 	stdinMu.Lock()
@@ -330,7 +337,7 @@ func main() {
 			if detail == "" {
 				detail = "后台服务意外退出，请运行「紧急还原系统网络.bat」并重试。"
 			}
-			showErrorBox("DJ Music Bridge 运行异常", detail)
+			showErrorBox("DJ 串流桥（DJ Streaming Bridge）运行异常", detail)
 		}
 		shuttingDown.Store(true)
 		if hwnd, ok := <-trayReady; ok {
@@ -381,6 +388,6 @@ func main() {
 	}, trayReady)
 	shutdownBackend()
 	if err != nil {
-		showErrorBox("DJ Music Bridge 托盘不可用", err.Error())
+		showErrorBox("DJ 串流桥（DJ Streaming Bridge）托盘不可用", err.Error())
 	}
 }

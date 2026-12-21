@@ -288,16 +288,16 @@ func setTrayGatewayState(next string) {
 	if nid.hWnd == 0 {
 		return
 	}
-	tip := "DJ Music Bridge 运行中 · 右键可退出"
+	tip := "DJ 串流桥（DJ Streaming Bridge）运行中 · 右键可退出"
 	switch next {
 	case "running":
-		tip = "DJ Music Bridge 运行中 · 443 曲库网关已连接"
+		tip = "DJ 串流桥运行中 · 443 曲库网关已连接"
 	case "stopped":
-		tip = "DJ Music Bridge · 曲库网关已停止（网络已还原）"
+		tip = "DJ 串流桥 · 曲库网关已停止（网络已还原）"
 	case "stopping":
-		tip = "DJ Music Bridge · 正在停止网关并还原网络…"
+		tip = "DJ 串流桥 · 正在停止网关并还原网络…"
 	case "starting":
-		tip = "DJ Music Bridge · 正在连接曲库网关…"
+		tip = "DJ 串流桥 · 正在连接曲库网关…"
 	}
 	nid.uFlags = nifTip
 	copyUTF16(nid.szTip[:], tip)
@@ -352,7 +352,7 @@ func showTrayContextMenu(hwnd syscall.Handle) {
 			procAppendMenuW.Call(menu, mfString, menuStartGateway, uintptr(unsafe.Pointer(utf16Ptr("重新启动曲库网关"))))
 		}
 		procAppendMenuW.Call(menu, mfSeparator, 0, 0)
-		procAppendMenuW.Call(menu, mfString, menuQuitApp, uintptr(unsafe.Pointer(utf16Ptr("退出 DJ Music Bridge"))))
+		procAppendMenuW.Call(menu, mfString, menuQuitApp, uintptr(unsafe.Pointer(utf16Ptr("退出 DJ 串流桥"))))
 		procSetMenuDefaultItem.Call(menu, menuOpenPanel, 0)
 	}
 
@@ -382,8 +382,8 @@ func beginTrayQuit() {
 	trayQuitting = true
 	activeTrayNID.uFlags = nifTip | nifInfo
 	activeTrayNID.dwInfoFlags = niifInfo
-	copyUTF16(activeTrayNID.szTip[:], "DJ Music Bridge 正在退出并还原网络…")
-	copyUTF16(activeTrayNID.szInfoTitle[:], "正在退出 DJ Music Bridge")
+	copyUTF16(activeTrayNID.szTip[:], "DJ 串流桥正在退出并还原网络…")
+	copyUTF16(activeTrayNID.szInfoTitle[:], "正在退出 DJ 串流桥")
 	copyUTF16(activeTrayNID.szInfo[:], "正在停止后台服务并还原网络设置，完成后图标会自动消失。")
 	procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&activeTrayNID)))
 	// cmd.Wait posts wmQuitRequested once the backend has actually exited.
@@ -505,7 +505,7 @@ func runTrayLoop(cb trayCallbacks, ready chan<- syscall.Handle) error {
 	hwndRaw, _, err := procCreateWindowExW.Call(
 		0,
 		uintptr(unsafe.Pointer(className)),
-		uintptr(unsafe.Pointer(utf16Ptr("DJ Music Bridge"))),
+		uintptr(unsafe.Pointer(utf16Ptr("DJ Streaming Bridge"))),
 		0, 0, 0, 0, 0,
 		0, 0, uintptr(hInst), 0,
 	)
@@ -523,12 +523,12 @@ func runTrayLoop(cb trayCallbacks, ready chan<- syscall.Handle) error {
 		hIcon:            icon,
 		dwInfoFlags:      niifInfo,
 	}
-	copyUTF16(activeTrayNID.szTip[:], "DJ Music Bridge 运行中 · 右键可退出")
-	copyUTF16(activeTrayNID.szInfoTitle[:], "DJ Music Bridge 已启动")
+	copyUTF16(activeTrayNID.szTip[:], "DJ 串流桥（DJ Streaming Bridge）运行中 · 右键可退出")
+	copyUTF16(activeTrayNID.szInfoTitle[:], "DJ 串流桥已启动")
 	copyUTF16(activeTrayNID.szInfo[:], "右键托盘图标可打开控制面板、插件目录或退出并还原网络。")
 	if ok, _, _ := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&activeTrayNID))); ok == 0 {
 		procDestroyWindow.Call(hwndRaw)
-		return fmt.Errorf("无法显示 DJ Music Bridge 托盘图标，请检查 Windows 通知区域后重试。")
+		return fmt.Errorf("无法显示 DJ 串流桥托盘图标，请检查 Windows 通知区域后重试。")
 	}
 	ready <- hwnd
 

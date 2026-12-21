@@ -397,7 +397,7 @@ test('桌面日志使用写权限、固定目录和唯一文件名，只导出�
   assert.equal(first.status, 200);
   assert.deepEqual(Object.keys(first.json.data), ['fileName']);
   const {fileName} = first.json.data;
-  assert.match(fileName, /^DJ-Music-Bridge-[\w.-]+\.txt$/);
+  assert.match(fileName, /^DJ-Streaming-Bridge-[\w.-]+\.txt$/);
   const log = fs.readFileSync(path.join(desktop, fileName), 'utf8');
   assert.ok(log.includes(require('../../package.json').version));
   assert.ok(log.includes(process.platform));

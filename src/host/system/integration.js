@@ -760,7 +760,7 @@ function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve
       checks: [
         {id: 'catalog', status: status.ports[17650] === 'listen' ? 'pass' : 'fail', reason: status.ports[17650] === 'listen' ? null : '本机曲库服务未启动（端口 17650）。'},
         network?.needsHosts === false ? {id: 'entry', status: 'skipped', reason: '所选曲库无需使用网关。'}
-          : status.ports[443] === 'listen' ? {id: 'entry', status: 'pass'} : {id: 'entry', status: 'pending', reason: '启动网关后，音乐桥才会监听 443 端口。'},
+          : status.ports[443] === 'listen' ? {id: 'entry', status: 'pass'} : {id: 'entry', status: 'pending', reason: '启动网关后，串流桥才会监听 443 端口。'},
         status.ports[3000] === 'listen' ? {id: 'directory', status: 'pass'}
           : options.needsDirectoryApi === true ? {id: 'directory', status: 'fail', reason: '曲库插件需要外部曲库服务。请先在本机启动该服务（端口 3000）。'}
             : {id: 'directory', status: 'skipped', reason: '当前使用的插件无需外部曲库服务。'},

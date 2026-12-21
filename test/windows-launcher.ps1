@@ -6,8 +6,8 @@ Add-Type -Name BridgeTray -Namespace Test -MemberDefinition @'
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
 '@
 
-$exe = Get-ChildItem -Path "$PSScriptRoot/../dist/DJ-Music-Bridge-*Windows-x64/DJ Music Bridge.exe" -ErrorAction Stop | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-if (-not $exe) { throw 'Built DJ Music Bridge.exe not found under dist/' }
+$exe = Get-ChildItem -Path "$PSScriptRoot/../dist/DJ-Streaming-Bridge-*Windows-x64/DJ Streaming Bridge.exe" -ErrorAction Stop | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+if (-not $exe) { throw 'Built DJ Streaming Bridge.exe not found under dist/' }
 $exe = Resolve-Path $exe.FullName
 $work = [IO.Directory]::CreateTempSubdirectory('bridge-launcher-').FullName
 $start = [Diagnostics.ProcessStartInfo]::new($exe.Path)
@@ -36,7 +36,7 @@ try {
             Start-Sleep -Milliseconds 100
         }
         if ($i -eq 150 -or $app.HasExited) { throw 'Panel did not start under the tray launcher' }
-        $window = [Test.BridgeTray]::FindWindow('DJMusicBridgeTrayWindowClass', 'DJ Music Bridge')
+        $window = [Test.BridgeTray]::FindWindow('DJMusicBridgeTrayWindowClass', 'DJ Streaming Bridge')
         [uint32]$owner = 0
         [void][Test.BridgeTray]::GetWindowThreadProcessId($window, [ref]$owner)
         if ($owner -ne $app.Id) { throw 'Missing tray window for the launched process' }
@@ -61,7 +61,7 @@ try {
     }
     Write-Host 'Launcher exited, host released port 17650, one cleanup completed'
 
-    $runtime = Get-ChildItem -Directory "$work/DJ Music Bridge/runtime"
+    $runtime = Get-ChildItem -Directory "$work/DJ Streaming Bridge/runtime"
     $desktop = [Environment]::GetFolderPath([Environment+SpecialFolder]::DesktopDirectory)
     $export = @'
 const {writeDesktopLog} = require(process.argv[1]);
@@ -71,7 +71,7 @@ readDiagnostics(process.argv[3]).then(events => writeDesktopLog({clients: [], se
 '@
     $hostDir = "$($runtime.FullName)/src/host"
     $name = & "$($runtime.FullName)/node.exe" -e $export "$hostDir/panel/desktop-log.js" "$hostDir/diagnostics.js" "$work/.state/recovery"
-    if ($LASTEXITCODE -ne 0 -or $name -notmatch '^DJ-Music-Bridge-[0-9TZ.a-f-]+\.txt$') { throw 'Desktop export failed' }
+    if ($LASTEXITCODE -ne 0 -or $name -notmatch '^DJ-Streaming-Bridge-[0-9TZ.a-f-]+\.txt$') { throw 'Desktop export failed' }
     $file = Join-Path $desktop $name
     try {
         if (!(Select-String -Path $file -Quiet -SimpleMatch 'action=shutdown')) { throw 'Desktop log missing shutdown event' }

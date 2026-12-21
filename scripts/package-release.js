@@ -31,7 +31,7 @@ const buildDate = dateIdx >= 0 && /^\d{4}-\d{2}-\d{2}$/.test(args[dateIdx + 1] |
   ? args[dateIdx + 1]
   : localDateStamp();
 const releaseTag = `v${pkg.version}-${buildDate}`;
-const bundleName = `DJ-Music-Bridge-${releaseTag}-${osLabel}-${archLabel}`;
+const bundleName = `DJ-Streaming-Bridge-${releaseTag}-${osLabel}-${archLabel}`;
 const stageDir = path.join(outDir, bundleName);
 const vdjArtifact = isWin ? 'DJMusicBridge.dll' : 'DJMusicBridge.bundle';
 const vdjSource = path.join(root, 'native', 'virtualdj', 'build', vdjArtifact);
@@ -54,12 +54,12 @@ function copyTree(src, dest) {
 }
 
 const commit = execFileSync('git', ['rev-parse', '--short', 'HEAD'], {cwd: root, encoding: 'utf8'}).trim();
-const sourceName = `DJ-Music-Bridge-${releaseTag}-${commit}-sources.tar.gz`;
+const sourceName = `DJ-Streaming-Bridge-${releaseTag}-${commit}-sources.tar.gz`;
 const mediaRoot = path.join(root, '.cache', 'media');
 const mediaDir = path.join(mediaRoot, process.platform + '-' + archLabel);
 
 function archiveSources() {
-  const prefix = `DJ-Music-Bridge-${releaseTag}-${commit}/`;
+  const prefix = `DJ-Streaming-Bridge-${releaseTag}-${commit}/`;
   const sources = ['ffmpeg-8.1.4.tar.xz', 'lame-3.100.tar.gz'];
   const archive = path.join(outDir, sourceName);
   // Keep Bash scripts runnable when an archive is produced on Windows.
@@ -106,7 +106,7 @@ function stageRuntimeTools(runtime, resources, nodeBin) {
   fs.writeFileSync(path.join(licenses, 'FFmpeg-buildconf.txt'), output(ffmpeg, ['-hide_banner', '-buildconf']) + '\n');
   const notices = fs.readFileSync(path.join(root, 'THIRD-PARTY-NOTICES.txt'), 'utf8');
   const text = isWin ? notices : notices.replace(/Windows builds[\s\S]*?\n\n/, '');
-  const versions = `DJ Music Bridge v${pkg.version} (${buildDate}, ${commit}) | Node.js ${nodeVersion} | Go ${goVersion}\n`;
+  const versions = `DJ Streaming Bridge v${pkg.version} (${buildDate}, ${commit}) | Node.js ${nodeVersion} | Go ${goVersion}\n`;
   fs.writeFileSync(path.join(resources, 'THIRD-PARTY-NOTICES.txt'), text + '\n' + versions + sourceName + '\n');
   copyTree(licenses, path.join(stageDir, 'licenses'));
   copyFile(path.join(resources, 'THIRD-PARTY-NOTICES.txt'), path.join(stageDir, 'THIRD-PARTY-NOTICES.txt'));
@@ -232,14 +232,15 @@ function stageAppRuntime(appDir) {
 
 function writeMacEmergencyRestore(dest) {
   const script = `#!/usr/bin/env bash
-# DJ Music Bridge 独立紧急还原脚本（不依赖 App 或 Node.js，应用异常时也可安全还原系统网络）
+# DJ 串流桥（DJ Streaming Bridge）独立紧急还原脚本（不依赖 App 或 Node.js，应用异常时也可安全还原系统网络）
 set -euo pipefail
 
 echo "=================================================="
-echo "  DJ Music Bridge - 紧急还原系统网络"
+echo "  DJ 串流桥（DJ Streaming Bridge）- 紧急还原系统网络"
 echo "=================================================="
 echo ""
 echo "[1/3] 正在停止可能残留的桥接/网关进程..."
+pkill -f "DJ Streaming Bridge" 2>/dev/null || true
 pkill -f "DJ Music Bridge" 2>/dev/null || true
 pkill -f "cli.js host" 2>/dev/null || true
 pkill -f "cli.js panel" 2>/dev/null || true
@@ -254,14 +255,14 @@ HOSTS="/etc/hosts"
 RECEIPT="/etc/hosts.dj-music-bridge-session"
 if [[ -f "/Library/LaunchDaemons/com.opendeck.dj-music-bridge.helper.plist" ]]; then
   /bin/launchctl bootout system/com.opendeck.dj-music-bridge.helper 2>/dev/null || true
-  echo "已暂停 DJ Music Bridge 免密助手。"
+  echo "已暂停 DJ 串流桥免密助手。"
 fi
 if grep -q "# dj-music-bridge" "$HOSTS" 2>/dev/null; then
   TMP_HOSTS="$(mktemp /etc/hosts.dj-restore.XXXXXX)"
   awk 'index($0, "# dj-music-bridge") == 0 { print }' "$HOSTS" > "$TMP_HOSTS"
   chmod 644 "$TMP_HOSTS"
   mv "$TMP_HOSTS" "$HOSTS"
-  echo "已清除 /etc/hosts 中的 DJ Music Bridge 接管条目。"
+  echo "已清除 /etc/hosts 中的 DJ 串流桥接管条目。"
 else
   echo "/etc/hosts 已干净，无需修改。"
 fi
@@ -278,7 +279,8 @@ echo "[3/3] 系统 hosts 与 DNS 缓存已恢复正常！"
 echo ""
 read -r -p "是否同时移除本机根证书与免密助手（完全卸载时选 y，仅临时恢复直接回车）[y/N]：" REMOVE_CA
 if [[ "\${REMOVE_CA:-}" =~ ^[Yy]$ ]]; then
-  CA_PEM="$HOME/Library/Application Support/DJ Music Bridge/certs/ca.pem"
+  CA_PEM="$HOME/Library/Application Support/DJ Streaming Bridge/certs/ca.pem"
+  [[ -f "$CA_PEM" ]] || CA_PEM="$HOME/Library/Application Support/DJ Music Bridge/certs/ca.pem"
   if [[ -f "$CA_PEM" ]]; then
     /usr/bin/security remove-trusted-cert "$CA_PEM" 2>/dev/null || true
     /usr/bin/security delete-certificate -c "dj-music-bridge-local-ca" "$HOME/Library/Keychains/login.keychain-db" 2>/dev/null || true
@@ -306,7 +308,7 @@ function writeWinEmergencyRestore(dest) {
   const lines = [
     '@echo off',
     'chcp 65001 >nul',
-    'title DJ Music Bridge - 紧急还原系统网络',
+    'title DJ Streaming Bridge - 紧急还原系统网络',
     'net session >nul 2>nul',
     'if errorlevel 1 (',
     '  echo 正在请求管理员权限以还原系统 hosts 与网络设置...',
@@ -314,15 +316,16 @@ function writeWinEmergencyRestore(dest) {
     '  exit /b',
     ')',
     'echo ==================================================',
-    'echo   DJ Music Bridge - 紧急还原系统网络',
+    'echo   DJ 串流桥（DJ Streaming Bridge）- 紧急还原系统网络',
     'echo ==================================================',
     'echo.',
     'echo [1/3] 正在停止可能残留的桥接进程...',
+    'taskkill /F /IM "DJ Streaming Bridge.exe" >nul 2>nul',
     'taskkill /F /IM "DJ Music Bridge.exe" >nul 2>nul',
     'taskkill /F /IM "routepeer.exe" >nul 2>nul',
-    'powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq \'node.exe\' -and $_.CommandLine -like \'*DJ Music Bridge*\' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"',
+    'powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq \'node.exe\' -and ($_.CommandLine -like \'*DJ Streaming Bridge*\' -or $_.CommandLine -like \'*DJ Music Bridge*\') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"',
     'echo [2/3] 正在清理系统 hosts 中的桥接条目并刷新 DNS...',
-    'powershell -NoProfile -ExecutionPolicy Bypass -Command "$hosts = Join-Path $env:SystemRoot \'System32\\drivers\\etc\\hosts\'; $raw = [IO.File]::ReadAllText($hosts, [Text.Encoding]::Default); $crlf = [string][char]13 + [string][char]10; $eol = if ($raw.Contains($crlf)) { $crlf } else { [string][char]10 }; $lines = $raw -split [regex]::Escape($crlf) + \'|\' + [regex]::Escape([string][char]10); $kept = @($lines | Where-Object { $_ -notmatch \'# dj-music-bridge\' }); $removed = $lines.Count - $kept.Count; if ($removed -gt 0) { [IO.File]::WriteAllText($hosts, ($kept -join $eol), [Text.Encoding]::Default); Write-Host (\'已清理 \' + $removed + \' 条 DJ Music Bridge 接管条目。\') } else { Write-Host \'系统 hosts 已干净，无需修改。\' }; $marker = Join-Path $env:LOCALAPPDATA \'DJ Music Bridge\\.state\\recovery\\hosts-session.txt\'; if (Test-Path $marker) { Remove-Item -Force $marker -ErrorAction SilentlyContinue }"',
+    'powershell -NoProfile -ExecutionPolicy Bypass -Command "$hosts = Join-Path $env:SystemRoot \'System32\\drivers\\etc\\hosts\'; $raw = [IO.File]::ReadAllText($hosts, [Text.Encoding]::Default); $crlf = [string][char]13 + [string][char]10; $eol = if ($raw.Contains($crlf)) { $crlf } else { [string][char]10 }; $lines = $raw -split [regex]::Escape($crlf) + \'|\' + [regex]::Escape([string][char]10); $kept = @($lines | Where-Object { $_ -notmatch \'# dj-music-bridge\' }); $removed = $lines.Count - $kept.Count; if ($removed -gt 0) { [IO.File]::WriteAllText($hosts, ($kept -join $eol), [Text.Encoding]::Default); Write-Host (\'已清理 \' + $removed + \' 条 DJ 串流桥接管条目。\') } else { Write-Host \'系统 hosts 已干净，无需修改。\' }; foreach ($dir in @(\'DJ Streaming Bridge\', \'DJ Music Bridge\')) { $marker = Join-Path $env:LOCALAPPDATA ($dir + \'\\.state\\recovery\\hosts-session.txt\'); if (Test-Path $marker) { Remove-Item -Force $marker -ErrorAction SilentlyContinue } }"',
     'ipconfig /flushdns >nul 2>nul',
     'echo [3/3] 系统 hosts 与 DNS 缓存已恢复正常！',
     'echo.',
@@ -340,20 +343,20 @@ function writeWinEmergencyRestore(dest) {
 
 function writeGuide(dest) {
   const lines = isMac ? [
-    `DJ Music Bridge（macOS ${archLabel} 独立应用版 v${pkg.version} · ${buildDate}）`,
+    `DJ 串流桥 / DJ Streaming Bridge（macOS ${archLabel} 独立应用版 v${pkg.version} · ${buildDate}）`,
     '',
     '已内置 Node.js、FFmpeg 和 FFprobe。',
-    '将「DJ Music Bridge.app」拖进「应用程序」文件夹或其他文件夹，双击打开。',
+    '将「DJ Streaming Bridge.app」拖进「应用程序」文件夹或其他文件夹，双击打开。',
     '首次打开时，如果系统提示无法验证开发者，请先核对应用来源。',
-    '浏览器会自动打开控制面板。以后也可以从菜单栏的「DJ Bridge」重新打开。',
+    '浏览器会自动打开控制面板。以后也可以点击菜单栏里的串流桥图标重新打开。',
     '',
   ] : [
-    `DJ Music Bridge（Windows ${archLabel} 单文件版 v${pkg.version} · ${buildDate}）`,
+    `DJ 串流桥 / DJ Streaming Bridge（Windows ${archLabel} 单文件版 v${pkg.version} · ${buildDate}）`,
     '',
     '已内置 Node.js、FFmpeg 和 FFprobe。',
-    '双击「DJ Music Bridge.exe」。首次启动时，音乐桥会自动解压所需文件。',
-    '浏览器会自动打开控制面板。以后也可以右键点击系统托盘里的音乐桥图标，选择「打开控制面板」。',
-    '如需使用便携模式，请在「DJ Music Bridge.exe」所在的文件夹里新建 plugins 文件夹。',
+    '双击「DJ Streaming Bridge.exe」。首次启动时，串流桥会自动解压所需文件。',
+    '浏览器会自动打开控制面板。以后也可以右键点击系统托盘里的串流桥图标，选择「打开控制面板」。',
+    '如需使用便携模式，请在「DJ Streaming Bridge.exe」所在的文件夹里新建 plugins 文件夹。',
     '',
   ];
   lines.push(
@@ -361,19 +364,19 @@ function writeGuide(dest) {
     '1. 选择 DJ 软件，点「下一步」。',
     '2. 选择曲库。如果列表是空的，请把来源可信的 .js 曲库插件拖到面板里。',
     '3. 点「保存并继续」，按提示登录音乐平台。需要系统授权时，请先核对要修改的设置。',
-    '4. 回到 DJ 软件里搜歌。可以关闭控制面板，但请让音乐桥在后台运行。',
+    '4. 回到 DJ 软件里搜歌。可以关闭控制面板，但请让串流桥在后台运行。',
     '',
     '在哪里搜歌？',
     'VirtualDJ 用户请在左侧展开「网络曲库」，选择 DJMusicBridge。即使显示「0 Songs」，也可以在歌曲列表右上角搜歌。刚装好插件时，请先重启 VirtualDJ。',
-    '使用其他 DJ 软件时，请按音乐桥首页的提示找到曲库入口。首次使用时，先在 DJ 软件里点「登录」，再搜歌。',
+    '使用其他 DJ 软件时，请按串流桥首页的提示找到曲库入口。首次使用时，先在 DJ 软件里点「登录」，再搜歌。',
     '',
-    '更换曲库时，在首页选中 DJ 软件，点「更改曲库」。切换账号时，打开「音乐账号」。',
-    isMac ? '要退出音乐桥，请右键点按程序坞里的音乐桥图标，选择「退出」，或在音乐桥中按 Command + Q。'
-      : '要退出音乐桥，请右键点击系统托盘里的音乐桥图标，选择「退出 DJ Music Bridge」。',
-    '退出时，音乐桥会停止网关并还原 hosts 文件。',
+    '更换曲库时，在首页选中 DJ 软件，点「编辑曲库」。切换账号时，打开「音乐账号」。',
+    isMac ? '要退出串流桥，请右键点按程序坞里的串流桥图标，选择「退出」，或在串流桥中按 Command + Q。'
+      : '要退出串流桥，请右键点击系统托盘里的串流桥图标，选择「退出 DJ 串流桥」。',
+    '退出时，串流桥会停止网关并还原 hosts 文件。',
     '',
     '遇到问题时，可以点面板右上角的「导出日志到桌面」。',
-    '如果音乐桥异常退出或无法启动，请双击同一文件夹里的「紧急还原系统网络.' + (isMac ? 'command' : 'bat') + '」还原网络设置。',
+    '如果串流桥异常退出或无法启动，请双击同一文件夹里的「紧急还原系统网络.' + (isMac ? 'command' : 'bat') + '」还原网络设置。',
     '建议先关闭其他代理软件，以免影响曲库连接。如需同时使用，请参阅项目首页的代理设置说明。',
     'https://github.com/OpenDeckDJ/dj-stream-bridge',
     '',
@@ -393,10 +396,10 @@ function compileWinResourceSyso(buildDir, goArch = 'amd64') {
     versionInfo: {
       version: pkg.version,
       companyName: 'OpenDeck',
-      fileDescription: 'DJ Music Bridge',
-      internalName: 'DJ Music Bridge',
-      originalFilename: 'DJ Music Bridge.exe',
-      productName: 'DJ Music Bridge',
+      fileDescription: 'DJ Streaming Bridge',
+      internalName: 'DJ Streaming Bridge',
+      originalFilename: 'DJ Streaming Bridge.exe',
+      productName: 'DJ Streaming Bridge',
     },
   });
   console.log(`已生成 Go 兼容 Windows 应用图标与版本资源（${sysoName}）`);
@@ -405,7 +408,7 @@ function compileWinResourceSyso(buildDir, goArch = 'amd64') {
 
 function buildMacBundle() {
   const standaloneNode = ensureMacStandaloneNode();
-  const appBundle = path.join(stageDir, 'DJ Music Bridge.app');
+  const appBundle = path.join(stageDir, 'DJ Streaming Bridge.app');
   const contents = path.join(appBundle, 'Contents');
   const macOSDir = path.join(contents, 'MacOS');
   const resourcesDir = path.join(contents, 'Resources');
@@ -416,18 +419,20 @@ function buildMacBundle() {
   fs.mkdirSync(resourcesDir, {recursive: true});
   fs.mkdirSync(runtimeDir, {recursive: true});
 
-  // 1. Info.plist & AppIcon.icns
+  // 1. Info.plist, AppIcon.icns & MenuBarIcon.png
   const plist = fs.readFileSync(path.join(root, 'native', 'launcher', 'macos', 'Info.plist.in'), 'utf8')
     .replaceAll('@VERSION@', pkg.version);
   fs.writeFileSync(path.join(contents, 'Info.plist'), plist);
   writeIcons({icnsPath: path.join(resourcesDir, 'AppIcon.icns')});
+  const menuBarAsset = path.join(root, 'native', 'launcher', 'assets', 'icon-128.png');
+  if (fs.existsSync(menuBarAsset)) copyFile(menuBarAsset, path.join(resourcesDir, 'MenuBarIcon.png'));
 
   // 2. Compile native Cocoa menu bar + Dock launcher binary
   run('clang', [
     '-fobjc-arc', '-mmacosx-version-min=12.0', '-O2', '-Wall', '-Wextra', '-Wno-unused-parameter',
     '-framework', 'Cocoa',
     path.join(root, 'native', 'launcher', 'macos', 'main.m'),
-    '-o', path.join(macOSDir, 'DJ Music Bridge'),
+    '-o', path.join(macOSDir, 'DJ Streaming Bridge'),
   ]);
 
   // 3. Embed standalone official Node 22 binary & app runtime
@@ -479,7 +484,7 @@ function buildWinBundle() {
     compileWinResourceSyso(launcherBuild, goArch);
 
     // 4. Build single-file GUI Win32 exe with embedded payload.zip
-    const exeOut = path.join(stageDir, 'DJ Music Bridge.exe');
+    const exeOut = path.join(stageDir, 'DJ Streaming Bridge.exe');
     const goBuildArgs = [
       'build',
       '-tags', 'embedpayload',

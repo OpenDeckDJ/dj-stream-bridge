@@ -2,8 +2,8 @@
 
 const tabs = [['home', '首页'], ['playlists', '歌单排序'], ['accounts', '音乐账号'], ['settings', '设置与帮助']];
 const steps = ['选择软件', '选择曲库', '完成连接', '试播歌曲'];
-const connectionNotice = '音乐桥会临时修改以下域名在本机的 hosts 记录，并监听 443 端口。系统可能会要求管理员授权。停止网关或退出音乐桥后，hosts 会恢复原状。';
-const backgroundTip = '可以关闭这个页面。使用曲库时，请让音乐桥在后台运行。';
+const connectionNotice = '串流桥会临时修改以下域名在本机的 hosts 记录，并监听 443 端口。系统可能会要求管理员授权。停止网关或退出串流桥后，hosts 会恢复原状。';
+const backgroundTip = '可以关闭这个页面。使用曲库时，请让串流桥在后台运行。';
 const PLAYLIST_MODES = [
   ['original', '保持平台原顺序（收到什么排什么）'],
   ['name_asc', '按歌单名称 A → Z（拼音升序）'],
@@ -214,7 +214,7 @@ function stopQr() {
   state.qrCleanup = null;
 }
 
-function showExited(heading = 'DJ 音乐桥已关闭', detail = '后台服务已停止，系统网络设置已恢复。现在可以关闭这个页面；下次使用时重新打开 DJ Music Bridge 即可。') {
+function showExited(heading = 'DJ 串流桥已关闭', detail = '后台服务已停止，系统网络设置已恢复。现在可以关闭这个页面；下次使用时重新打开 DJ Streaming Bridge 即可。') {
   if (state.exited) return;
   state.exited = true;
   stopQr();
@@ -226,7 +226,7 @@ function showExited(heading = 'DJ 音乐桥已关闭', detail = '后台服务已
   nav.replaceChildren();
   const exportBtn = document.querySelector('#export-logs');
   if (exportBtn) exportBtn.disabled = true;
-  document.title = 'DJ 音乐桥 · 已关闭';
+  document.title = 'DJ 串流桥 · 已关闭';
   view.replaceChildren(el('section', {class: 'card'}, [
     title(heading),
     muted(detail),
@@ -273,7 +273,7 @@ async function run(message, task) {
     await task();
   } catch (error) {
     const text = error instanceof TypeError && /network|fetch|load failed/i.test(error.message)
-      ? '连不上音乐桥。请确认音乐桥正在运行，再从菜单里选择「打开控制面板」。' : error.message;
+      ? '连不上串流桥。请确认串流桥正在运行，再从菜单里选择「打开控制面板」。' : error.message;
     if (!view.childElementCount) {
       view.append(el('section', {class: 'card'}, [title('面板加载失败'), muted(text),
         actions(button('重新加载', () => location.reload(), 'primary', 'rescan'))]));
@@ -305,7 +305,7 @@ async function autoStart(retry = false) {
   try {
     let result = await start();
     if (result.confirmationDomains) {
-      const allow = window.confirm('允许音乐桥以后自动连接曲库吗？\n\n'
+      const allow = window.confirm('允许串流桥以后自动连接曲库吗？\n\n'
         + connectionNotice + '\n\n' + result.confirmationDomains.join('、'));
       if (!allow) {
         state.autoDeclined = true;
@@ -441,7 +441,7 @@ function nextTask(client) {
   };
   if (state.scan.catalogRunning === false) return {
     kind: 'rescan', label: '服务未启动', heading: '曲库服务未启动',
-    text: '请重启音乐桥。如果同时开了多个音乐桥，请先全部退出。仍有问题时，点右上角的「导出日志到桌面」。', cta: '重新检查',
+    text: '请重启串流桥。如果同时开了多个串流桥，请先全部退出。仍有问题时，点右上角的「导出日志到桌面」。', cta: '重新检查',
   };
   if (!slots.length) return {
     kind: 'library', label: '未连接曲库', heading: '为 ' + client.displayName + ' 选择曲库',
@@ -484,7 +484,7 @@ function nextTask(client) {
   } else if (!state.plan.certTrusted) {
     return {
       kind: 'cert', label: '需要授权', heading: '允许 ' + client.displayName + ' 连接本机曲库',
-      text: '使用这个入口需要在本机安装并信任音乐桥的根证书。系统可能会要求管理员授权。以后可以在「设置与帮助 → 还原与卸载」中移除证书。',
+      text: '使用这个入口需要在本机安装并信任串流桥的根证书。系统可能会要求管理员授权。以后可以在「设置与帮助 → 还原与卸载」中移除证书。',
       cta: '安装并验证证书',
     };
   } else if (state.gateway.external) {
@@ -498,7 +498,7 @@ function nextTask(client) {
       kind: state.startError ? 'retry' : 'start',
       label: state.startError ? '连接失败' : refresh ? '需要刷新' : '等待连接',
       heading: state.startError ? '曲库连接失败' : refresh ? '曲库已更改，请刷新连接' : '连接在线曲库',
-      text: state.startError || '音乐桥会临时修改本机的 hosts 文件，并监听 443 端口。停止网关或退出音乐桥后，hosts 会恢复原状。',
+      text: state.startError || '串流桥会临时修改本机的 hosts 文件，并监听 443 端口。停止网关或退出串流桥后，hosts 会恢复原状。',
       cta: state.startError ? '重新连接' : refresh ? '刷新连接' : '连接曲库',
     };
   }
@@ -998,7 +998,7 @@ function chooseLibraries(client) {
 }
 
 function pluginManager() {
-  if (!state.data.pluginsDir) return muted('找不到插件目录，请检查音乐桥是否安装完整。');
+  if (!state.data.pluginsDir) return muted('找不到插件目录，请检查串流桥是否安装完整。');
   const input = el('input', {type: 'file', accept: '.js,text/javascript,application/javascript', multiple: true, hidden: true});
   async function upload(fileList) {
     const files = [...fileList];
@@ -1021,7 +1021,7 @@ function pluginManager() {
       const nativeSetup = ['wizard', 'edit'].includes(state.tab) && isNative(currentClient());
       await sync({start: !nativeSetup});
       paint();
-      notice(needRestart ? 'warn' : 'good', summary + (needRestart ? '。请重启音乐桥，让新插件生效。' : '。'));
+      notice(needRestart ? 'warn' : 'good', summary + (needRestart ? '。请重启串流桥，让新插件生效。' : '。'));
     });
   }
   input.onchange = async () => {
@@ -1791,7 +1791,7 @@ function gatewayOptions() {
     state.startError = '';
     await sync();
     paint();
-    notice('good', '网关已停止。重启音乐桥之前，网关不会自动启动。');
+    notice('good', '网关已停止。重启串流桥之前，网关不会自动启动。');
   }, 'danger'));
   const gwStatusText = gatewayOn() ? (state.refreshNeeded || gw.needsRefresh ? '需刷新连接' : '运行中')
     : gw.external ? '端口被占用' : gw.needsGateway ? '未启动' : '未使用';
@@ -1834,7 +1834,7 @@ function gatewayOptions() {
         el('strong', {}, ['曲库网关（443）']),
         pill(gwStatusTone, gwStatusText),
       ]),
-      muted('在本机 443 端口把 TIDAL / SoundCloud 入口流量转接到本机曲库，供 Serato、rekordbox、djay 使用（会临时托管对应域名的 hosts，停止网关或退出音乐桥后自动还原）。'),
+      muted('在本机 443 端口把 TIDAL / SoundCloud 入口流量转接到本机曲库，供 Serato、rekordbox、djay 使用（会临时托管对应域名的 hosts，停止网关或退出串流桥后自动还原）。'),
     ]),
     helperCard,
     gw.needsGateway ? el('div', {class: 'service-item'}, [
@@ -1915,19 +1915,19 @@ function maintenanceOptions() {
         ? (state.helper?.installed ? '根证书、VirtualDJ 插件和 macOS 免密助手' : '根证书和 VirtualDJ 插件')
         : '根证书';
       const warning = uninstall
-        ? '注意：这不是普通关闭按钮，仅在准备卸载时使用。\n\n继续后会还原网络设置，并移除音乐桥安装的' + components + '（音乐账号和其他用户数据会保留），随后退出音乐桥。要继续吗？'
-        : '注意：这不是普通关闭按钮！日常关闭请直接右键系统托盘（或菜单栏）选「退出」。\n\n仅在遇到连接异常需要重新部署，或版本升级后需要重建证书时使用。继续后会还原网络设置、移除旧' + components + '并退出音乐桥（音乐账号和插件会保留）。要继续吗？';
+        ? '注意：这不是普通关闭按钮，仅在准备卸载时使用。\n\n继续后会还原网络设置，并移除串流桥安装的' + components + '（音乐账号和其他用户数据会保留），随后退出串流桥。要继续吗？'
+        : '注意：这不是普通关闭按钮！日常关闭请直接右键系统托盘（或菜单栏）选「退出」。\n\n仅在遇到连接异常需要重新部署，或版本升级后需要重建证书时使用。继续后会还原网络设置、移除旧' + components + '并退出串流桥（音乐账号和插件会保留）。要继续吗？';
       if (!window.confirm(warning)) return;
       const result = await (uninstall ? post('maintenance/uninstall', {removeUserData: false}) : post('recovery/restore'));
       const failed = result.ok === false || result.report?.failed?.length || result.report?.conflicts?.length;
       showExited(
-        failed ? '有些设置未能还原' : '已还原系统设置，DJ 音乐桥已关闭',
-        failed ? '请运行安装包里的「紧急还原系统网络」工具检查网络设置。' : '后台服务与托盘图标正在退出，可以关闭这个页面。重新打开音乐桥即可重新部署。',
+        failed ? '有些设置未能还原' : '已还原系统设置，DJ 串流桥已关闭',
+        failed ? '请运行安装包里的「紧急还原系统网络」工具检查网络设置。' : '后台服务与托盘图标正在退出，可以关闭这个页面。重新打开串流桥即可重新部署。',
       );
     }, 'danger');
   }
   const redeploy = action('重置证书并原地重新部署', async () => {
-    if (!window.confirm('将清除本机旧证书并立即重新生成、安装证书并重连网关，无需退出音乐桥。音乐账号与插件会保留。确定继续吗？')) return;
+    if (!window.confirm('将清除本机旧证书并立即重新生成、安装证书并重连网关，无需退出串流桥。音乐账号与插件会保留。确定继续吗？')) return;
     const result = await post('maintenance/redeploy');
     state.upgradeNotice = result.upgradeNotice || {required: false};
     state.refreshNeeded = false;
@@ -1937,7 +1937,7 @@ function maintenanceOptions() {
     notice('good', '已重置证书并重新部署。如果 DJ 软件正开着，重启一次 DJ 软件即可生效。');
   }, '', 'rescan', '正在重置并重新部署，请留意系统授权提示…');
   return [
-    muted('日常关闭音乐桥请右键点击系统托盘图标（macOS 请从菜单栏或程序坞）选择「退出」，不要点下面的按钮。'),
+    muted('日常关闭串流桥请右键点击系统托盘图标（macOS 请从菜单栏或程序坞）选择「退出」，不要点下面的按钮。'),
     muted('仅在遇到异常需要重新部署、从旧版本升级需要重建证书，或准备卸载时使用；您的音乐账号与曲库插件都会保留。'),
     actions(redeploy, restore(false), restore(true)),
   ];
@@ -1980,7 +1980,7 @@ function renderSettings() {
 }
 
 async function main() {
-  openWelcomeSplash('正在启动 DJ 音乐桥…');
+  openWelcomeSplash('正在启动 DJ 串流桥…');
   let keepSplashForExit = false;
   try {
     const boot = await api('/panel/v1/bootstrap');

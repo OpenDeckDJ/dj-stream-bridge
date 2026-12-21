@@ -7,7 +7,7 @@
 ## 1. 仓库分层与目录结构
 
 <p align="center">
-  <img src="assets/architecture.svg" alt="DJ Music Bridge 三层解耦架构图" width="100%" />
+  <img src="assets/architecture.svg" alt="DJ Streaming Bridge 三层解耦架构图" width="100%" />
 </p>
 
 仓库按「**可独立公开的通用插件宿主**」与「**完整版桥接扩展**」清晰分层，目录边界即发布边界：
@@ -161,7 +161,7 @@ npm test                                   # 运行全部 test/host + test/bridg
 公开宿主采用 [MPL-2.0](../LICENSE)，独立曲库插件另行分发。成品使用单独进程运行 FFmpeg 和 FFprobe。工具由 FFmpeg 8.1.4 和 LAME 3.100 构建，完整配置与许可见包内的 `THIRD-PARTY-NOTICES.txt` 和 `licenses/`。
 
 1. 在已提交、干净的 Git 工作区打包。macOS 使用 Xcode 命令行工具。Windows x64 使用 MSYS2 UCRT64，按 [CI 工作流](../.github/workflows/catalog-router.yml) 安装 GCC 和构建工具，在 UCRT64 中先执行 `bash scripts/build-media.sh win32-x64`。两端还需 Node.js 22.13+、Go、CMake 和原生插件所需的 C++ 工具链。
-2. 运行 `npm run package:release`。首次构建会下载并校验源码，打包时用内置 Node.js、FFmpeg 和 FFprobe 实测 MP3、FLAC、AAC 和 HLS。将 `dist/` 中的应用 ZIP（`DJ-Music-Bridge-v<版本>-<日期>-<系统>-<架构>.zip`）与同一提交的 `DJ-Music-Bridge-v<版本>-<日期>-<提交号>-sources.tar.gz` 一起提供下载。
+2. 运行 `npm run package:release`。首次构建会下载并校验源码，打包时用内置 Node.js、FFmpeg 和 FFprobe 实测 MP3、FLAC、AAC 和 HLS。将 `dist/` 中的应用 ZIP（`DJ-Streaming-Bridge-v<版本>-<日期>-<系统>-<架构>.zip`）与同一提交的 `DJ-Streaming-Bridge-v<版本>-<日期>-<提交号>-sources.tar.gz` 一起提供下载。
 3. 重建媒体工具时，解压源码包，在目录内运行 `bash scripts/build-media.sh`。原始归档位于 `.cache/media/sources/`。如需修改或重新链接，可在脚本解压后应用补丁，调整编译或链接参数再构建。用 `.cache/media/<平台>-<架构>/` 内的工具替换同目录下与 Node.js 并列的可执行文件。修改 macOS 应用后需重新签名。
 
 ---

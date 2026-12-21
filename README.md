@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="docs/assets/hero-banner.svg" alt="DJ Music Bridge Banner" width="100%" />
+<img src="docs/assets/hero-banner.svg" alt="DJ Streaming Bridge Banner" width="100%" />
 
-# DJ Music Bridge
+# DJ 串流桥（DJ Streaming Bridge）
 
 **在 djay Pro / Serato DJ Pro / rekordbox / VirtualDJ 中，无缝接入可插拔的自有在线曲库**
 
@@ -19,7 +19,7 @@
 
 ## 这是什么？
 
-**DJ Music Bridge** 是一个本机运行的 DJ 曲库桥接工具与图形控制面板：
+**DJ 串流桥（DJ Streaming Bridge）** 是一个本机运行的 DJ 曲库桥接工具与图形控制面板：
 
 - **沿用你熟悉的 DJ 软件界面**：搜索、歌单、波形、Hot Cue、卡座播放全部留在原版软件中，无需改变打碟习惯。
 - **插件化曲库**：本仓库只提供纯净通用桥接宿主，拿到任意单文件曲库插件放入 `plugins/` 文件夹即可自动识别使用。
@@ -39,19 +39,19 @@
 > **成品包内置 Node.js、FFmpeg 和 FFprobe**（源码运行需 [Node.js 22+](https://nodejs.org/)，零 `npm install`）。
 
 1. **下载并启动**：
-   - **macOS**：解压 `DJ-Music-Bridge-macOS-arm64.zip`，将 **`DJ Music Bridge.app`** 拖入「应用程序」并双击运行（首次若提示未验证开发者，右键 →「打开」）。
-   - **Windows**：解压 `DJ-Music-Bridge-Windows-x64.zip`，直接双击单文件 **`DJ Music Bridge.exe`** 运行（在右下角系统托盘驻留）。
+   - **macOS**：解压 `DJ-Streaming-Bridge-v<版本>-<日期>-macOS-arm64.zip`，将 **`DJ Streaming Bridge.app`** 拖入「应用程序」并双击运行（首次若提示未验证开发者，右键 →「打开」）。
+   - **Windows**：解压 `DJ-Streaming-Bridge-v<版本>-<日期>-Windows-x64.zip`，直接双击单文件 **`DJ Streaming Bridge.exe`** 运行（在右下角系统托盘驻留）。
 2. **选软件、选曲库**。面板会列出本机的 DJ 软件。先选一款，再点常用的音乐平台。如果没有可选曲库，把可信的 `.js` 曲库插件拖进页面。
-3. **点「保存并继续」**，按提示登录音乐平台。需要授权时，请先核对要修改的设置。到了「试播歌曲」这一步，就可以回到 DJ 软件里搜歌。可以关闭面板，记得让音乐桥在后台运行。
-4. **退出或排查问题**，右键点 macOS Dock 图标选「退出」，或右键点 Windows 托盘图标选「退出 DJ Music Bridge」。遇到问题可先点面板右上角「导出日志到桌面」。
+3. **点「保存并继续」**，按提示登录音乐平台。需要授权时，请先核对要修改的设置。到了「试播歌曲」这一步，就可以回到 DJ 软件里搜歌。可以关闭面板，记得让串流桥在后台运行。
+4. **退出或排查问题**，右键点 macOS Dock 图标选「退出」，或右键点 Windows 托盘图标选「退出 DJ 串流桥」。遇到问题可先点面板右上角「导出日志到桌面」。
 
 ### 必须同时开代理怎么办？
 
 建议先关代理。必须同时开时，可照教程修改，或把**系统、代理软件名和本段说明**发给 AI，问它怎么改。请勿发送订阅链接、密钥或账号信息。
 
 1. 在代理软件的「绕过代理 / 例外」里加入 `localhost`、`127.0.0.1`、`::1` 和下方用到的域名。只用 VirtualDJ 原生插件时，加前三项即可。
-2. 开了 TUN 或增强模式，优先把 DJ 软件和 DJ Music Bridge 加入「绕过应用」。如果代理接管 DNS，开启「读取系统 hosts」，让下方域名跳过 Fake IP 和远程解析。单设 `DIRECT` 仍可能拿到虚拟地址。
-3. 保存并重载代理配置，重启音乐桥。等首页显示「可以试播」后，打开 DJ 软件试播。仍有问题时，先关掉 TUN 再试。
+2. 开了 TUN 或增强模式，优先把 DJ 软件和 DJ Streaming Bridge 加入「绕过应用」。如果代理接管 DNS，开启「读取系统 hosts」，让下方域名跳过 Fake IP 和远程解析。单设 `DIRECT` 仍可能拿到虚拟地址。
+3. 保存并重载代理配置，重启串流桥。等首页显示「生效中」后，打开 DJ 软件试播。仍有问题时，先关掉 TUN 再试。
 
 <details>
 <summary>展开查看域名，按已绑定的槽位添加</summary>
@@ -102,7 +102,7 @@
 
 「设置与帮助 → 播放音质」可选无损优先、极高或标准，保存后从下一首歌生效。管理插件、检查本机连接、清理缓存和还原系统设置也在「设置与帮助」里。
 
-每次装歌时，音乐桥会检查实际返回的格式、码率和采样率。比如点了 320 kbps，曲库实际给了 128 kbps，默认会按 128 kbps 处理。要播放低于 320 kbps 的有损音源，请选择「标准」或勾选允许低码率。设置对所有曲库生效。
+每次装歌时，串流桥会检查实际返回的格式、码率和采样率。比如点了 320 kbps，曲库实际给了 128 kbps，默认会按 128 kbps 处理。要播放低于 320 kbps 的有损音源，请选择「标准」或勾选允许低码率。设置对所有曲库生效。
 
 djay 的 SoundCloud 入口可以直接播放 44.1 kHz MP3。遇到兼容的 AAC-LC M4A，djay 和 Serato 的 SoundCloud 入口会保留音频帧，重新封装成 HLS。HE-AAC 转 AAC-LC、MP3 重采样和 FLAC 转 AAC 使用包内的媒体工具。
 
@@ -110,8 +110,8 @@ djay 的 SoundCloud 入口可以直接播放 44.1 kHz MP3。遇到兼容的 AAC-
 
 ## 常见问题与安全退出
 
-- **如何恢复系统设置？** 打开「设置与帮助 → 本机连接」，点「停止网关并还原 hosts」或退出应用（菜单栏/托盘「退出 DJ Music Bridge」）即可自动还原；即使应用异常崩溃，也可双击同目录的独立紧急脚本 `紧急还原系统网络.command`（macOS）/ `紧急还原系统网络.bat`（Windows）一键恢复系统网络。
-- **音乐桥会修改系统代理吗？** 音乐桥保留原有代理设置。同时运行时，请按上面的代理教程设置例外。
+- **如何恢复系统设置？** 打开「设置与帮助 → 本机连接」，点「停止网关并还原 hosts」或退出应用（菜单栏/托盘「退出 DJ 串流桥」）即可自动还原；即使应用异常崩溃，也可双击同目录的独立紧急脚本 `紧急还原系统网络.command`（macOS）/ `紧急还原系统网络.bat`（Windows）一键恢复系统网络。
+- **串流桥会修改系统代理吗？** 串流桥保留原有代理设置。同时运行时，请按上面的代理教程设置例外。
 - **为什么没有自带任何音乐平台插件？** 本仓库只维护纯净通用的桥接核心与控制面板，插件需由用户自行放入 `plugins/` 目录加载。
 
 ---
@@ -126,10 +126,10 @@ djay 的 SoundCloud 入口可以直接播放 44.1 kHz MP3。遇到兼容的 AAC-
 
 ## 许可证
 
-DJ Music Bridge 公开宿主的自有源码采用 [MPL-2.0](LICENSE)。以下声明适用于这些源文件（Exhibit A）。
+DJ Streaming Bridge 公开宿主的自有源码采用 [MPL-2.0](LICENSE)。以下声明适用于这些源文件（Exhibit A）。
 
 > This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 曲库插件如由开发者独立编写、以单独文件提供，且未包含受 MPL 保护的宿主代码，可另行授权。公开仓库和官方核心包均不包含私有插件。
 
-第三方组件保留各自的许可条款。官方核心包中的 `ffmpeg` 和 `ffprobe` 是独立运行的 [FFmpeg](https://ffmpeg.org/legal.html) 工具（LGPL 2.1+），MP3 编码使用 [LAME](https://lame.sourceforge.io/)（LGPL）。许可声明和全文见包内的 `THIRD-PARTY-NOTICES.txt` 和 `licenses/`。请将同版的 `DJ-Music-Bridge-<提交号>-sources.tar.gz` 与成品 ZIP 一起下载，其中包含宿主、媒体组件源码和构建脚本。
+第三方组件保留各自的许可条款。官方核心包中的 `ffmpeg` 和 `ffprobe` 是独立运行的 [FFmpeg](https://ffmpeg.org/legal.html) 工具（LGPL 2.1+），MP3 编码使用 [LAME](https://lame.sourceforge.io/)（LGPL）。许可声明和全文见包内的 `THIRD-PARTY-NOTICES.txt` 和 `licenses/`。请将同版的 `DJ-Streaming-Bridge-v<版本>-<日期>-<提交号>-sources.tar.gz` 与成品 ZIP 一起下载，其中包含宿主、媒体组件源码和构建脚本。

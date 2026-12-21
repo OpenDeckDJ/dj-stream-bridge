@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="docs/assets/hero-banner.svg" alt="DJ Music Bridge Banner" width="100%" />
+<img src="docs/assets/hero-banner.svg" alt="DJ Streaming Bridge Banner" width="100%" />
 
-# DJ Music Bridge
+# DJ Streaming Bridge
 
 **Connect djay Pro, Serato DJ Pro, rekordbox, and VirtualDJ to pluggable online music libraries — cleanly and natively.**
 
@@ -17,9 +17,9 @@
 
 ---
 
-## What Is DJ Music Bridge?
+## What Is DJ Streaming Bridge?
 
-**DJ Music Bridge** is a local bridge and visual control panel that lets your favorite DJ software browse and play pluggable music libraries inside its native interface:
+**DJ Streaming Bridge** is a local bridge and visual control panel that lets your favorite DJ software browse and play pluggable music libraries inside its native interface:
 
 - **Native DJ Workflow**: Keep your familiar search bar, playlists, waveforms, Hot Cues, and deck controls.
 - **Pluggable by Design**: This repository ships only the neutral open-core host — drop any single-file library plugin into `plugins/` and it appears automatically.
@@ -39,18 +39,18 @@
 > **Release bundles include Node.js, FFmpeg and FFprobe** — running directly from source requires [Node.js 22+](https://nodejs.org/) with zero `npm install`.
 
 1. **Download & Launch**:
-   - **macOS**: Extract `DJ-Music-Bridge-macOS-arm64.zip`, drag **`DJ Music Bridge.app`** to Applications, and double-click to launch (first run on unsigned build: right-click → **Open**).
-   - **Windows**: Extract `DJ-Music-Bridge-Windows-x64.zip` and double-click the single-file **`DJ Music Bridge.exe`** (lives cleanly in the system tray).
+   - **macOS**: Extract `DJ-Streaming-Bridge-v<version>-<date>-macOS-arm64.zip`, drag **`DJ Streaming Bridge.app`** to Applications, and double-click to launch (first run on unsigned build: right-click → **Open**).
+   - **Windows**: Extract `DJ-Streaming-Bridge-v<version>-<date>-Windows-x64.zip` and double-click the single-file **`DJ Streaming Bridge.exe`** (lives cleanly in the system tray).
 2. **Pick a DJ app and a library.** Choose one of the detected apps, then choose your music platform. If the list is empty, drag a trusted `.js` library plugin into the panel.
 3. **Select Save and continue** (保存并继续). Sign in to the selected platform if prompted. Review any system changes before approving them. When the guide reaches the playback step, leave the bridge running and return to your DJ app.
-4. **To quit**, right-click the macOS Dock icon and select **Quit**, or right-click the Windows tray icon and select **Quit DJ Music Bridge**. For troubleshooting, use **Export logs to desktop** at the top right of the panel before quitting.
+4. **To quit**, right-click the macOS Dock icon and select **Quit**, or right-click the Windows tray icon and select **Quit DJ Streaming Bridge**. For troubleshooting, use **Export logs to desktop** at the top right of the panel before quitting.
 
 ### Using a proxy at the same time
 
 We recommend turning your proxy off. If you need both, follow these steps or give an AI assistant your **OS, proxy app name and these instructions** and ask for the exact settings. Keep subscription links, keys and account details private.
 
 1. Add `localhost`, `127.0.0.1`, `::1` and the domains for your active slots below to the proxy bypass list. The native VirtualDJ plugin only needs the first three entries.
-2. In TUN mode, exclude your DJ app and DJ Music Bridge from the tunnel if supported. If the proxy handles DNS, enable system `hosts` lookup and exclude the listed domains from Fake IP and remote resolution. A `DIRECT` rule can still return a virtual address.
+2. In TUN mode, exclude your DJ app and DJ Streaming Bridge from the tunnel if supported. If the proxy handles DNS, enable system `hosts` lookup and exclude the listed domains from Fake IP and remote resolution. A `DIRECT` rule can still return a virtual address.
 3. Save and reload the proxy configuration. Restart the bridge, wait for it to start, then reopen the DJ app and play a track. If the issue persists, try again with TUN off.
 
 <details>
@@ -126,10 +126,10 @@ Looking for the 3-layer system architecture, plugin authoring contract, local HT
 
 ## License
 
-The following [MPL-2.0](LICENSE) Exhibit A notice applies to the project's own source files for the public DJ Music Bridge host.
+The following [MPL-2.0](LICENSE) Exhibit A notice applies to the project's own source files for the public DJ Streaming Bridge host.
 
 > This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 Independently developed library plugins in separate files may use their own licenses if they contain no MPL-covered code from the host. The public repository and official core packages exclude private plugins.
 
-Third-party components retain their own licenses. Official core packages run the [FFmpeg](https://ffmpeg.org/legal.html) tools `ffmpeg` and `ffprobe` as separate programs under LGPL 2.1+ and use [LAME](https://lame.sourceforge.io/) (LGPL) for MP3 encoding. See `THIRD-PARTY-NOTICES.txt` and `licenses/` in the package for notices and license texts. Download the matching `DJ-Music-Bridge-<commit>-sources.tar.gz` alongside the application ZIP for the host, media sources and build scripts.
+Third-party components retain their own licenses. Official core packages run the [FFmpeg](https://ffmpeg.org/legal.html) tools `ffmpeg` and `ffprobe` as separate programs under LGPL 2.1+ and use [LAME](https://lame.sourceforge.io/) (LGPL) for MP3 encoding. See `THIRD-PARTY-NOTICES.txt` and `licenses/` in the package for notices and license texts. Download the matching `DJ-Streaming-Bridge-v<version>-<date>-<commit>-sources.tar.gz` alongside the application ZIP for the host, media sources and build scripts.

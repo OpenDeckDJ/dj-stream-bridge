@@ -7,7 +7,7 @@
 ## 1. Repository Layout & Layer Boundaries
 
 <p align="center">
-  <img src="assets/architecture.svg" alt="DJ Music Bridge Three-Layer Architecture" width="100%" />
+  <img src="assets/architecture.svg" alt="DJ Streaming Bridge Three-Layer Architecture" width="100%" />
 </p>
 
 The repository separates the **open-core neutral plugin host** from the **full streaming bridge extension**, so directory boundaries directly match distribution boundaries:
@@ -157,7 +157,7 @@ npm test                                   # Run all test/host + test/bridge sui
 The public host uses [MPL-2.0](../LICENSE). Independent catalog plugins are distributed separately. The host runs FFmpeg and FFprobe in separate processes. The binaries are built from FFmpeg 8.1.4 and LAME 3.100. See the bundled `THIRD-PARTY-NOTICES.txt` and `licenses/` for terms and build options.
 
 1. Package from a clean Git checkout with all changes committed. Use Xcode Command Line Tools on macOS. On Windows x64, install the MSYS2 UCRT64 packages listed in [CI](../.github/workflows/catalog-router.yml) and run `bash scripts/build-media.sh win32-x64` in UCRT64 first. Both platforms require Node.js 22.13+, Go, CMake and the native plugin's C++ toolchain.
-2. Run `npm run package:release`. The initial media build downloads and verifies the source archives. Packaging tests MP3, FLAC, AAC and HLS using the staged Node.js, FFmpeg and FFprobe. Distribute the application ZIP (`DJ-Music-Bridge-v<version>-<date>-<os>-<arch>.zip`) and the matching `DJ-Music-Bridge-v<version>-<date>-<commit>-sources.tar.gz` together from `dist/`.
+2. Run `npm run package:release`. The initial media build downloads and verifies the source archives. Packaging tests MP3, FLAC, AAC and HLS using the staged Node.js, FFmpeg and FFprobe. Distribute the application ZIP (`DJ-Streaming-Bridge-v<version>-<date>-<os>-<arch>.zip`) and the matching `DJ-Streaming-Bridge-v<version>-<date>-<commit>-sources.tar.gz` together from `dist/`.
 3. To rebuild the media tools, extract the source bundle and run `bash scripts/build-media.sh` at its root. Original archives are included under `.cache/media/sources/`. To modify or relink the tools, apply patches after the extraction step in the script, adjust the build or linker options and rebuild. Copy the tools from `.cache/media/<platform>-<arch>/` alongside Node.js in the application runtime. Re-sign a modified macOS app.
 
 ---

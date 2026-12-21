@@ -260,7 +260,7 @@ function createPanelServer(options = {}) {
       plugin, pluginState,
       certTrusted, certFingerprint: lastCert?.fingerprint || null, signedInCount,
       nextStep: next ? next.id : 'done',
-      reason: certStatus === 'skipped' ? skipReason : certTrusted ? '系统已信任音乐桥的根证书。' : null,
+      reason: certStatus === 'skipped' ? skipReason : certTrusted ? '系统已信任串流桥的根证书。' : null,
       steps,
     };
   }
@@ -282,7 +282,7 @@ function createPanelServer(options = {}) {
       ? {id: 'entry', status: 'skipped', reason: '所选曲库无需使用网关。'}
       : state?.running
         ? {id: 'entry', status: 'pass'}
-        : {id: 'entry', status: 'pending', reason: '启动网关后，音乐桥才会监听 443 端口。'};
+        : {id: 'entry', status: 'pending', reason: '启动网关后，串流桥才会监听 443 端口。'};
     lastHealth = {
       ...lastHealth,
       checkedAt: new Date().toISOString(),
@@ -413,7 +413,7 @@ function createPanelServer(options = {}) {
     if (site === 'cross-site') return {status: 403, code: 'BAD_ORIGIN', message: '已拒绝跨站请求'};
     const sid = parseCookies(req.headers.cookie).panel_session;
     const session = sid && sessions.has(sid) ? {sid, ...sessions.get(sid)} : null;
-    if (!session) return {status: 401, code: 'NO_SESSION', message: '连接已失效，请从音乐桥菜单重新打开控制面板。'};
+    if (!session) return {status: 401, code: 'NO_SESSION', message: '连接已失效，请从串流桥菜单重新打开控制面板。'};
     if (!write) return {session};
     if (req.headers.origin !== 'http://' + expectedHost() || site !== 'same-origin') return {status: 403, code: 'BAD_ORIGIN', message: '来源校验失败'};
     if (req.headers['x-panel-csrf'] !== session.csrf) return {status: 403, code: 'BAD_CSRF', message: '请求验证失败，请刷新页面后重试。'};
@@ -899,7 +899,7 @@ function createPanelServer(options = {}) {
         recordPanel(res);
         return ok(res, result);
       } catch (error) {
-        const message = ['EACCES', 'EPERM'].includes(error.code) ? '请允许 DJ Music Bridge 写入桌面后重试'
+        const message = ['EACCES', 'EPERM'].includes(error.code) ? '请允许 DJ Streaming Bridge 写入桌面后重试'
           : error.code === 'ENOSPC' ? '磁盘空间不足，请清理空间后重试'
           : '无法保存程序日志，请确认桌面目录存在且可写后重试';
         return fail(res, 500, 'DESKTOP_WRITE_FAILED', message, true, error);
@@ -974,7 +974,7 @@ function createPanelServer(options = {}) {
     if (req.headers.host !== expectedHost() && boundPort) return fail(res, 403, 'BAD_HOST', '仅允许本机面板地址');
     if (req.method === 'GET' && url.pathname === '/' && url.searchParams.has('token')) {
       const token = url.searchParams.get('token');
-      if (!launchTokens.has(token) || sessions.has('used:' + token)) return fail(res, 401, 'BAD_TOKEN', '链接已失效，请从音乐桥菜单重新打开控制面板。');
+      if (!launchTokens.has(token) || sessions.has('used:' + token)) return fail(res, 401, 'BAD_TOKEN', '链接已失效，请从串流桥菜单重新打开控制面板。');
       launchTokens.delete(token);
       sessions.set('used:' + token, true);
       const sid = randomBytes(32).toString('base64url'), csrf = randomBytes(32).toString('base64url');

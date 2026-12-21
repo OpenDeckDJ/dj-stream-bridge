@@ -36,7 +36,12 @@ static NSString *gResolveStateDir(void) {
 
   NSArray<NSString *> *paths = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES);
   NSString *base = paths.count > 0 ? paths[0] : [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support"];
-  return [base stringByAppendingPathComponent:@"DJ Music Bridge"];
+  NSString *nextDir = [base stringByAppendingPathComponent:@"DJ Streaming Bridge"];
+  NSString *legacyDir = [base stringByAppendingPathComponent:@"DJ Music Bridge"];
+  if (![fm fileExistsAtPath:nextDir] && [fm fileExistsAtPath:legacyDir]) {
+    return legacyDir;
+  }
+  return nextDir;
 }
 
 static void gEnsureDir(NSString *dir) {
@@ -110,7 +115,7 @@ static void gEnsureDir(NSString *dir) {
 }
 
 - (NSMenu *)openMenu {
-  NSMenu *menu = [[NSMenu alloc] initWithTitle:@"DJ Music Bridge"];
+  NSMenu *menu = [[NSMenu alloc] initWithTitle:@"DJ Streaming Bridge"];
   NSMenuItem *openItem = [[NSMenuItem alloc] initWithTitle:@"打开控制面板" action:@selector(openControlPanel:) keyEquivalent:@""];
   openItem.target = self;
   [menu addItem:openItem];
@@ -130,30 +135,60 @@ static void gEnsureDir(NSString *dir) {
   return self.shuttingDown ? nil : [self openMenu];
 }
 
+- (NSImage *)loadMenuBarIcon {
+  NSString *iconPath = [[NSBundle mainBundle] pathForResource:@"MenuBarIcon" ofType:@"png"];
+  NSImage *img = iconPath ? [[NSImage alloc] initWithContentsOfFile:iconPath] : nil;
+  if (!img) img = [NSApp.applicationIconImage copy];
+  if (img) {
+    [img setTemplate:NO];
+    [img setSize:NSMakeSize(18.0, 18.0)];
+  }
+  return img;
+}
+
+- (void)setStatusBarTitle:(NSString *)title alpha:(CGFloat)alpha {
+  NSStatusBarButton *btn = self.statusItem.button;
+  if (!btn) return;
+  if (btn.image) {
+    if (title.length > 0) {
+      btn.imagePosition = NSImageLeft;
+      btn.title = title;
+    } else {
+      btn.imagePosition = NSImageOnly;
+      btn.title = @"";
+    }
+  } else {
+    btn.imagePosition = NSNoImage;
+    btn.title = title.length > 0 ? [@"DJ 串流桥" stringByAppendingString:title] : @"DJ 串流桥";
+  }
+  btn.alphaValue = alpha;
+}
+
 - (void)applyGatewayState:(NSString *)nextState {
   if (!nextState.length || self.shuttingDown) return;
   self.gatewayState = nextState;
+  NSStatusBarButton *btn = self.statusItem.button;
   if ([nextState isEqualToString:@"running"]) {
-    self.statusItem.button.title = @"DJ Bridge";
-    self.statusItem.button.toolTip = @"DJ Music Bridge 运行中 · 443 曲库网关已连接";
+    [self setStatusBarTitle:@"" alpha:1.0];
+    btn.toolTip = @"DJ 串流桥（DJ Streaming Bridge）运行中 · 443 曲库网关已连接";
     self.gatewayStatusItem.title = @"● 曲库网关：运行中（443）";
     self.gatewayToggleItem.title = @"停止网关并还原网络";
     self.gatewayToggleItem.enabled = YES;
   } else if ([nextState isEqualToString:@"stopping"]) {
-    self.statusItem.button.title = @"DJ Bridge · 停止中…";
-    self.statusItem.button.toolTip = @"正在停止 443 网关并还原 hosts…";
+    [self setStatusBarTitle:@" 停止中…" alpha:0.85];
+    btn.toolTip = @"正在停止 443 网关并还原 hosts…";
     self.gatewayStatusItem.title = @"◐ 正在停止网关并还原网络…";
     self.gatewayToggleItem.title = @"正在停止网关并还原网络…";
     self.gatewayToggleItem.enabled = NO;
   } else if ([nextState isEqualToString:@"starting"]) {
-    self.statusItem.button.title = @"DJ Bridge · 连接中…";
-    self.statusItem.button.toolTip = @"正在连接 443 曲库网关…";
+    [self setStatusBarTitle:@" 连接中…" alpha:0.85];
+    btn.toolTip = @"正在连接 443 曲库网关…";
     self.gatewayStatusItem.title = @"◐ 正在连接曲库网关…";
     self.gatewayToggleItem.title = @"正在连接曲库网关…";
     self.gatewayToggleItem.enabled = NO;
   } else {
-    self.statusItem.button.title = @"DJ Bridge · 已停止";
-    self.statusItem.button.toolTip = @"DJ Music Bridge 后台运行中 · 曲库网关已停止（网络已还原）";
+    [self setStatusBarTitle:@"" alpha:0.45];
+    btn.toolTip = @"DJ 串流桥（DJ Streaming Bridge）后台运行中 · 曲库网关已停止（网络已还原）";
     self.gatewayStatusItem.title = @"○ 曲库网关：已停止（网络已还原）";
     self.gatewayToggleItem.title = @"重新启动曲库网关";
     self.gatewayToggleItem.enabled = YES;
@@ -162,10 +197,16 @@ static void gEnsureDir(NSString *dir) {
 
 - (void)setupStatusBar {
   self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
-  self.statusItem.button.title = @"DJ Bridge";
-  self.statusItem.button.toolTip = @"DJ Music Bridge 运行中。右键点按 Dock 图标，选择「退出」可停止后台服务。";
+  NSStatusBarButton *btn = self.statusItem.button;
+  NSImage *logo = [self loadMenuBarIcon];
+  if (logo) {
+    btn.image = logo;
+    btn.imageScaling = NSImageScaleProportionallyUpOrDown;
+  }
+  [self setStatusBarTitle:@"" alpha:1.0];
+  btn.toolTip = @"DJ 串流桥（DJ Streaming Bridge）运行中。右键点按 Dock 图标，选择「退出」可停止后台服务。";
 
-  NSMenu *menu = [[NSMenu alloc] initWithTitle:@"DJ Music Bridge"];
+  NSMenu *menu = [[NSMenu alloc] initWithTitle:@"DJ Streaming Bridge"];
   menu.autoenablesItems = NO;
 
   self.gatewayStatusItem = [[NSMenuItem alloc] initWithTitle:@"○ 曲库网关：初始化中…" action:nil keyEquivalent:@""];
@@ -191,7 +232,7 @@ static void gEnsureDir(NSString *dir) {
   [menu addItem:self.gatewayToggleItem];
 
   [menu addItem:[NSMenuItem separatorItem]];
-  NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"退出 DJ Music Bridge" action:@selector(terminate:) keyEquivalent:@"q"];
+  NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"退出 DJ 串流桥" action:@selector(terminate:) keyEquivalent:@"q"];
   quitItem.target = NSApp;
   [menu addItem:quitItem];
 
@@ -203,12 +244,12 @@ static void gEnsureDir(NSString *dir) {
   NSMenu *mainMenu = [[NSMenu alloc] init];
   NSMenuItem *appItem = [[NSMenuItem alloc] init];
   [mainMenu addItem:appItem];
-  NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"DJ Music Bridge"];
+  NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"DJ Streaming Bridge"];
   NSMenuItem *openItem = [[NSMenuItem alloc] initWithTitle:@"打开控制面板" action:@selector(openControlPanel:) keyEquivalent:@"o"];
   openItem.target = self;
   [appMenu addItem:openItem];
   [appMenu addItem:[NSMenuItem separatorItem]];
-  NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"退出 DJ Music Bridge" action:@selector(terminate:) keyEquivalent:@"q"];
+  NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"退出 DJ 串流桥" action:@selector(terminate:) keyEquivalent:@"q"];
   quitItem.target = NSApp;
   [appMenu addItem:quitItem];
   appItem.submenu = appMenu;
@@ -318,7 +359,7 @@ static void gEnsureDir(NSString *dir) {
 
   NSError *launchErr = nil;
   if (![task launchAndReturnError:&launchErr]) {
-    [self showFatalAlert:@"无法启动 DJ Music Bridge" detail:launchErr.localizedDescription];
+    [self showFatalAlert:@"无法启动 DJ 串流桥" detail:launchErr.localizedDescription];
     return;
   }
   self.nodeTask = task;
@@ -341,7 +382,7 @@ static void gEnsureDir(NSString *dir) {
     errText = [self.recentErrors stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
   }
   if (!errText.length) errText = [NSString stringWithFormat:@"后台服务意外退出（退出码 %d）。", code];
-  [self showFatalAlert:@"DJ Music Bridge 启动失败" detail:errText];
+  [self showFatalAlert:@"DJ 串流桥启动失败" detail:errText];
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
@@ -405,7 +446,7 @@ static void gEnsureDir(NSString *dir) {
     if (sig == SIGKILL) {
       self.shuttingDown = NO;
       self.statusItem.button.enabled = YES;
-      self.statusItem.button.title = @"退出失败，请重试";
+      [self setStatusBarTitle:@" 退出失败" alpha:1.0];
       NSApp.dockTile.badgeLabel = nil;
       [NSApp replyToApplicationShouldTerminate:NO];
     }
@@ -419,7 +460,7 @@ static void gEnsureDir(NSString *dir) {
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
   if (self.shuttingDown) return NSTerminateLater;
   if (!self.nodeTask.isRunning) return NSTerminateNow;
-  self.statusItem.button.title = @"正在退出…";
+  [self setStatusBarTitle:@" 退出中…" alpha:0.7];
   self.statusItem.button.enabled = NO;
   sender.dockTile.badgeLabel = @"退出中";
   [self sendCommand:@"shutdown"];

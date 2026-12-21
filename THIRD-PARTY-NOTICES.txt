@@ -1,6 +1,6 @@
-DJ Music Bridge · 第三方软件声明 / Third-party notices
+DJ Streaming Bridge（DJ 串流桥）· 第三方软件声明 / Third-party notices
 
-DJ Music Bridge 的公开宿主采用 Mozilla Public License 2.0。独立的曲库插件单独授权，不随核心发行包提供。
+DJ Streaming Bridge 的公开宿主采用 Mozilla Public License 2.0。独立的曲库插件单独授权，不随核心发行包提供。
 The original host code is available under MPL 2.0. Independently licensed catalog plugins are distributed separately.
 https://github.com/OpenDeckDJ/dj-stream-bridge
 licenses/MPL-2.0.txt

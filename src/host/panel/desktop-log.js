@@ -41,7 +41,7 @@ function safeVersion(value) {
 
 function formatLog(at, {audio, unavailable, clients, selected, health, certificate, plugin, gateway, installedPlugins, events}) {
   const lines = [
-    'DJ Music Bridge 程序日志  v' + version,
+    'DJ Streaming Bridge 程序日志  v' + version,
     '导出时间（UTC）  ' + at,
     '运行环境  ' + process.platform + '  ' + process.arch + '  Node.js ' + process.version,
     '', '【音频设置】', fields(normalizeAudioSettings(audio)),
@@ -98,7 +98,7 @@ function formatLog(at, {audio, unavailable, clients, selected, health, certifica
 async function writeDesktopLog(snapshot) {
   const dir = await desktopDirectory();
   const at = new Date().toISOString();
-  const fileName = 'DJ-Music-Bridge-' + at.replace(/[:.]/g, '-') + '-' + randomBytes(4).toString('hex') + '.txt';
+  const fileName = 'DJ-Streaming-Bridge-' + at.replace(/[:.]/g, '-') + '-' + randomBytes(4).toString('hex') + '.txt';
   await fs.writeFile(path.join(dir, fileName), formatLog(at, snapshot), {encoding: 'utf8', flag: 'wx', mode: 0o600});
   return {fileName};
 }
