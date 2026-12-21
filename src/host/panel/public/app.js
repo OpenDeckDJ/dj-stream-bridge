@@ -18,6 +18,7 @@ const state = {
   tab: 'home', step: 0, focus: null, editingClient: null, csrf: '', platform: '', log: '', qrCleanup: null,
   autoDeclined: false, startError: '', refreshNeeded: false, dirty: false, busy: false,
   exited: false, eventSource: null, upgradeNotice: null,
+  helper: {supported: false, available: false, installed: false, running: false, ready: false, needsUpdate: false},
   pl: {provider: null, providers: [], rule: {mode: 'original', pinnedIds: [], moves: []}, rawItems: [], items: [], query: '', limit: 80, signedIn: false, error: null, loaded: false},
 };
 const view = document.querySelector('#view');
@@ -278,7 +279,7 @@ async function autoStart(retry = false) {
         state.startError = '';
         return;
       }
-      activity.textContent = '正在连接曲库，请留意系统授权提示…';
+      activity.textContent = state.helper?.ready ? '正在通过免密助手连接曲库…' : '正在连接曲库，请留意系统授权提示…';
       result = await start({consent: result.confirmationDomains});
     }
     state.startError = result.setup || '';
@@ -293,8 +294,9 @@ async function sync({scan = false, start = false, retry = false} = {}) {
     if (state.scan.upgradeNotice) state.upgradeNotice = state.scan.upgradeNotice;
   }
   if (start) await autoStart(retry);
-  const [data, accounts, gateway, plan] = await Promise.all([
+  const [data, accounts, gateway, plan, helper] = await Promise.all([
     api('/panel/v1/bindings'), api('/panel/v1/accounts'), api('/panel/v1/gateway'), api('/panel/v1/integration/plan'),
+    api('/panel/v1/helper').catch(() => ({supported: false, available: false, installed: false, running: false, ready: false, needsUpdate: false})),
   ]);
   state.data = data;
   state.accounts = accounts.accounts;
@@ -306,6 +308,7 @@ async function sync({scan = false, start = false, retry = false} = {}) {
   }
   state.gateway = gateway;
   state.plan = plan;
+  state.helper = helper || state.helper;
   if (!gateway.running) state.refreshNeeded = false;
   if (gatewayOn()) state.startError = '';
   state.providers = data.providerOptions.filter((p) => p.installed);
@@ -1024,14 +1027,39 @@ function pluginManager() {
 
 
 async function startManually() {
+  const helperTip = state.helper?.ready
+    ? '已启用 macOS 免密助手，本次连接将自动通过助手完成，无需再次输入系统密码。'
+    : connectionNotice;
   if (!window.confirm((state.gateway.running ? '刷新曲库连接吗？' : '连接在线曲库吗？')
-      + '\n\n' + connectionNotice + '\n\n' + state.gateway.domains.join('、'))) return;
+      + '\n\n' + helperTip + '\n\n' + state.gateway.domains.join('、'))) return;
   const result = await post('gateway/start');
   if (result.status === 'skipped') throw new Error(result.message || '请先选择需要连接的曲库。');
   state.refreshNeeded = false;
   state.startError = '';
   await sync({scan: true});
   paint(true);
+}
+
+async function installMacHelper() {
+  const updating = Boolean(state.helper?.installed);
+  const promptText = (updating ? '更新 macOS 免密助手吗？' : '安装 macOS 免密助手吗？')
+    + '\n\n只需输入 1 次系统管理员密码。安装后：\n'
+    + '• 仅接管本机 hosts 切换与 443 网关启停，日常打开、换曲库和退出不再反复弹密码；\n'
+    + '• 不接管根证书授权（仍由系统弹窗确认，确保安全且不会卡住）；\n'
+    + '• 随时可在此卸载，或若被系统禁用会自动回退为原密码授权。';
+  if (!window.confirm(promptText)) return;
+  const result = await post('helper/install');
+  await sync({scan: true});
+  paint(true);
+  notice(result.status === 'pass' ? 'good' : 'warn', result.message || 'macOS 免密助手已更新。');
+}
+
+async function uninstallMacHelper() {
+  if (!window.confirm('卸载 macOS 免密助手吗？\n\n卸载后将移除系统后台守护进程；后续开关 443 网关与退出还原会自动回退为原有的管理员密码弹窗。')) return;
+  const result = await post('helper/uninstall');
+  await sync({scan: true});
+  paint(true);
+  notice('good', result.message || '已卸载 macOS 免密助手。');
 }
 
 async function installCertificate() {
@@ -1074,7 +1102,13 @@ function connect(client, task) {
   } else if (task.kind === 'retry') {
     next = retryButton();
   } else if (task.kind === 'start') {
-    next = action(task.cta, startManually, 'primary', 'play', '正在连接曲库，请留意系统授权提示…');
+    const startBtn = action(task.cta, startManually, 'primary', 'play',
+      state.helper?.ready ? '正在通过免密助手连接曲库…' : '正在连接曲库，请留意系统授权提示…');
+    if (state.helper?.supported && state.helper?.available && !state.helper?.ready) {
+      next = actions(action('安装免密助手（以后免密）', installMacHelper, 'quiet', 'settings', '正在安装 macOS 免密助手，请留意系统授权提示…'), startBtn);
+    } else {
+      next = startBtn;
+    }
   } else if (task.kind === 'rescan') {
     next = button(task.cta, scanAgain, 'primary', 'rescan');
   } else if (task.kind === 'unsupported') {
@@ -1684,6 +1718,31 @@ function gatewayOptions() {
   const gwStatusText = gatewayOn() ? (state.refreshNeeded || gw.needsRefresh ? '需刷新连接' : '运行中')
     : gw.external ? '端口被占用' : gw.needsGateway ? '未启动' : '未使用';
   const gwStatusTone = gatewayOn() && !state.refreshNeeded && !gw.needsRefresh ? 'pass' : gw.external ? 'bad' : gw.needsGateway ? 'warn' : '';
+  const helper = state.helper;
+  const helperCard = helper?.supported ? (() => {
+    const tone = helper.ready ? (helper.needsUpdate ? 'warn' : 'pass') : helper.installed ? 'warn' : '';
+    const statusText = helper.ready
+      ? (helper.needsUpdate ? '已启用（有新版本）' : '已启用（启停免密码）')
+      : helper.installed ? '未运行（已自动回退密码授权）' : '未安装';
+    const helperBtns = [];
+    if (helper.available && (!helper.installed || !helper.ready || helper.needsUpdate)) {
+      helperBtns.push(action(
+        helper.installed ? (helper.needsUpdate ? '更新免密助手' : '重新安装免密助手') : '安装免密助手（仅需输 1 次密码）',
+        installMacHelper, helper.installed ? '' : 'primary', 'settings', '正在安装 macOS 免密助手，请留意系统授权提示…',
+      ));
+    }
+    if (helper.installed) {
+      helperBtns.push(action('卸载免密助手', uninstallMacHelper, 'danger', '', '正在卸载 macOS 免密助手…'));
+    }
+    return el('div', {class: 'service-item'}, [
+      el('div', {class: 'split'}, [
+        el('strong', {}, ['macOS 免密助手（LaunchDaemon）']),
+        pill(tone, statusText),
+      ]),
+      muted('安装一次后，开关 443 网关、切换曲库与退出还原 hosts 不再反复询问密码；仅接管固定域名的本地 hosts 与 443 转发，不接管根证书授权，未启用时自动回退原密码弹窗。'),
+      helperBtns.length ? actions(...helperBtns) : null,
+    ]);
+  })() : null;
   return [
     el('div', {class: 'service-item'}, [
       el('div', {class: 'split'}, [
@@ -1699,6 +1758,7 @@ function gatewayOptions() {
       ]),
       muted('在本机 443 端口把 TIDAL / SoundCloud 入口流量转接到本机曲库，供 Serato、rekordbox、djay 使用（会临时托管对应域名的 hosts，停止网关或退出音乐桥后自动还原）。'),
     ]),
+    helperCard,
     gw.needsGateway ? el('div', {class: 'service-item'}, [
       el('div', {class: 'split'}, [
         el('strong', {}, ['本机证书']),
@@ -1773,7 +1833,9 @@ function maintenanceOptions() {
   function restore(uninstall) {
     const label = uninstall ? '彻底移除组件并退出（卸载用）' : '重置系统设置并退出（异常重部署用）';
     return action(label, async () => {
-      const components = uninstall ? '根证书和 VirtualDJ 插件' : '根证书';
+      const components = uninstall
+        ? (state.helper?.installed ? '根证书、VirtualDJ 插件和 macOS 免密助手' : '根证书和 VirtualDJ 插件')
+        : '根证书';
       const warning = uninstall
         ? '注意：这不是普通关闭按钮，仅在准备卸载时使用。\n\n继续后会还原网络设置，并移除音乐桥安装的' + components + '（音乐账号和其他用户数据会保留），随后退出音乐桥。要继续吗？'
         : '注意：这不是普通关闭按钮！日常关闭请直接右键系统托盘（或菜单栏）选「退出」。\n\n仅在遇到连接异常需要重新部署，或版本升级后需要重建证书时使用。继续后会还原网络设置、移除旧' + components + '并退出音乐桥（音乐账号和插件会保留）。要继续吗？';

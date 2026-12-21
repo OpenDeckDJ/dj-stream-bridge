@@ -601,6 +601,32 @@ function createPanelServer(options = {}) {
       note(res, {kind: 'audio', quality: saved.quality, ignoreClientQuality: saved.ignoreClientQuality}, saved);
       return ok(res, saved);
     }
+    if (m === 'GET' && r === '/panel/v1/helper') {
+      const helperStatus = options.macHelper && typeof options.macHelper.status === 'function'
+        ? await options.macHelper.status()
+        : {supported: false, available: false, installed: false, running: false, ready: false, needsUpdate: false};
+      return ok(res, helperStatus);
+    }
+    if (m === 'POST' && r === '/panel/v1/helper/install') {
+      res.panelAction = 'helper_install';
+      if (!options.macHelper || typeof options.macHelper.install !== 'function') {
+        return fail(res, 501, 'HELPER_UNSUPPORTED', '当前系统不需要或不支持 macOS 免密助手。');
+      }
+      const installed = await options.macHelper.install();
+      note(res, {kind: 'helper', action: 'install', ready: installed.helper?.ready === true}, {status: installed.status === 'pass' ? 'pass' : 'partial'});
+      return ok(res, installed);
+    }
+    if (m === 'POST' && r === '/panel/v1/helper/uninstall') {
+      res.panelAction = 'helper_uninstall';
+      if (!options.macHelper || typeof options.macHelper.uninstall !== 'function') {
+        return fail(res, 501, 'HELPER_UNSUPPORTED', '当前系统不需要或不支持 macOS 免密助手。');
+      }
+      const gwBefore = await gateway.status().catch(() => null);
+      if (gwBefore?.helperMode) await stopBridge().catch(() => {});
+      const uninstalled = await options.macHelper.uninstall();
+      note(res, {kind: 'helper', action: 'uninstall', installed: uninstalled.helper?.installed === true}, {status: 'pass'});
+      return ok(res, {...uninstalled, gateway: await gateway.status().catch(() => null)});
+    }
     if (m === 'GET' && r === '/panel/v1/gateway') return ok(res, await gateway.status());
     if (m === 'POST' && r === '/panel/v1/gateway/start') {
       res.panelAction = 'gateway_start';
@@ -867,6 +893,12 @@ function createPanelServer(options = {}) {
       const result = isRestore
         ? {report: await recovery.restore(null, {kinds: ['hosts', 'ca', 'service', 'network', 'proxyBackup']}), exiting: true}
         : await recovery.uninstall({removeUserData: (await jsonBody(req)).removeUserData === true});
+      if (!isRestore && options.macHelper && typeof options.macHelper.uninstall === 'function') {
+        const helperState = await options.macHelper.status().catch(() => null);
+        if (helperState?.installed) {
+          await options.macHelper.uninstall().catch(() => {});
+        }
+      }
       const failed = result.ok === false || result.report?.failed?.length || result.report?.conflicts?.length;
       note(res, {kind: res.panelAction, ...(isRestore ? {} : {ok: result.ok})}, {status: failed ? 'fail' : 'pass'});
       if (typeof options.onShutdown === 'function') {

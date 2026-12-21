@@ -1,0 +1,343 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const https = require('node:https');
+const os = require('node:os');
+const path = require('node:path');
+const {spawn} = require('node:child_process');
+const {
+  HELPER_LABEL,
+  HELPER_PROTOCOL,
+  buildLaunchDaemonPlist,
+  createMacHelperClient,
+} = require('../../src/host/system/macos-helper');
+const {macHelperBinary} = require('../../native/helper/macos/location');
+const {createGatewayController} = require('../../src/bridge/gateways/controller');
+const {createPanelServer} = require('../../src/host/panel/server');
+const {generateLocalCA, generateServerCert} = require('../../src/host/system/certificates');
+
+test('non-darwin platform reports macOS helper unsupported cleanly', async () => {
+  const helper = createMacHelperClient({platform: 'win32'});
+  const st = await helper.status();
+  assert.equal(st.supported, false);
+  assert.equal(st.installed, false);
+  assert.equal(st.ready, false);
+  assert.equal(await helper.isReady(), false);
+  await assert.rejects(() => helper.install(), (err) => err.code === 'HELPER_UNSUPPORTED');
+  const un = await helper.uninstall();
+  assert.equal(un.status, 'skipped');
+});
+
+test('install and uninstall generate safe atomic LaunchDaemon scripts without touching certificates', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-helper-scripts-'));
+  try {
+    const fakeSrc = path.join(dir, 'src-helper');
+    const fakeBin = path.join(dir, 'dst-helper');
+    const fakeCfg = path.join(dir, 'dst-helper.json');
+    const fakePlist = path.join(dir, 'dst-helper.plist');
+    const fakeSock = path.join(dir, 'dst.sock');
+    fs.writeFileSync(fakeSrc, 'binary-v1');
+
+    const scripts = [];
+    const helper = createMacHelperClient({
+      platform: 'darwin',
+      sourceBinPath: fakeSrc,
+      binPath: fakeBin,
+      configPath: fakeCfg,
+      plistPath: fakePlist,
+      socketPath: fakeSock,
+      stateDir: dir,
+      version: '1.2.3',
+      installReadyTimeoutMs: 50,
+      runAdmin: async (script) => {
+        scripts.push(script);
+        if (script.includes('bootstrap system')) {
+          fs.copyFileSync(fakeSrc, fakeBin);
+          fs.writeFileSync(fakePlist, buildLaunchDaemonPlist({binPath: fakeBin}));
+        } else if (script.includes('rm -f')) {
+          fs.rmSync(fakeBin, {force: true});
+          fs.rmSync(fakePlist, {force: true});
+        }
+      },
+    });
+
+    const plistXml = buildLaunchDaemonPlist();
+    assert.match(plistXml, new RegExp(HELPER_LABEL));
+    assert.match(plistXml, /<key>RunAtLoad<\/key>\s*<true\/>/);
+    assert.match(plistXml, /<key>KeepAlive<\/key>\s*<true\/>/);
+
+    // Install writes atomic temp files, strips quarantine, never touches security/keychain/certs.
+    const inst = await helper.install();
+    assert.equal(inst.helper.installed, true);
+    assert.equal(scripts.length, 1);
+    assert.match(scripts[0], /xattr -d com\.apple\.quarantine/);
+    assert.match(scripts[0], /chown root:wheel/);
+    assert.match(scripts[0], /mv -f/);
+    assert.match(scripts[0], /launchctl bootstrap system/);
+    assert.doesNotMatch(scripts[0], /security|add-trusted-cert|System\.keychain/);
+
+    // Uninstall unloads LaunchDaemon and deletes helper artifacts only.
+    const un = await helper.uninstall();
+    assert.equal(un.status, 'pass');
+    assert.equal(un.uninstalled, true);
+    assert.equal(un.helper.installed, false);
+    assert.equal(scripts.length, 2);
+    assert.match(scripts[1], /launchctl bootout system\//);
+    assert.match(scripts[1], /rm -f/);
+    assert.doesNotMatch(scripts[1], /security|remove-trusted-cert/);
+  } finally {
+    fs.rmSync(dir, {recursive: true, force: true});
+  }
+});
+
+test('real compiled macOS helper tunnels HTTPS to in-process gateway, refreshes domains, hot-reloads, and restores hosts', {
+  skip: process.platform !== 'darwin' || !fs.existsSync(macHelperBinary('darwin') || ''),
+}, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-helper-e2e-'));
+  const sockDir = fs.mkdtempSync(path.join('/tmp', 'djb-e2e-'));
+  const sockPath = path.join(sockDir, 'h.sock');
+  const hostsFile = path.join(dir, 'hosts');
+  const receiptFile = path.join(dir, 'hosts.session');
+  const backupFile = path.join(dir, 'hosts.bak');
+  const lockFile = path.join(dir, 'hosts.lock');
+  const originalHosts = Buffer.from('127.0.0.1 localhost\n# keep me');
+  fs.writeFileSync(hostsFile, originalHosts);
+
+  const ca = generateLocalCA();
+  const srvCert = generateServerCert({
+    caCertPem: ca.certPem, caKeyPem: ca.keyPem,
+    dnsNames: ['localhost', 'api.tidal.com', 'api.soundcloud.com'],
+    ipAddrs: ['127.0.0.1', '::1'],
+  });
+  const certFile = path.join(dir, 'server.pem');
+  const keyFile = path.join(dir, 'server.key');
+  fs.writeFileSync(certFile, srvCert.certPem);
+  fs.writeFileSync(keyFile, srvCert.keyPem);
+
+  const proc = spawn(macHelperBinary('darwin'), [
+    '--socket', sockPath,
+    '--hosts-file', hostsFile,
+    '--receipt-file', receiptFile,
+    '--backup-file', backupFile,
+    '--lock-file', lockFile,
+    '--owner-uid', String(process.getuid()),
+    '--no-dns-flush',
+    '--allow-non443',
+    '--version', 'e2e-1',
+  ], {stdio: ['ignore', 'pipe', 'pipe']});
+
+  const helper = createMacHelperClient({
+    platform: 'darwin',
+    socketPath: sockPath,
+    plistPath: path.join(dir, 'fake.plist'),
+    binPath: macHelperBinary('darwin'),
+    sourceBinPath: macHelperBinary('darwin'),
+    stateDir: dir,
+  });
+  helper.forceInTests = true;
+
+  let controller = null;
+  try {
+    const deadline = Date.now() + 4000;
+    while (Date.now() < deadline && !(await helper.isReady())) {
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    const st = await helper.status();
+    assert.equal(st.ready, true);
+    assert.equal(st.protocol, HELPER_PROTOCOL);
+    assert.equal(st.version, 'e2e-1');
+
+    let activeDomains = ['api.tidal.com'];
+    const bindingState = {
+      hasClient: (c) => c === 'rekordbox',
+      get: (c, s) => (c === 'rekordbox' && s === 'one' ? {provider: 'mock'} : null),
+    };
+    const fakeHost = {bindings: {current: () => bindingState}};
+    const fakeServices = {
+      providerNames: ['mock'],
+      servicesFor: () => ({provider: {name: 'mock'}}),
+      accountFor: async () => ({authenticated: false}),
+    };
+    const fakeIntegration = {
+      paths: {serverCert: certFile, serverKey: keyFile, hostsScript: path.join(dir, 'missing-hosts.sh')},
+      ensureMaterials: async () => ({status: 'pass', certUpdated: false}),
+      verifyCert: async () => ({systemTrusted: true}),
+      isPortListening: async (port) => {
+        const p = await helper.ping();
+        return Boolean(p?.running && p.port === port);
+      },
+      readHosts: async () => {
+        const p = await helper.ping();
+        return {managed: Boolean(p?.hostsManaged), session: p?.session || null};
+      },
+      readManagedDomains: async () => (await helper.ping())?.domains || [],
+      startManagedHosts: async () => { throw new Error('should not call fallback hosts when helper ready'); },
+      stopManagedHosts: async () => { throw new Error('should not call fallback hosts stop when helper ready'); },
+    };
+
+    controller = createGatewayController({
+      root: dir,
+      stateDir: dir,
+      sharedDir: dir,
+      cliPath: path.join(dir, 'cli.js'),
+      host: fakeHost,
+      services: fakeServices,
+      integration: fakeIntegration,
+      networkPlan: () => ({interceptDomains: activeDomains}),
+      macHelper: helper,
+      entryPort: 0,
+    });
+
+    // 1. Start gateway via helper (zero admin prompt, in-process TLS server).
+    const started = await controller.start({requireTrusted: true});
+    assert.equal(started.status, 'pass');
+    assert.equal(started.gateway.running, true);
+    assert.equal(started.gateway.helperMode, true);
+    assert.equal(started.gateway.hostsManaged, true);
+    assert.ok(started.gateway.port > 0);
+    assert.match(fs.readFileSync(hostsFile, 'utf8'), /127\.0\.0\.1 api\.tidal\.com # dj-music-bridge /);
+
+    // 2. Real HTTPS request through the Go helper tunnel to Node's in-process entry server.
+    const httpsRes = await new Promise((resolve, reject) => {
+      const req = https.request({
+        host: '127.0.0.1',
+        port: started.gateway.port,
+        path: '/v1/sessions',
+        method: 'GET',
+        headers: {Host: 'api.tidal.com', 'User-Agent': 'rekordbox/7.3.0'},
+        ca: ca.certPem,
+        servername: 'api.tidal.com',
+        agent: false,
+      }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => resolve({status: res.statusCode, body: Buffer.concat(chunks).toString('utf8')}));
+      });
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(httpsRes.status, 200);
+    assert.match(httpsRes.body, /sessionId/);
+
+    // 3. Live domain refresh via helper without changing port or dropping tunnel.
+    const boundPort = started.gateway.port;
+    activeDomains = ['api.tidal.com', 'api.soundcloud.com'];
+    const refreshed = await controller.start({requireTrusted: true});
+    assert.equal(refreshed.gateway.port, boundPort);
+    assert.deepEqual(refreshed.gateway.activeDomains, ['api.soundcloud.com', 'api.tidal.com']);
+    assert.match(fs.readFileSync(hostsFile, 'utf8'), /127\.0\.0\.1 api\.soundcloud\.com # dj-music-bridge /);
+
+    // 4. Hot-reload in-process entry server (plugin update) while keeping helper tunnel port.
+    assert.equal(await controller.reloadInProcess(), true);
+    const afterReload = await new Promise((resolve, reject) => {
+      const req = https.request({
+        host: '127.0.0.1',
+        port: boundPort,
+        path: '/v1/sessions',
+        method: 'GET',
+        headers: {Host: 'api.tidal.com', 'User-Agent': 'rekordbox/7.3.0'},
+        ca: ca.certPem,
+        servername: 'api.tidal.com',
+        agent: false,
+      }, (res) => {
+        res.resume();
+        res.on('end', () => resolve(res.statusCode));
+      });
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(afterReload, 200);
+
+    // 5. Stop via helper restores hosts byte-for-byte (including missing trailing newline).
+    const stopped = await controller.stop();
+    assert.equal(stopped.gateway.running, false);
+    assert.equal(stopped.gateway.hostsManaged, false);
+    assert.deepEqual(fs.readFileSync(hostsFile), originalHosts);
+    assert.equal(fs.existsSync(receiptFile), false);
+  } finally {
+    await controller?.stop().catch(() => {});
+    proc.kill('SIGTERM');
+    await new Promise((r) => proc.once('exit', r));
+    fs.rmSync(dir, {recursive: true, force: true});
+    fs.rmSync(sockDir, {recursive: true, force: true});
+  }
+});
+
+test('panel API exposes helper status, install, uninstall, and cleans up helper on maintenance uninstall', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-helper-panel-'));
+  let installed = false;
+  let uninstallCalls = 0;
+  const mockHelper = {
+    status: async () => ({
+      supported: true, available: true, installed, running: installed, ready: installed, needsUpdate: false,
+    }),
+    install: async () => {
+      installed = true;
+      return {status: 'pass', helper: await mockHelper.status(), message: 'installed'};
+    },
+    uninstall: async () => {
+      uninstallCalls += 1;
+      installed = false;
+      return {status: 'pass', uninstalled: true, helper: await mockHelper.status(), message: 'uninstalled'};
+    },
+  };
+  const panel = await createPanelServer({
+    port: 0,
+    stateDir: dir,
+    macHelper: mockHelper,
+    recovery: {
+      receipts: () => [],
+      restore: async () => ({restored: [], failed: [], conflicts: []}),
+      uninstall: async () => ({ok: true, report: {restored: [], failed: [], conflicts: []}}),
+    },
+    integration: {
+      inspect: async () => ({clients: []}),
+      verifyCert: async () => ({systemTrusted: false}),
+      readHosts: async () => ({managed: false}),
+      health: async () => ({checks: []}),
+    },
+    gateway: {
+      status: async () => ({supported: true, running: false, managedByPanel: false, hostsManaged: false, domains: [], needsGateway: false}),
+      start: async () => ({status: 'skipped'}),
+      stop: async () => ({status: 'pass'}),
+    },
+  });
+  try {
+    const authRes = await fetch(panel.url, {redirect: 'manual'});
+    const cookie = authRes.headers.get('set-cookie').split(';')[0];
+    const base = 'http://127.0.0.1:' + panel.port;
+    const boot = await (await fetch(base + '/panel/v1/bootstrap', {headers: {cookie}})).json();
+    const csrf = boot.data.csrfToken;
+    const post = (p, body = {}) => fetch(base + p, {
+      method: 'POST',
+      headers: {cookie, origin: base, 'sec-fetch-site': 'same-origin', 'x-panel-csrf': csrf, 'content-type': 'application/json'},
+      body: JSON.stringify(body),
+    }).then((r) => r.json());
+
+    const st0 = await (await fetch(base + '/panel/v1/helper', {headers: {cookie}})).json();
+    assert.equal(st0.ok, true);
+    assert.equal(st0.data.supported, true);
+    assert.equal(st0.data.installed, false);
+
+    const inst = await post('/panel/v1/helper/install');
+    assert.equal(inst.ok, true);
+    assert.equal(inst.data.helper.ready, true);
+
+    const un = await post('/panel/v1/helper/uninstall');
+    assert.equal(un.ok, true);
+    assert.equal(un.data.helper.installed, false);
+    assert.equal(uninstallCalls, 1);
+
+    // Reinstall, then verify maintenance/uninstall also uninstalls the helper automatically.
+    await post('/panel/v1/helper/install');
+    const maint = await post('/panel/v1/maintenance/uninstall', {removeUserData: false});
+    assert.equal(maint.ok, true);
+    assert.equal(uninstallCalls, 2);
+    assert.equal(installed, false);
+  } finally {
+    await panel.close();
+    fs.rmSync(dir, {recursive: true, force: true});
+  }
+});

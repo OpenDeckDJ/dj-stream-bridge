@@ -13,7 +13,7 @@ const actions = {
     'start', 'shutdown', 'scan', 'certificate_install', 'certificate_verify', 'plugin_install', 'plugin_open', 'vdj_install',
     'vdj_uninstall', 'health', 'audio', 'gateway_start', 'gateway_auto_start', 'gateway_stop', 'slot_accounts', 'binding', 'verify',
     'login_start', 'login_poll', 'login_cancel', 'profile_add', 'profile_update', 'profile_switch', 'profile_remove',
-    'logout', 'cache', 'catalog_sync', 'playlist_order', 'redeploy', 'diagnostic', 'desktop', 'restore', 'uninstall',
+    'logout', 'cache', 'catalog_sync', 'playlist_order', 'redeploy', 'helper_install', 'helper_uninstall', 'diagnostic', 'desktop', 'restore', 'uninstall',
   ]),
   playback: new Set(['source', 'bitrate', 'download', 'transcode', 'remux', 'cache_read', 'cache_write', 'cache_fallback', 'stream', 'playlist']),
   catalog: new Set(['playlists', 'page', 'snapshot']),
@@ -37,6 +37,7 @@ const enums = {
     'QR_UNSUPPORTED', 'REVISION_MISMATCH', 'SLOT_NOT_FOUND', 'INTERNAL', 'DESKTOP_WRITE_FAILED',
     'NO_DOMAINS', 'NO_RECOVERY', 'BAD_REQUEST', 'BAD_JSON', 'UNSUPPORTED_TYPE', 'REVISION_REQUIRED',
     'TLS_NOT_TRUSTED', 'DESKTOP_READ_FAILED', 'INCOMPLETE_AUDIO',
+    'HELPER_AUTH_DENIED', 'HELPER_UNAVAILABLE', 'HELPER_UNSUPPORTED', 'HELPER_ERROR',
   ]),
 };
 const numbers = ['count', 'bitrate', 'sampleRate', 'durationMs', 'bytes', 'httpStatus', 'exitCode', 'limit', 'offset', 'total', 'pages', 'failedCount'];

@@ -14,6 +14,7 @@ const {createPlaylistOrderStore} = require('../catalog/playlist-order');
 const {collectPlaylistSnapshot} = require('../catalog/cache');
 const {createRecoveryEngine} = require('../system/recovery');
 const {createPlatformIntegration} = require('../system/integration');
+const {createMacHelperClient} = require('../system/macos-helper');
 const {createPanelServer} = require('./server');
 const {recordDiagnostic} = require('../diagnostics');
 const {bundledMediaTool} = require('../catalog/media-tools');
@@ -362,8 +363,12 @@ async function runMaintenance(argv) {
   const registry = discoverEntryModules();
   const allowedDomains = registry.permittedDomains({clients: CLIENTS});
   const networkPlan = () => registry.networkPlan(host?.bindings.current(), {clients: CLIENTS});
+  const pkgVersion = tryRequire('../../../package.json')?.version || '1.0.0';
+  const macHelper = process.platform === 'darwin'
+    ? createMacHelperClient({stateDir, version: pkgVersion})
+    : null;
   const integration = createPlatformIntegration({
-    stateDir, rootDir: root, installDir: REPO_ROOT, recovery, networkPlan, certDomains: allowedDomains, hostsDomains: allowedDomains,
+    stateDir, rootDir: root, installDir: REPO_ROOT, recovery, networkPlan, certDomains: allowedDomains, hostsDomains: allowedDomains, macHelper,
   });
 
   if (command === '--restore') {
@@ -374,6 +379,10 @@ async function runMaintenance(argv) {
   }
   if (command === '--uninstall') {
     const r = await recovery.uninstall({removeUserData: options.purge === true});
+    if (macHelper) {
+      const st = await macHelper.status().catch(() => null);
+      if (st?.installed) await macHelper.uninstall().catch(() => {});
+    }
     console.log(JSON.stringify({ok: r.ok === true}));
     if (!r.ok) process.exitCode = 1;
     return;
@@ -407,7 +416,7 @@ async function runMaintenance(argv) {
   const gateway = gwCtrlMod?.createGatewayController
     ? gwCtrlMod.createGatewayController({
       root, stateDir, sharedDir: resolveSharedDir(root), cliPath: path.join(REPO_ROOT, 'cli.js'),
-      host, services, integration, networkPlan,
+      host, services, integration, networkPlan, macHelper,
     })
     : {
       status: async () => ({supported: false, running: false, managedByPanel: false, domains: [], needsGateway: false, reason: '当前运行模式不含第三方流媒体入口模块'}),
@@ -505,7 +514,7 @@ async function runMaintenance(argv) {
   let closing;
   const panel = await createPanelServer({
     startupVerification,
-    port: options.port, stateDir, recovery, integration, registry, networkPlan, gateway, slotAccounts, playlistOrder,
+    port: options.port, stateDir, recovery, integration, registry, networkPlan, gateway, macHelper, slotAccounts, playlistOrder,
     bindings: bindingApi(host?.bindings, root), accounts: accountsManager, audioSettings, cacheRoot: path.join(root, '.state', 'cache'),
     pluginsDir, onOpenPluginsDir: () => openFolder(pluginsDir),
     onInstallPlugin: installPlugin,

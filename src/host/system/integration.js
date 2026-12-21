@@ -298,7 +298,7 @@ const runAdminFile = (scriptFile) => execFileAsync('/usr/bin/osascript', ['-e',
 
 const shellQuote = (value) => "'" + String(value).replace(/'/g, "'\\''") + "'";
 
-function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve(__dirname, '..', '..', '..'), recovery, homeDir = os.homedir(), certDir, certDomains, hostsDomains, networkPlan, crlUrl = DEFAULT_CRL_URL} = {}) {
+function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve(__dirname, '..', '..', '..'), recovery, homeDir = os.homedir(), certDir, certDomains, hostsDomains, networkPlan, crlUrl = DEFAULT_CRL_URL, macHelper = null} = {}) {
   if (!stateDir || !rootDir || !recovery) throw new Error('平台集成缺少状态目录或恢复引擎');
   const certificates = certDir || path.join(rootDir, 'certs');
   const pickFile = (...candidates) => candidates.find((p) => fs.existsSync(p)) || candidates[0];
@@ -569,6 +569,12 @@ function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve
       const current = await readHosts();
       if (!resource.expected || !current.session || resource.expected.session !== current.session) throw Object.assign(new Error('hosts 记录与回执不一致'), {code: 'HOSTS_MISMATCH'});
       if (process.platform === 'darwin' && typeof process.getuid === 'function' && process.getuid() !== 0 && fs.existsSync(paths.hostsScript)) {
+        if (macHelper && await macHelper.isReady().catch(() => false)) {
+          try {
+            await macHelper.hostsOff();
+            return;
+          } catch {}
+        }
         const tmp = path.join(stateDir, '.hosts-off-' + process.pid + '-' + Date.now() + '.sh');
         await fsp.mkdir(stateDir, {recursive: true});
         await fsp.writeFile(tmp, '#!/bin/bash\nset -euo pipefail\nexport PATH=' + shellQuote(path.dirname(process.execPath) + ':/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin')

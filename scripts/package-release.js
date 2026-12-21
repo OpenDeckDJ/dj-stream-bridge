@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {execFileSync} = require('node:child_process');
 const {peerBinary} = require('../native/routepeer/location');
+const {macHelperBinary} = require('../native/helper/macos/location');
 const {writeIcons} = require('../native/launcher/icon');
 const {writeWinResourceSyso} = require('../native/launcher/winres');
 
@@ -25,6 +26,7 @@ const stageDir = path.join(outDir, bundleName);
 const vdjArtifact = isWin ? 'DJMusicBridge.dll' : 'DJMusicBridge.bundle';
 const vdjSource = path.join(root, 'native', 'virtualdj', 'build', vdjArtifact);
 const routePeerPath = peerBinary();
+const macHelperPath = isMac ? macHelperBinary() : null;
 const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
 
 function run(bin, binArgs, opts = {}) {
@@ -188,6 +190,13 @@ function stageAppRuntime(appDir) {
   copyFile(path.join(root, 'native', 'routepeer', 'location.js'), path.join(appDir, 'native', 'routepeer', 'location.js'));
   const relPeer = path.relative(root, routePeerPath);
   copyFile(routePeerPath, path.join(appDir, relPeer), 0o755);
+  let relMacHelper = null;
+  if (isMac && macHelperPath) {
+    if (!isStandaloneMacBinary(macHelperPath)) throw new Error('macOS 免密助手依赖未随包提供的动态库');
+    copyFile(path.join(root, 'native', 'helper', 'macos', 'location.js'), path.join(appDir, 'native', 'helper', 'macos', 'location.js'));
+    relMacHelper = path.relative(root, macHelperPath);
+    copyFile(macHelperPath, path.join(appDir, relMacHelper), 0o755);
+  }
   copyTree(vdjSource, path.join(appDir, 'native', 'virtualdj', 'build', vdjArtifact));
 
   const manifest = {
@@ -203,6 +212,7 @@ function stageAppRuntime(appDir) {
     packaging: isMac ? 'macos-app' : 'windows-single-exe',
     nativeArtifacts: {
       routepeer: relPeer.replaceAll('\\', '/'),
+      ...(relMacHelper ? {macHelper: relMacHelper.replaceAll('\\', '/')} : {}),
       virtualdj: `native/virtualdj/build/${vdjArtifact}`,
     },
   };
@@ -231,6 +241,10 @@ cat <<'EOF' > "$TMP_CLEAN"
 set -euo pipefail
 HOSTS="/etc/hosts"
 RECEIPT="/etc/hosts.dj-music-bridge-session"
+if [[ -f "/Library/LaunchDaemons/com.opendeck.dj-music-bridge.helper.plist" ]]; then
+  /bin/launchctl bootout system/com.opendeck.dj-music-bridge.helper 2>/dev/null || true
+  echo "已暂停 DJ Music Bridge 免密助手。"
+fi
 if grep -q "# dj-music-bridge" "$HOSTS" 2>/dev/null; then
   TMP_HOSTS="$(mktemp /etc/hosts.dj-restore.XXXXXX)"
   awk 'index($0, "# dj-music-bridge") == 0 { print }' "$HOSTS" > "$TMP_HOSTS"
@@ -251,7 +265,7 @@ end run' "$TMP_CLEAN"
 
 echo "[3/3] 系统 hosts 与 DNS 缓存已恢复正常！"
 echo ""
-read -r -p "是否同时移除本机生成的根证书（完全卸载时选 y，仅临时恢复直接回车）[y/N]：" REMOVE_CA
+read -r -p "是否同时移除本机根证书与免密助手（完全卸载时选 y，仅临时恢复直接回车）[y/N]：" REMOVE_CA
 if [[ "\${REMOVE_CA:-}" =~ ^[Yy]$ ]]; then
   CA_PEM="$HOME/Library/Application Support/DJ Music Bridge/certs/ca.pem"
   if [[ -f "$CA_PEM" ]]; then
@@ -263,6 +277,10 @@ if [[ "\${REMOVE_CA:-}" =~ ^[Yy]$ ]]; then
     echo "已从钥匙串移除本机根证书。"
   else
     echo "未找到本机根证书文件，跳过。"
+  fi
+  if [[ -f "/Library/LaunchDaemons/com.opendeck.dj-music-bridge.helper.plist" || -f "/Library/PrivilegedHelperTools/com.opendeck.dj-music-bridge.helper" ]]; then
+    /usr/bin/osascript -e 'do shell script "/bin/launchctl bootout system/com.opendeck.dj-music-bridge.helper 2>/dev/null || true; rm -f /Library/LaunchDaemons/com.opendeck.dj-music-bridge.helper.plist /Library/PrivilegedHelperTools/com.opendeck.dj-music-bridge.helper /Library/PrivilegedHelperTools/com.opendeck.dj-music-bridge.helper.tmp /Library/PrivilegedHelperTools/com.opendeck.dj-music-bridge.helper.json /Library/PrivilegedHelperTools/com.opendeck.dj-music-bridge.helper.json.tmp /var/run/dj-music-bridge-helper.sock /var/log/dj-music-bridge-helper.log" with administrator privileges' 2>/dev/null || true
+    echo "已移除 macOS 免密助手。"
   fi
 fi
 
@@ -489,10 +507,12 @@ if (!noBuild) {
     run('bash', ['scripts/build-media.sh', process.platform + '-' + archLabel]);
   }
   run(process.execPath, [path.join(root, 'native/routepeer/build.js')]);
+  if (isMac) run(process.execPath, [path.join(root, 'native/helper/macos/build.js')]);
   if (!fs.existsSync(vdjSource)) run(process.execPath, [path.join(root, 'native/virtualdj/build.js')]);
 }
 
 if (!fs.existsSync(routePeerPath)) throw new Error('缺少已构建的 routepeer：' + routePeerPath);
+if (isMac && (!macHelperPath || !fs.existsSync(macHelperPath))) throw new Error('缺少已构建的 macOS 免密助手：' + macHelperPath);
 if (!fs.existsSync(vdjSource)) throw new Error('缺少已构建的 VirtualDJ 插件：' + vdjSource);
 
 fs.rmSync(stageDir, {recursive: true, force: true});

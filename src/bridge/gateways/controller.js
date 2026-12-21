@@ -11,11 +11,12 @@ const {attachIpv6, createPeerClientResolver} = require('../index');
 const execFileAsync = promisify(execFile);
 const shellQuote = (value) => "'" + String(value).replace(/'/g, "'\\''") + "'";
 
-function createGatewayController({root, stateDir, sharedDir, cliPath, host, services, integration, networkPlan, entryPort = Number(process.env.ENTRY_PORT ?? 443)}) {
+function createGatewayController({root, stateDir, sharedDir, cliPath, host, services, integration, networkPlan, macHelper = null, entryPort = Number(process.env.ENTRY_PORT ?? 443)}) {
   const pidFile = path.join(stateDir, 'entry-gateway.pid');
   const logFile = path.join(stateDir, 'entry-gateway.log');
   const outFile = path.join(stateDir, 'entry-gateway.out.log');
   let inProcess = null;
+  let helperTunnel = null;
 
   const isPidAlive = (pid) => {
     if (!Number.isInteger(pid) || pid <= 1) return false;
@@ -60,22 +61,25 @@ function createGatewayController({root, stateDir, sharedDir, cliPath, host, serv
     const domains = network?.interceptDomains || [];
     const hosts = await integration.readHosts();
     const record = readPidRecord();
-    const activePort = inProcess ? inProcess.port : (record?.port || entryPort);
-    const listening = activePort > 0 ? await integration.isPortListening(activePort) : Boolean(inProcess);
-    const managedByPanel = Boolean(inProcess || record);
-    const running = Boolean(inProcess || (record && listening));
+    const activePort = inProcess ? inProcess.port : (helperTunnel ? helperTunnel.port : (record?.port || entryPort));
+    const listening = activePort > 0 ? await integration.isPortListening(activePort) : Boolean(inProcess || helperTunnel);
+    const managedByPanel = Boolean(inProcess || helperTunnel || record);
+    const running = Boolean(inProcess || (helperTunnel && listening) || (record && listening));
     const activeDomains = inProcess
       ? [...inProcess.domains].sort()
-      : (running && managedByPanel && hosts.managed && typeof integration.readManagedDomains === 'function'
-        ? await integration.readManagedDomains() : []);
+      : helperTunnel
+        ? [...helperTunnel.domains].sort()
+        : (running && managedByPanel && hosts.managed && typeof integration.readManagedDomains === 'function'
+          ? await integration.readManagedDomains() : []);
     const needsRefresh = Boolean(running && managedByPanel && (!hosts.managed || activeDomains.join(',') !== domains.join(',')));
     return {
       supported: true,
       running,
       managedByPanel,
       external: Boolean(!managedByPanel && listening),
-      elevated: Boolean(!inProcess && record),
-      pid: inProcess ? process.pid : (record?.pid || null),
+      elevated: Boolean(!inProcess && (helperTunnel || record)),
+      helperMode: Boolean(helperTunnel),
+      pid: inProcess || helperTunnel ? process.pid : (record?.pid || null),
       port: activePort,
       hostsManaged: hosts.managed === true,
       domains,
@@ -84,6 +88,46 @@ function createGatewayController({root, stateDir, sharedDir, cliPath, host, serv
       needsGateway: domains.length > 0,
       reason: !domains.length ? '请先在首页选择 DJ 软件并连接曲库。' : null,
     };
+  }
+
+  async function closeHelperEntry(current, {force = false} = {}) {
+    if (!current) return;
+    await new Promise((r) => {
+      current.entry.close(r);
+      if (force) current.entry.closeAllConnections?.();
+      else current.entry.closeIdleConnections?.();
+    });
+    current.lookup?.close?.();
+  }
+
+  async function startLocalEntryForHelper() {
+    const lookup = macHelper.createLookupClient();
+    const socketClients = new WeakMap();
+    const resolveClient = async (req) => {
+      const sock = req?.socket;
+      if (!sock) return null;
+      if (socketClients.has(sock)) return socketClients.get(sock);
+      const execPath = await lookup.lookupPeer(sock.remotePort).catch(() => null);
+      const client = clientFromExecPath(execPath);
+      socketClients.set(sock, client);
+      return client;
+    };
+    const entry = createEntryServer({
+      services, bindingStore: host.bindings,
+      cert: integration.paths.serverCert, key: integration.paths.serverKey,
+      log: logFile, resolveClient,
+    });
+    try {
+      await new Promise((resolve, reject) => {
+        entry.once('error', reject);
+        entry.listen(0, '127.0.0.1', () => { entry.removeListener('error', reject); resolve(); });
+      });
+      return {entry, lookup, localPort: entry.address().port};
+    } catch (error) {
+      try { entry.close(); } catch {}
+      lookup.close?.();
+      throw error;
+    }
   }
 
   async function stop({onlyIfManaged = false} = {}) {
@@ -96,10 +140,37 @@ function createGatewayController({root, stateDir, sharedDir, cliPath, host, serv
       await integration.stopManagedHosts();
       return {status: 'pass', stopped: true, gateway: await status()};
     }
+    if (helperTunnel) {
+      const current = helperTunnel;
+      helperTunnel = null;
+      await closeHelperEntry(current, {force: true});
+      let helperStopped = false;
+      if (macHelper) {
+        try {
+          await macHelper.stop();
+          helperStopped = true;
+        } catch {}
+      }
+      if (!helperStopped) {
+        const hosts = await integration.readHosts();
+        if (hosts.managed) await integration.stopManagedHosts();
+      }
+      return {status: 'pass', stopped: true, gateway: await status()};
+    }
     const record = readPidRecord();
     if (onlyIfManaged && !record) return {status: 'pass', already: true, gateway: await status()};
     const hosts = await integration.readHosts();
-    if (!record && !hosts.managed) return {status: 'pass', already: true, gateway: await status()};
+    if (!record && !hosts.managed) {
+      if (macHelper && await macHelper.isReady().catch(() => false)) {
+        const ping = await macHelper.ping().catch(() => null);
+        if (ping?.running) await macHelper.stop().catch(() => {});
+      }
+      return {status: 'pass', already: true, gateway: await status()};
+    }
+    if (!record && hosts.managed && macHelper && await macHelper.isReady().catch(() => false)) {
+      await macHelper.stop();
+      return {status: 'pass', stopped: true, gateway: await status()};
+    }
     if (process.platform === 'darwin' && typeof process.getuid === 'function' && process.getuid() !== 0) {
       const lines = [
         'export PATH=' + shellQuote(path.dirname(process.execPath) + ':/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin'),
@@ -143,12 +214,59 @@ function createGatewayController({root, stateDir, sharedDir, cliPath, host, serv
     if (current.running && current.managedByPanel) {
       const sameDomains = current.hostsManaged && !current.needsRefresh && !materials?.certUpdated;
       if (sameDomains) return {status: 'pass', already: true, gateway: current};
-      await stop();
+      // Live zero-downtime update when already managed by the macOS helper.
+      if (helperTunnel && macHelper && await macHelper.isReady().catch(() => false)) {
+        let localPort = helperTunnel.localPort;
+        let replacement = null;
+        if (materials?.certUpdated) {
+          replacement = await startLocalEntryForHelper();
+          localPort = replacement.localPort;
+        }
+        try {
+          const started = await macHelper.start({port: helperTunnel.port, targetPort: localPort, domains, ownerPid: process.pid});
+          if (replacement) {
+            const old = helperTunnel;
+            helperTunnel = {...replacement, port: started.port || helperTunnel.port, domains: [...domains].sort()};
+            await closeHelperEntry(old);
+          } else {
+            helperTunnel.domains = [...domains].sort();
+          }
+          return {status: 'pass', started: true, gateway: await status()};
+        } catch (err) {
+          if (replacement) await closeHelperEntry(replacement);
+          if (err?.code === 'PORT_IN_USE' || err?.code === 'DOMAIN_SCOPE') throw err;
+          await stop();
+        }
+      } else {
+        await stop();
+      }
     } else if (current.external) {
-      throw Object.assign(new Error('端口 ' + entryPort + ' 已被其他程序占用，请先关闭占用程序'), {status: 409, code: 'PORT_IN_USE'});
+      const helperPing = macHelper ? await macHelper.ping().catch(() => null) : null;
+      if (helperPing?.running && (!entryPort || helperPing.port === entryPort)) {
+        await macHelper.stop().catch(() => {});
+      } else {
+        throw Object.assign(new Error('端口 ' + entryPort + ' 已被其他程序占用，请先关闭占用程序'), {status: 409, code: 'PORT_IN_USE'});
+      }
     }
 
+    const useHelper = Boolean(macHelper && host?.bindings && services && await macHelper.isReady().catch(() => false));
     const needDarwinElevation = process.platform === 'darwin' && typeof process.getuid === 'function' && process.getuid() !== 0 && entryPort > 0 && entryPort < 1024;
+    if (useHelper && (needDarwinElevation || macHelper.forceInTests === true)) {
+      const local = await startLocalEntryForHelper();
+      try {
+        const started = await macHelper.start({port: entryPort, targetPort: local.localPort, domains, ownerPid: process.pid});
+        helperTunnel = {...local, port: started.port || entryPort, domains: [...domains].sort()};
+        return {status: 'pass', started: true, gateway: await status()};
+      } catch (err) {
+        await closeHelperEntry(local);
+        if (err?.code === 'PORT_IN_USE' || err?.code === 'DOMAIN_SCOPE' || !err?.transient) {
+          if (!err?.transient && !needDarwinElevation) throw err;
+          if (err?.code === 'PORT_IN_USE' || err?.code === 'DOMAIN_SCOPE') throw err;
+        }
+        // Transient helper failure: automatically fall back to interactive elevation so the user is never blocked.
+      }
+    }
+
     if (needDarwinElevation) {
       const pathEnv = path.dirname(process.execPath) + ':/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin';
       const lines = [
@@ -212,6 +330,21 @@ function createGatewayController({root, stateDir, sharedDir, cliPath, host, serv
   }
 
   async function reloadInProcess() {
+    if (helperTunnel && macHelper && await macHelper.isReady().catch(() => false)) {
+      const old = helperTunnel;
+      const replacement = await startLocalEntryForHelper();
+      try {
+        const started = await macHelper.start({
+          port: old.port, targetPort: replacement.localPort, domains: old.domains, ownerPid: process.pid,
+        });
+        helperTunnel = {...replacement, port: started.port || old.port, domains: [...old.domains]};
+        await closeHelperEntry(old);
+        return true;
+      } catch (error) {
+        await closeHelperEntry(replacement);
+        throw error;
+      }
+    }
     if (!inProcess) return false;
     const current = inProcess;
     const savedDomains = [...current.domains];

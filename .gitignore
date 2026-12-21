@@ -9,6 +9,7 @@ dist/
 .cache/
 .state/
 native/routepeer/bin/
+native/helper/macos/bin/
 native/virtualdj/build/
 native/launcher/windows/payload.zip
 native/launcher/windows/payload.sha256
