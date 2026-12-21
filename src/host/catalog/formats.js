@@ -51,6 +51,8 @@ function createProviderCatalog(provider) {
     playlist: (id) => call('getPlaylist', id),
     playlistTracks: (id, page) => call('getPlaylistTracks', id, page),
     userPlaylists: (uid, page) => call('getUserPlaylists', uid, page),
+    userPlaylistsRaw: (uid, page) => call('getUserPlaylists', uid, page),
+    projectPlaylist: (row) => row,
     likedTracks: (uid, page) => call('getLikedTracks', uid, page),
     resolveTrackId: (id) => id,
   };
@@ -192,6 +194,12 @@ function createCatalog(client, provider, {providerName, chartId, idMapPath} = {}
       const result = await call('getUserPlaylists', uid, query);
       return mapPage(result, (row) => playlistInfo(row));
     },
+    async userPlaylistsRaw(uid, options = {}) {
+      const page = pagination(options.limit == null ? 50 : options.limit, options.offset == null ? 0 : options.offset);
+      const query = options.signal ? {...page, signal: options.signal} : page;
+      return call('getUserPlaylists', uid, query);
+    },
+    projectPlaylist: (row) => playlistInfo(row),
     resolveTrackId,
     close() { idMap?.close(); },
   };

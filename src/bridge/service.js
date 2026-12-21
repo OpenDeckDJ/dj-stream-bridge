@@ -366,16 +366,22 @@ function createServices(client, {
     work,
   );
 
+  const normalizeOwnerId = (providerName, playlistId) => {
+    const raw = String(playlistId).replace(/^pl_/, '');
+    const pfx = providerName + ':';
+    return raw.startsWith(pfx) ? raw.slice(pfx.length) : raw;
+  };
+
   function rememberPlaylistOwner(providerName, playlistId, profileId) {
     if (!providerName || playlistId == null || !profileId) return;
-    const key = providerName + ':' + String(playlistId);
+    const key = providerName + ':' + normalizeOwnerId(providerName, playlistId);
     playlistOwners.set(key, profileId);
     if (playlistOwners.size > 8000) playlistOwners.delete(playlistOwners.keys().next().value);
   }
 
   function resolvePlaylistOwner(providerName, playlistId) {
     if (!providerName || playlistId == null) return null;
-    const id = playlistOwners.get(providerName + ':' + String(playlistId));
+    const id = playlistOwners.get(providerName + ':' + normalizeOwnerId(providerName, playlistId));
     if (!id || typeof accounts.listProfiles !== 'function') return null;
     try {
       const {profiles: list} = accounts.listProfiles(providerName, {includeSecrets: true});
@@ -430,6 +436,9 @@ function createServices(client, {
     const mergeLabel = cfg ? cfg.mergeLabel !== false : true;
     const libKey = libraryProfiles.map((p) => p.id + ':' + (p.revision || p.accountRevision || p.uid || '')).join('+');
     const pbKey = playbackProfile ? (playbackProfile.id + ':' + (playbackProfile.revision || playbackProfile.accountRevision || playbackProfile.uid || '')) : '';
+    const isDefaultLibrary = libraryProfiles.length === 1 && Boolean(defaultProfile) && libraryProfiles[0].id === defaultProfile.id;
+    // 曲库缓存键只按实际读取歌单的账号集合决定，避免同账号在不同 DJ 软件/槽位或仅改播放账号时重复全量拉取。
+    const libraryKey = isDefaultLibrary ? '' : ('lib:' + libKey + (libraryProfiles.length > 1 ? ':m' + (mergeLabel ? '1' : '0') : ''));
     return {
       hasOverride,
       client: ctx?.client || null,
@@ -439,7 +448,7 @@ function createServices(client, {
       mergeLabel,
       libKey,
       pbKey,
-      policyKey: hasOverride ? ('slot:' + (ctx.client || '') + ':' + (ctx.slot || '') + ':' + libKey + '|pb:' + pbKey) : '',
+      policyKey: libraryKey,
     };
   }
 

@@ -358,7 +358,11 @@ function createEntryHandler({
     const seen = new Set();
     const enqueue = (slotName, provider, client) => {
       if (!provider || !Array.isArray(services?.providerNames) || !services.providerNames.includes(provider)) return;
-      const key = slotName + ':' + provider;
+      const libPolicy = typeof services?.slotAccountPolicy === 'function'
+        ? services.slotAccountPolicy(provider, {client: client || 'default', slot: slotName})
+        : null;
+      // TIDAL 与 SoundCloud 共享同一原始歌单快照缓存：按「平台 + 歌单账号集」去重，避免启动预热翻倍拉取。
+      const key = provider + '\0' + (libPolicy?.policyKey || '');
       if (seen.has(key)) return;
       seen.add(key);
       const gw = slotName === 'two' ? soundcloudFor(provider) : tidalFor(provider);

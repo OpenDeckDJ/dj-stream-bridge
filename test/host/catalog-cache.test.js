@@ -165,8 +165,45 @@ test('collectPlaylistSnapshot parallelizes known-total pages in order and SWR ig
     },
   });
   assert.deepEqual(stale, {v: 1});
+  assert.equal(cache.isRefreshing({provider: 'amber', accountRevision: 'a1.1', kind: 'library', offset: 0, limit: 1}), true);
   caller.abort(); // Simulates HTTP response finishing immediately after returning cached value
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(bgAborted, false);
+  assert.equal(cache.isRefreshing({provider: 'amber', accountRevision: 'a1.1', kind: 'library', offset: 0, limit: 1}), false);
   assert.deepEqual(await cache.read({provider: 'amber', accountRevision: 'a1.1', kind: 'library', offset: 0, limit: 1, load: () => ({v: 99})}), {v: 2});
+});
+
+test('headProbe skips redundant 50-item probe when SWR background refresh is already in flight', async () => {
+  const {createGatewayHelpers} = require('../../src/bridge/gateways/shared');
+  const {createProviderCatalog} = require('../../src/host/catalog/formats');
+  let clock = 1000;
+  const cache = createCatalogCache({now: () => clock, libraryFreshMs: 100, libraryStaleMs: 10_000});
+  const limits = [];
+  const provider = {
+    async getUserPlaylists(_uid, {limit, offset}) {
+      limits.push(limit);
+      await new Promise((r) => setTimeout(r, 25));
+      return {items: [{provider: 'amber', id: 'p1', title: 'List 1', trackCount: 5}], total: 1, limit, offset};
+    },
+  };
+  const gw = createGatewayHelpers({
+    services: {accounts: {currentProvider: () => ({uid: '1'})}, accountRevisionOf: () => 'a1.rev'},
+    primary: 'amber',
+    catalog: createProviderCatalog(provider),
+    libraryCache: cache,
+    cacheScope: 'sc',
+    probeCooldownMs: 1,
+  });
+
+  await gw.cachedUserPlaylists('1', 50, 0);
+  assert.deepEqual(limits, [100]);
+
+  // Advance past LIBRARY_FRESH_MS so read() triggers SWR background refresh (limit=100)
+  clock += 200;
+  await new Promise((r) => setTimeout(r, 10));
+  await gw.cachedUserPlaylists('1', 50, 0);
+  await new Promise((r) => setTimeout(r, 60));
+
+  // Only SWR's limit=100 ran; no redundant concurrent limit=50 headProbe fired
+  assert.deepEqual(limits, [100, 100]);
 });

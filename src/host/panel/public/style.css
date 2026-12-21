@@ -654,7 +654,10 @@ details[open] > summary::after { transform: rotate(225deg); margin-top: 4px; }
   overflow: hidden;
 }
 #welcome[open] { outline: none; animation: enter-panel .42s cubic-bezier(.16, 1, .3, 1); }
-#welcome::backdrop { background: radial-gradient(circle at 50% 35%, #181c26e6, #0a0b0ef2); backdrop-filter: blur(8px); }
+#welcome.welcome-exit { animation: exit-panel .26s cubic-bezier(.4, 0, .2, 1) forwards; }
+#welcome::backdrop { background: radial-gradient(circle at 50% 35%, #181c26e6, #0a0b0ef2); backdrop-filter: blur(8px); transition: opacity .26s ease; }
+#welcome.welcome-exit::backdrop { opacity: 0; }
+#welcome[open] ~ #activity { display: none !important; }
 .welcome-stage {
   position: relative;
   display: flex;
@@ -684,8 +687,8 @@ details[open] > summary::after { transform: rotate(225deg); margin-top: 4px; }
   place-items: center;
   transform-style: preserve-3d;
   animation:
-    platter-drop .65s cubic-bezier(.16, 1, .3, 1) both,
-    deck-helix-orbit 2.4s ease-in-out .62s infinite;
+    platter-drop .45s cubic-bezier(.16, 1, .3, 1) both,
+    deck-helix-orbit 2.2s ease-in-out .38s infinite;
 }
 .deck-platter {
   position: relative;
@@ -840,3 +843,4 @@ details[open] > summary::after { transform: rotate(225deg); margin-top: 4px; }
   100% { transform: scaleY(1); opacity: 1; }
 }
 @keyframes enter-panel { from { opacity: 0; transform: translateY(8px) scale(.97); } }
+@keyframes exit-panel { to { opacity: 0; transform: translateY(-6px) scale(1.03); } }

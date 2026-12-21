@@ -308,6 +308,10 @@ function createCatalogCache(options = {}) {
 
   return {
     read, invalidate, invalidateProvider, currentEpoch, dedupePlaylists, dedupeTracks,
+    isRefreshing: (request) => {
+      const key = cacheKey(request);
+      return inflight.has(key) || refreshInflight.has(key);
+    },
     size: () => (pruneEntries(true), entries.size),
     registerInvalidator: (provider, fn) => (invalidators.set(provider, fn), () => { if (invalidators.get(provider) === fn) invalidators.delete(provider); }),
     clear() {

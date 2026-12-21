@@ -1606,3 +1606,18 @@ test('纯 Node Windows .syso 资源编译器生成无负节号 COFF，包含图�
     assert.ok(syso.includes(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])));
   }
 });
+
+test('跳过代理提示后仍然全程播放 3D 螺旋盘片开屏加载动画并平滑退出', () => {
+  const pubDir = path.join(__dirname, '../../src/host/panel/public');
+  const appJs = fs.readFileSync(path.join(pubDir, 'app.js'), 'utf8');
+  const css = fs.readFileSync(path.join(pubDir, 'style.css'), 'utf8');
+  assert.match(appJs, /openWelcomeSplash\(/);
+  assert.match(appJs, /closeWelcomeSplash\(\{minDurationMs:\s*1800\}\)/);
+  // 即使 boot.showProxyNotice 为 false，也不会跳过 openWelcomeSplash，而是保持开屏直到 sync 完成
+  const mainBody = appJs.slice(appJs.indexOf('async function main()'));
+  assert.ok(mainBody.indexOf('openWelcomeSplash(') < mainBody.indexOf('/panel/v1/bootstrap'));
+  assert.ok(mainBody.indexOf('await sync(') < mainBody.indexOf('closeWelcomeSplash({minDurationMs: 1800})'));
+  assert.match(css, /#welcome\.welcome-exit/);
+  assert.match(css, /#welcome\[open\]\s*~\s*#activity/);
+  assert.match(css, /deck-helix-orbit/);
+});

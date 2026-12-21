@@ -528,3 +528,75 @@ test('external browser /__login/* QR flow never passes through on TIDAL/SoundClo
 
   assert.deepEqual(upstreamHits, []);
 });
+
+test('TIDAL and SoundCloud share one raw library snapshot across default slot overrides and prewarm', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-entry-shared-lib-'));
+  let upstreamCalls = 0;
+  const provider = {
+    authKind: 'cookie',
+    async getUserPlaylists(_uid, {limit = 100, offset = 0} = {}) {
+      upstreamCalls += 1;
+      const items = offset === 0 ? [{
+        provider: 'alpha', id: 'pl-1', title: 'Shared Set', trackCount: 12,
+        cover: 'https://img.example/c.jpg', creator: {id: '100', name: 'DJ'},
+        owned: true, favorited: false, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-02T00:00:00.000Z',
+      }] : [];
+      return {items, total: 1, limit, offset};
+    },
+  };
+  const services = createServices('generic', {
+    stateDir: path.join(dir, 'state'),
+    sharedDir: path.join(dir, 'shared'),
+    providers: {alpha: provider},
+  });
+  const mainProf = services.accounts.addProfile('alpha', {uid: '100', nick: 'Main', cookie: 'MUSIC_U=main'}, {activate: true});
+  const vipProf = services.accounts.addProfile('alpha', {uid: '200', nick: 'VIP', cookie: 'MUSIC_U=vip'}, {activate: false});
+  // djay/serato explicitly select the default profile (and djay overrides only playbackProfileId)
+  services.slotAccounts.set('djay', 'one', {libraryProfileIds: [mainProf.id], playbackProfileId: vipProf.id, mergeLabel: true});
+  services.slotAccounts.set('djay', 'two', {libraryProfileIds: [mainProf.id], playbackProfileId: null, mergeLabel: true});
+  services.slotAccounts.set('serato', 'one', {libraryProfileIds: [mainProf.id], playbackProfileId: null, mergeLabel: true});
+  services.slotAccounts.set('serato', 'two', {libraryProfileIds: [mainProf.id], playbackProfileId: null, mergeLabel: true});
+
+  const liveSnapshot = {
+    hasClient: (c) => ['rekordbox', 'djay', 'serato'].includes(c),
+    get: (c, slot) => (['rekordbox', 'djay', 'serato'].includes(c) && (slot === 'one' || slot === 'two') ? {provider: 'alpha'} : null),
+  };
+  const handler = createEntryHandler({
+    services,
+    audioDir: path.join(dir, 'audio'),
+    bindingStore: {current: () => liveSnapshot},
+  });
+  const server = http.createServer(handler);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(async () => {
+    await new Promise((r) => { server.close(r); server.closeAllConnections?.(); });
+    services.close();
+    fs.rmSync(dir, {recursive: true, force: true});
+  });
+  const port = server.address().port;
+
+  // 1. Prewarm across 3 clients x 2 slots fetches upstream ONCE
+  await handler.prewarmLibraries();
+  assert.equal(upstreamCalls, 1);
+
+  // 2. djay TIDAL, djay SoundCloud, serato TIDAL, serato SoundCloud all hit the shared warm snapshot
+  const dTidal = await sendReq(port, {host: 'api.tidal.com', url: '/v1/users/1/playlistsAndFavoritePlaylists?limit=50&offset=0', headers: {'user-agent': 'djay/6.0.3'}});
+  const dSc = await sendReq(port, {host: 'api-partners.soundcloud.com', url: '/me/playlists?limit=50&offset=0', headers: {'user-agent': 'djay/6.0.3'}});
+  const sTidal = await sendReq(port, {host: 'api.tidal.com', url: '/v1/users/1/playlists?limit=50&offset=0', headers: {'user-agent': 'Serato DJ Pro/4.0'}});
+  const sSc = await sendReq(port, {host: 'api-partners.soundcloud.com', url: '/me/playlists?limit=50&offset=0', headers: {'user-agent': 'Serato DJ Pro/4.0'}});
+
+  assert.equal(dTidal.status, 200);
+  assert.equal(dTidal.body.items[0].playlist.uuid, 'pl_alpha:pl-1');
+  assert.equal(dSc.status, 200);
+  assert.equal(dSc.body.collection[0].title, 'Shared Set');
+  assert.equal(sTidal.status, 200);
+  assert.equal(sTidal.body.items[0].uuid, 'pl_alpha:pl-1');
+  assert.equal(sSc.status, 200);
+  assert.equal(sSc.body.collection[0].title, 'Shared Set');
+  assert.equal(upstreamCalls, 1);
+
+  // Playback override on djay:one still keeps its own playback key isolated
+  const pol = services.slotAccountPolicy('alpha', {client: 'djay', slot: 'one'});
+  assert.equal(pol.policyKey, '');
+  assert.equal(pol.playbackProfile.id, vipProf.id);
+});

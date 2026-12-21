@@ -55,20 +55,36 @@ async function api(path, options) {
   return payload.data;
 }
 
-async function showWelcome(showNotice) {
+let welcomeShownAt = 0;
+
+function openWelcomeSplash(subText = '正在连接本机曲库与 DJ 软件…') {
   const dialog = document.querySelector('#welcome');
-  const sub = dialog.querySelector('.welcome-sub');
-  dialog.addEventListener('cancel', (event) => event.preventDefault());
-  dialog.showModal();
-  if (!showNotice) {
-    if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      await new Promise((resolve) => setTimeout(resolve, 1100));
-    }
-    dialog.close();
-    return;
+  if (!dialog) return;
+  if (!dialog._cancelBound) {
+    dialog._cancelBound = true;
+    dialog.addEventListener('cancel', (event) => event.preventDefault());
   }
+  const sub = dialog.querySelector('.welcome-sub');
+  if (sub) {
+    sub.textContent = subText;
+    sub.hidden = false;
+  }
+  const noticeBox = document.querySelector('#proxy-notice');
+  if (noticeBox) noticeBox.hidden = true;
+  dialog.classList.remove('welcome-exit');
+  if (!dialog.open) {
+    welcomeShownAt = performance.now();
+    dialog.showModal();
+  }
+}
+
+async function waitProxyNotice() {
+  const dialog = document.querySelector('#welcome');
+  const sub = dialog?.querySelector('.welcome-sub');
+  const noticeBox = document.querySelector('#proxy-notice');
+  if (!dialog || !noticeBox) return;
   if (sub) sub.hidden = true;
-  document.querySelector('#proxy-notice').hidden = false;
+  noticeBox.hidden = false;
   const button = document.querySelector('#welcome-accept');
   const skip = document.querySelector('#welcome-skip');
   const deadline = performance.now() + 3000;
@@ -97,10 +113,28 @@ async function showWelcome(showNotice) {
           return;
         }
       }
-      dialog.close();
+      noticeBox.hidden = true;
+      if (sub) {
+        sub.textContent = '正在扫描 DJ 软件并连接本机曲库…';
+        sub.hidden = false;
+      }
       resolve();
     };
   });
+}
+
+async function closeWelcomeSplash({minDurationMs = 1800, immediate = false} = {}) {
+  const dialog = document.querySelector('#welcome');
+  if (!dialog || !dialog.open) return;
+  if (!immediate) {
+    const minMs = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 400 : minDurationMs;
+    const wait = minMs - (performance.now() - welcomeShownAt);
+    if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+    dialog.classList.add('welcome-exit');
+    await new Promise((resolve) => setTimeout(resolve, 260));
+  }
+  dialog.classList.remove('welcome-exit');
+  if (dialog.open) dialog.close();
 }
 
 async function exportLogsToDesktop(event) {
@@ -1919,50 +1953,62 @@ function renderSettings() {
 }
 
 async function main() {
-  const boot = await api('/panel/v1/bootstrap');
-  state.csrf = boot.csrfToken;
-  state.platform = boot.environment.platform;
-  state.upgradeNotice = boot.upgradeNotice || null;
-  await showWelcome(boot.showProxyNotice);
-  const exportButton = document.querySelector('#export-logs');
-  exportButton.addEventListener('click', exportLogsToDesktop);
-  exportButton.disabled = false;
-  const source = new EventSource('/panel/v1/events');
-  state.eventSource = source;
-  source.onmessage = (event) => {
-    state.log += event.data + '\n';
-    const log = document.querySelector('#log');
-    if (log) log.textContent = state.log;
-    try {
-      const parsed = JSON.parse(event.data);
-      if (parsed && parsed.kind === 'shutdown') showExited();
-      else if (parsed && parsed.kind === 'gateway' && !state.busy && !state.exited) {
-        api('/panel/v1/gateway').then((gw) => {
-          state.gateway = gw;
-          if (!gw.running) state.refreshNeeded = false;
-          paint();
-        }).catch(() => {});
-      }
-    } catch {}
-  };
-  let probeTimer = null;
-  source.onerror = () => {
-    if (state.exited || probeTimer) return;
-    probeTimer = setTimeout(async () => {
-      probeTimer = null;
-      if (state.exited) return;
+  openWelcomeSplash('正在启动 DJ 音乐桥…');
+  let keepSplashForExit = false;
+  try {
+    const boot = await api('/panel/v1/bootstrap');
+    state.csrf = boot.csrfToken;
+    state.platform = boot.environment.platform;
+    state.upgradeNotice = boot.upgradeNotice || null;
+    if (boot.showProxyNotice) await waitProxyNotice();
+    else {
+      const sub = document.querySelector('#welcome .welcome-sub');
+      if (sub) sub.textContent = '正在扫描 DJ 软件并连接本机曲库…';
+    }
+    const exportButton = document.querySelector('#export-logs');
+    exportButton.addEventListener('click', exportLogsToDesktop);
+    exportButton.disabled = false;
+    const source = new EventSource('/panel/v1/events');
+    state.eventSource = source;
+    source.onmessage = (event) => {
+      state.log += event.data + '\n';
+      const log = document.querySelector('#log');
+      if (log) log.textContent = state.log;
       try {
-        const res = await fetch('/panel/v1/bootstrap', {headers: {accept: 'application/json'}});
-        if (!res.ok) return;
-      } catch {
-        showExited();
-      }
-    }, 600);
-  };
-  state.audio = await api('/panel/v1/audio');
-  await sync({scan: true, start: true});
-  state.tab = state.clients.some((c) => activeSlots(c).length) ? 'home' : 'wizard';
-  paint(true);
+        const parsed = JSON.parse(event.data);
+        if (parsed && parsed.kind === 'shutdown') showExited();
+        else if (parsed && parsed.kind === 'gateway' && !state.busy && !state.exited) {
+          api('/panel/v1/gateway').then((gw) => {
+            state.gateway = gw;
+            if (!gw.running) state.refreshNeeded = false;
+            paint();
+          }).catch(() => {});
+        }
+      } catch {}
+    };
+    let probeTimer = null;
+    source.onerror = () => {
+      if (state.exited || probeTimer) return;
+      probeTimer = setTimeout(async () => {
+        probeTimer = null;
+        if (state.exited) return;
+        try {
+          const res = await fetch('/panel/v1/bootstrap', {headers: {accept: 'application/json'}});
+          if (!res.ok) return;
+        } catch {
+          showExited();
+        }
+      }, 600);
+    };
+    state.audio = await api('/panel/v1/audio');
+    await sync({scan: true, start: true});
+    state.tab = state.clients.some((c) => activeSlots(c).length) ? 'home' : 'wizard';
+    paint(true);
+    keepSplashForExit = true;
+    await closeWelcomeSplash({minDurationMs: 1800});
+  } finally {
+    if (!keepSplashForExit) await closeWelcomeSplash({immediate: true});
+  }
 }
 
 run('正在查找 DJ 软件…', main);

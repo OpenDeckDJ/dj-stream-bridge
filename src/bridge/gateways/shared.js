@@ -15,6 +15,7 @@ const {recordDiagnostic} = require('../../host/diagnostics');
 const AVAILABILITY = new Set(['full', 'preview', 'unavailable', 'unknown']);
 const KNOWN_CLIENTS = new Set(['rekordbox', 'serato', 'djay', 'virtualdj', 'traktor']);
 const encoderCache = new Map();
+const sharedHeadProbes = new WeakMap();
 
 function sendJson(res, status, value) {
   const text = JSON.stringify(value);
@@ -383,7 +384,17 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
   const headProbeCooldown = Number.isFinite(probeCooldownMs)
     ? probeCooldownMs
     : (process.env.BRIDGE_PLAYLIST_PROBE_MS != null ? Number(process.env.BRIDGE_PLAYLIST_PROBE_MS) : 20_000);
-  const headProbes = new Map();
+  const canShareRaw = typeof catalog?.userPlaylistsRaw === 'function' && typeof catalog?.projectPlaylist === 'function';
+  let headProbes;
+  if (canShareRaw && libraryCache && typeof libraryCache === 'object') {
+    headProbes = sharedHeadProbes.get(libraryCache);
+    if (!headProbes) {
+      headProbes = new Map();
+      sharedHeadProbes.set(libraryCache, headProbes);
+    }
+  } else {
+    headProbes = new Map();
+  }
   const itemStampOf = (row) => {
     const id = String(row?.id ?? row?.uuid ?? '');
     const count = row?.trackCount ?? row?.numberOfTracks ?? '';
@@ -473,7 +484,9 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
     const {limit, offset} = page;
     const started = Date.now();
     try {
-      const result = await catalog.userPlaylists(uid, page);
+      const result = canShareRaw
+        ? await catalog.userPlaylistsRaw(uid, page)
+        : await catalog.userPlaylists(uid, page);
       const total = result.totalNumberOfItems ?? result.total;
       const count = result.items.length;
       const invalid = (result.offset != null && Number(result.offset) !== offset) || (!count && offset < total);
@@ -484,12 +497,15 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
       throw err;
     }
   };
+  const libraryQuery = () => (canShareRaw ? '' : scopedQuery(''));
   const cachedUserPlaylists = (uid, limit, offset, signal, {withAccount = false, reverse = false} = {}) => {
     checkSync();
     const toPage = (snapshot) => {
+      const rawItems = snapshot?.items || [];
+      const projectedItems = canShareRaw ? rawItems.map((row) => catalog.projectPlaylist(row)) : rawItems;
       const orderedItems = typeof services?.playlistOrder?.apply === 'function'
-        ? services.playlistOrder.apply(primary, snapshot?.items || [], {forGateway: true})
-        : (snapshot?.items || []);
+        ? services.playlistOrder.apply(primary, projectedItems, {forGateway: true})
+        : projectedItems;
       const finalItems = reverse && orderedItems.length > 1 ? [...orderedItems].reverse() : orderedItems;
       const orderedSnap = finalItems === snapshot?.items ? snapshot : {...snapshot, items: finalItems};
       const page = sliceSnapshot(orderedSnap, limit, offset);
@@ -527,7 +543,7 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
       const read = libraryCache && typeof libraryCache.read === 'function'
         ? libraryCache.read({
           provider: primary, accountRevision: accountRevision(), kind: 'library',
-          rawResourceId: 'merged:' + list.map((a) => a.id || uidFrom(a) || '').join(','), query: scopedQuery(''),
+          rawResourceId: 'merged:' + list.map((a) => a.id || uidFrom(a) || '').join(','), query: libraryQuery(),
           offset: 0, limit: 1, signal, load: loadMerged,
         })
         : loadMerged(signal);
@@ -537,7 +553,14 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
     const effectiveUid = (p?.hasOverride && uidFrom(single)) || uid;
     const useAcct = withAccount || Boolean(p?.hasOverride && single);
     const fetchPage = (page) => (useAcct ? runAsAccount(single, () => fetchLibraryPage(effectiveUid, page), true) : fetchLibraryPage(effectiveUid, page));
-    const probeKey = [primary, accountRevision() || '', scopedQuery(''), String(effectiveUid == null ? '' : effectiveUid)].join('\0');
+    const libQuery = libraryQuery();
+    const accRev = accountRevision();
+    const libResourceId = 'all:' + String(effectiveUid == null ? '' : effectiveUid);
+    const libKeyReq = {
+      provider: primary, accountRevision: accRev, kind: 'library',
+      rawResourceId: libResourceId, query: libQuery, offset: 0, limit: 1,
+    };
+    const probeKey = [primary, accRev || '', libQuery, String(effectiveUid == null ? '' : effectiveUid)].join('\0');
     const tagOwners = (snapshot) => {
       if (single?.id && Array.isArray(snapshot?.items)) {
         for (const row of snapshot.items) {
@@ -558,6 +581,11 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
       if (offset !== 0 || !(headProbeCooldown > 0) || !libraryCache || typeof libraryCache.invalidate !== 'function') return;
       const entry = headProbes.get(probeKey);
       if (!entry || entry.inflight || Date.now() - entry.checkedAt < headProbeCooldown) return;
+      // 刚触发 SWR 或已有全量歌单刷新在途时，不再并行发起冗余的 50 条头部探测。
+      if (libraryCache.isRefreshing?.(libKeyReq)) {
+        entry.checkedAt = Date.now();
+        return;
+      }
       entry.checkedAt = Date.now();
       const job = (async () => {
         try {
@@ -567,20 +595,20 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
           const totalChanged = nextFp.total != null && entry.total != null && nextFp.total !== entry.total;
           const sigChanged = nextFp.sig !== entry.sig;
           if (!totalChanged && !sigChanged) return;
+          if (libraryCache.isRefreshing?.(libKeyReq)) return;
           // 仅精准失效发生曲目数或更新时间变化的单个歌单，同时后台并行刷新歌单全量快照。
           for (const [id, stamp] of nextFp.stamps) {
             if (entry.stamps.has(id) && entry.stamps.get(id) !== stamp) {
               const rawPid = id.replace(/^pl_/, '').replace(new RegExp('^' + primary + ':'), '');
-              libraryCache.invalidate({provider: primary, accountRevision: accountRevision(), kinds: ['playlist'], rawResourceId: id});
-              if (rawPid !== id) libraryCache.invalidate({provider: primary, accountRevision: accountRevision(), kinds: ['playlist'], rawResourceId: rawPid});
+              for (const rid of new Set([id, rawPid, primary + ':' + rawPid, 'pl_' + primary + ':' + rawPid])) {
+                libraryCache.invalidate({provider: primary, accountRevision: accRev, kinds: ['playlist'], rawResourceId: rid});
+              }
               try { currentProvider()?.invalidateCache?.({rawResourceId: rawPid}); } catch {}
             }
           }
-          libraryCache.invalidate({provider: primary, accountRevision: accountRevision(), kinds: ['library']});
+          libraryCache.invalidate({provider: primary, accountRevision: accRev, kinds: ['library']});
           await libraryCache.read({
-            provider: primary, accountRevision: accountRevision(), kind: 'library',
-            rawResourceId: 'all:' + String(effectiveUid == null ? '' : effectiveUid), query: scopedQuery(''),
-            offset: 0, limit: 1, background: true,
+            ...libKeyReq, background: true,
             load: (inner) => collectPlaylistSnapshot(fetchPage, {signal: inner, pageSize: 100}).then(tagOwners),
           });
         } catch {}
@@ -593,9 +621,7 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
     const wasLoaded = headProbes.has(probeKey);
     const read = libraryCache && typeof libraryCache.read === 'function'
       ? libraryCache.read({
-        provider: primary, accountRevision: accountRevision(), kind: 'library',
-        rawResourceId: 'all:' + String(effectiveUid == null ? '' : effectiveUid), query: scopedQuery(''),
-        offset: 0, limit: 1, signal,
+        ...libKeyReq, signal,
         load: (inner) => collectPlaylistSnapshot(fetchPage, {signal: inner, pageSize: 100}).then(tagOwners),
       })
       : collectPlaylistSnapshot(fetchPage, {signal, pageSize: 100}).then(tagOwners);
