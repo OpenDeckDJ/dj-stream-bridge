@@ -1620,4 +1620,6 @@ test('跳过代理提示后仍然全程播放 3D 螺旋盘片开屏加载动画�
   assert.match(css, /#welcome\.welcome-exit/);
   assert.match(css, /#welcome\[open\]\s*~\s*#activity/);
   assert.match(css, /deck-helix-orbit/);
+  assert.doesNotMatch(css, /animation:\s*none\s*!important/);
+  assert.doesNotMatch(appJs, /prefers-reduced-motion/);
 });

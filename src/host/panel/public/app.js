@@ -127,8 +127,7 @@ async function closeWelcomeSplash({minDurationMs = 1800, immediate = false} = {}
   const dialog = document.querySelector('#welcome');
   if (!dialog || !dialog.open) return;
   if (!immediate) {
-    const minMs = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 400 : minDurationMs;
-    const wait = minMs - (performance.now() - welcomeShownAt);
+    const wait = minDurationMs - (performance.now() - welcomeShownAt);
     if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
     dialog.classList.add('welcome-exit');
     await new Promise((resolve) => setTimeout(resolve, 260));

@@ -635,9 +635,7 @@ details[open] > summary::after { transform: rotate(225deg); margin-top: 4px; }
   .wizard-card .card-foot .actions { flex: 1; }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation: none !important; transition: none !important; }
-}
+/* 保留加载盘片与开屏 3D 动效，避免 macOS/Windows 开启“减弱动态效果”后进度指示器静止像卡死 */
 #welcome {
   box-sizing: border-box;
   width: min(520px, calc(100vw - 32px));
