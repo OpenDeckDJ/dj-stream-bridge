@@ -12,6 +12,9 @@ const {profiles} = require('../router');
 const CHECKS = new Set(['catalog', 'entry', 'directory', 'certificate', 'plugin', 'proxy', 'recovery', 'discover', 'health', 'login']);
 const STATES = new Set(['pass', 'fail', 'skipped', 'pending', 'not_tested']);
 const PLUGIN_STATES = new Set(['installed', 'missing', 'protected', 'not_tested']);
+const PLUGIN_ID = /^[a-z0-9][a-z0-9-]{1,31}$/;
+const PLUGIN_VER = /^[0-9A-Za-z._-]{1,24}$/;
+const PLUGIN_DATE = /^\d{4}-\d{2}-\d{2}$/;
 
 async function desktopDirectory() {
   if (os.platform() !== 'win32') return path.join(os.homedir(), 'Desktop');
@@ -35,7 +38,7 @@ function safeVersion(value) {
   return /^\d{1,5}(\.\d{1,6}){0,3}$/.test(normalized) ? normalized : '未知';
 }
 
-function formatLog(at, {audio, clients, selected, health, certificate, plugin, gateway, events}) {
+function formatLog(at, {audio, clients, selected, health, certificate, plugin, gateway, installedPlugins, events}) {
   const lines = [
     'DJ Music Bridge 程序日志  v' + version,
     '导出时间（UTC）  ' + at,
@@ -69,6 +72,19 @@ function formatLog(at, {audio, clients, selected, health, certificate, plugin, g
       plannedDomains: Array.isArray(gateway.domains) ? gateway.domains.length : 0,
     };
     lines.push('', '【当前网关状态】', fields(gwFields));
+  }
+
+  if (Array.isArray(installedPlugins)) {
+    const validPlugins = installedPlugins.filter((p) => p && typeof p.id === 'string' && PLUGIN_ID.test(p.id));
+    if (validPlugins.length) {
+      lines.push('', '【已安装曲库插件】');
+      for (const p of validPlugins) {
+        lines.push(p.id + '  ' + fields({
+          version: typeof p.version === 'string' && PLUGIN_VER.test(p.version) ? p.version : '未标注',
+          releaseDate: typeof p.releaseDate === 'string' && PLUGIN_DATE.test(p.releaseDate) ? p.releaseDate : '未知',
+        }));
+      }
+    }
   }
 
   lines.push('', '【近期操作与播放事件（UTC）】');

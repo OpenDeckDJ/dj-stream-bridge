@@ -415,15 +415,22 @@ function createPanelServer(options = {}) {
       if (!providerMap.has(acc.providerId)) providerMap.set(acc.providerId, acc.displayName || acc.providerId);
     }
     const installed = options.pluginsDir
-      ? installedPluginsInDir(options.pluginsDir).map(({id, displayName, fileName, size, updatedAt}) => ({id, displayName, fileName, size, updatedAt}))
+      ? installedPluginsInDir(options.pluginsDir).map(({id, displayName, version, releaseDate, fileName, size, updatedAt}) => ({
+        id, displayName, version: version || null, releaseDate: releaseDate || null, fileName, size, updatedAt,
+      }))
       : [];
+    const installedById = new Map(installed.map((item) => [item.id, item]));
     for (const item of installed) {
       if (!providerMap.has(item.id)) providerMap.set(item.id, item.displayName || item.id);
     }
     return {
       revision: base.revision || 0, clients: [...byClient.values()],
       providers: [...providerMap.keys()],
-      providerOptions: [...providerMap].map(([id, displayName]) => ({id, displayName, installed: providers.has(id)})),
+      providerOptions: [...providerMap].map(([id, displayName]) => ({
+        id, displayName, installed: providers.has(id),
+        version: installedById.get(id)?.version || null,
+        releaseDate: installedById.get(id)?.releaseDate || null,
+      })),
       installedPlugins: installed,
       slotAccounts: slotAccounts.getAll(),
       pluginsDir: options.pluginsDir || null,
@@ -564,7 +571,9 @@ function createPanelServer(options = {}) {
         try {
           const saved = await installer({fileName: typeof item.fileName === 'string' ? item.fileName : 'plugin.js', content: item.content});
           const itemResult = {
-            id: saved.id, displayName: saved.displayName, fileName: saved.fileName,
+            id: saved.id, displayName: saved.displayName,
+            version: saved.version || null, releaseDate: saved.releaseDate || null,
+            fileName: saved.fileName,
             replaced: Boolean(saved.replaced), unchanged: Boolean(saved.unchanged), previousFileName: saved.previousFileName || null,
             size: saved.size || 0, hostReloaded: Boolean(saved.hostReloaded),
             gatewayReloaded: Boolean(saved.gatewayReloaded), needsGatewayRestart: Boolean(saved.needsGatewayRestart),
@@ -702,16 +711,31 @@ function createPanelServer(options = {}) {
       note(res, {kind: 'logout', affected: (result.affected || []).length}, {count: (result.affected || []).length});
       return ok(res, {...result, bindings: bindings.snapshot()});
     }
+    if (m === 'POST' && r === '/panel/v1/catalog/sync') {
+      res.panelAction = 'catalog_sync';
+      const synced = typeof options.onSyncCatalog === 'function' ? await options.onSyncCatalog() : null;
+      const at = synced?.at || new Date().toISOString();
+      note(res, {kind: 'catalog_sync', at}, {status: 'pass'});
+      return ok(res, {synced: true, at});
+    }
     if (m === 'GET' && r === '/panel/v1/cache') return ok(res, cache.status());
     if (m === 'POST' && r === '/panel/v1/cache/clear') {
       res.panelAction = 'cache';
-      const cleared = await cache.clear((await jsonBody(req)).scope);
-      note(res, {kind: 'cache', removedEntries: cleared.removedEntries, skippedActive: cleared.skippedActive},
+      const scope = (await jsonBody(req)).scope;
+      const cleared = await cache.clear(scope);
+      let catalogSynced = false;
+      if ((scope === 'catalog' || scope === 'all') && typeof options.onSyncCatalog === 'function') {
+        await options.onSyncCatalog().catch(() => {});
+        catalogSynced = true;
+      }
+      note(res, {kind: 'cache', removedEntries: cleared.removedEntries, skippedActive: cleared.skippedActive, catalogSynced},
         {status: cleared.failedEntries ? 'fail' : 'pass', count: cleared.removedEntries});
-      return ok(res, cleared);
+      return ok(res, {...cleared, catalogSynced});
     }
     if (m === 'GET' && r === '/panel/v1/events') {
+      res.socket?.setNoDelay?.(true);
       res.writeHead(200, {...SECURITY_HEADERS, 'Content-Type': 'text/event-stream; charset=utf-8', Connection: 'keep-alive'});
+      res.flushHeaders?.();
       for (const entry of events) res.write('data: ' + JSON.stringify(entry) + '\n\n');
       streams.add(res);
       req.on('close', () => streams.delete(res));
@@ -741,9 +765,10 @@ function createPanelServer(options = {}) {
       }
       try {
         const currentGateway = await gateway.status().catch(() => null);
+        const installedPlugins = options.pluginsDir ? installedPluginsInDir(options.pluginsDir) : [];
         const result = await writeDesktopLog({
           audio: audioSettings.get(), clients: discovered, selected, health: lastHealth,
-          certificate: lastCert, plugin: lastPlugin, gateway: currentGateway, events: history,
+          certificate: lastCert, plugin: lastPlugin, gateway: currentGateway, installedPlugins, events: history,
         });
         recordPanel(res);
         return ok(res, result);
@@ -802,6 +827,8 @@ function createPanelServer(options = {}) {
         };
         res.once('finish', trigger);
         setTimeout(trigger, 150).unref?.();
+        send(res, 200, {ok: true, data: result, requestId: randomUUID()}, {Connection: 'close'});
+        return;
       }
       ok(res, result);
       return;
@@ -840,6 +867,47 @@ function createPanelServer(options = {}) {
     fail(res, 404, 'NOT_FOUND', '没有这个面板功能');
   });
 
+  let shutdownPromise = null;
+  function flushShutdown(reason = 'shutdown') {
+    if (shutdownPromise) return shutdownPromise;
+    shutdownPromise = (async () => {
+      const active = [...streams];
+      streams.clear();
+      if (!active.length) return;
+      const payload = 'data: ' + JSON.stringify({at: Date.now(), kind: 'shutdown', reason}) + '\n\n';
+      await Promise.race([
+        Promise.all(active.map((s) => new Promise((done) => {
+          if (s.destroyed || s.writableEnded) return done();
+          let settled = false;
+          let drainTimer = null;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            if (drainTimer) clearTimeout(drainTimer);
+            done();
+          };
+          const sock = s.socket;
+          s.once('error', finish);
+          sock?.once('close', finish);
+          try {
+            s.end(payload, () => {
+              try { sock?.end(); } catch {}
+              if (!sock || sock.destroyed) finish();
+              else {
+                drainTimer = setTimeout(finish, 120);
+                drainTimer.unref?.();
+              }
+            });
+          } catch {
+            finish();
+          }
+        }))),
+        new Promise((done) => setTimeout(done, 400).unref?.()),
+      ]);
+    })();
+    return shutdownPromise;
+  }
+
   server.on('close', () => { for (const s of streams) s.end(); streams.clear(); });
 
   return new Promise((resolve, reject) => {
@@ -855,13 +923,11 @@ function createPanelServer(options = {}) {
         },
         stopBridge,
         notifyShutdown(reason = 'shutdown') {
-          const payload = 'data: ' + JSON.stringify({at: Date.now(), kind: 'shutdown', reason}) + '\n\n';
-          for (const s of streams) { try { s.write(payload); } catch {} }
+          return flushShutdown(reason);
         },
         async close() {
           stopped = true;
-          const payload = 'data: ' + JSON.stringify({at: Date.now(), kind: 'shutdown', reason: 'shutdown'}) + '\n\n';
-          for (const s of streams) { try { s.write(payload); } catch {} }
+          await flushShutdown('shutdown');
           await new Promise((done) => { server.close(() => done()); server.closeAllConnections?.(); });
           if (startJob) await Promise.allSettled([startJob]);
         },

@@ -1402,3 +1402,122 @@ test('旧版本部署检测提示重置，支持一键重置重新部署，且�
   });
   assert.match(sseText, /"kind":"shutdown"/);
 });
+
+test('面板还原并退出时完整刷出 restore 与 shutdown SSE 事件，不因 closeAllConnections 丢包', async (t) => {
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const recovery = createRecoveryEngine({stateDir: path.join(dir, 'state'), mode: 'managed'});
+  let panel;
+  panel = await openPanel({
+    stateDir: path.join(dir, 'state'),
+    recovery,
+    onShutdown: async (reason) => {
+      await panel.notifyShutdown(reason);
+      await panel.close();
+    },
+  });
+  t.after(() => panel.close());
+  const session = await sessionFor(panel);
+
+  const ssePromise = new Promise((resolve, reject) => {
+    let data = '';
+    const req = http.get({
+      host: '127.0.0.1',
+      port: panel.port,
+      path: '/panel/v1/events',
+      headers: {host: '127.0.0.1:' + panel.port, cookie: session.cookie},
+    }, (res) => {
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => { data += chunk; });
+      res.on('end', () => resolve(data));
+      res.on('error', (err) => { if (data.includes('"kind":"shutdown"')) resolve(data); else reject(err); });
+      // Trigger restore+shutdown once SSE headers are received
+      setImmediate(() => {
+        request(panel.port, {
+          method: 'POST',
+          path: '/panel/v1/recovery/restore',
+          headers: writeHeaders(panel, session),
+          body: '{}',
+        }).catch(reject);
+      });
+    });
+    req.on('error', (err) => { if (data.includes('"kind":"shutdown"')) resolve(data); else reject(err); });
+  });
+
+  const sseText = await ssePromise;
+  assert.match(sseText, /"kind":"restore"/);
+  assert.match(sseText, /"kind":"shutdown"/);
+  assert.match(sseText, /"reason":"restore"/);
+});
+
+test('插件版本号与发布日期在列表、上传、桌面日志和一键同步曲库接口中完整展示', async (t) => {
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  t.mock.method(os, 'platform', () => 'darwin');
+  t.mock.method(os, 'homedir', () => dir);
+  const desktop = path.join(dir, 'Desktop');
+  const pluginsDir = path.join(dir, 'plugins');
+  fs.mkdirSync(desktop, {recursive: true});
+  fs.mkdirSync(pluginsDir, {recursive: true});
+  // Pre-install one legacy plugin without version/releaseDate
+  fs.writeFileSync(path.join(pluginsDir, 'legacy.js'),
+    'module.exports = {name: "legacy", displayName: "旧版曲库", createProvider() { return {searchTracks() { return {items: [], total: 0}; }}; }};');
+
+  let syncCalls = 0;
+  const panel = await openPanel({
+    stateDir: path.join(dir, 'state'),
+    pluginsDir,
+    onSyncCatalog: async () => { syncCalls += 1; return {at: '2026-12-22T00:00:00.000Z'}; },
+  });
+  t.after(() => panel.close());
+  const session = await sessionFor(panel);
+  const headers = writeHeaders(panel, session);
+
+  // Install a versioned plugin with releaseDate
+  const upload = await request(panel.port, {
+    method: 'POST',
+    path: '/panel/v1/plugins/install',
+    headers,
+    body: JSON.stringify({
+      files: [{
+        fileName: 'amber.js',
+        content: [
+          'const VERSION = "1.2.3";',
+          'const RELEASE_DATE = "2026-12-22";',
+          'module.exports = {name: "amber", version: VERSION, releaseDate: RELEASE_DATE, displayName: "琥珀曲库", createProvider() { return {searchTracks() { return {items: [], total: 0}; }}; }};',
+        ].join('\n'),
+      }],
+    }),
+  });
+  assert.equal(upload.status, 200);
+  assert.equal(upload.json.data.installed[0].version, '1.2.3');
+  assert.equal(upload.json.data.installed[0].releaseDate, '2026-12-22');
+
+  const bindings = await request(panel.port, {path: '/panel/v1/bindings', headers: {cookie: session.cookie}});
+  const amber = bindings.json.data.installedPlugins.find((p) => p.id === 'amber');
+  const legacy = bindings.json.data.installedPlugins.find((p) => p.id === 'legacy');
+  assert.equal(amber.version, '1.2.3');
+  assert.equal(amber.releaseDate, '2026-12-22');
+  assert.equal(legacy.version, null);
+  assert.equal(legacy.releaseDate, null);
+
+  // One-click catalog sync and catalog cache clear both trigger onSyncCatalog
+  const synced = await request(panel.port, {method: 'POST', path: '/panel/v1/catalog/sync', headers, body: '{}'});
+  assert.equal(synced.status, 200);
+  assert.equal(synced.json.data.synced, true);
+  assert.equal(syncCalls, 1);
+
+  const cleared = await request(panel.port, {method: 'POST', path: '/panel/v1/cache/clear', headers, body: JSON.stringify({scope: 'catalog'})});
+  assert.equal(cleared.status, 200);
+  assert.equal(cleared.json.data.catalogSynced, true);
+  assert.equal(syncCalls, 2);
+
+  // Desktop log includes sanitized plugin versions section
+  const exported = await request(panel.port, {method: 'POST', path: '/panel/v1/diagnostics/desktop', headers, body: '{}'});
+  assert.equal(exported.status, 200);
+  const log = fs.readFileSync(path.join(desktop, exported.json.data.fileName), 'utf8');
+  assert.match(log, /【已安装曲库插件】/);
+  assert.match(log, /amber\s+version=1\.2\.3\s+releaseDate=2026-12-22/);
+  assert.match(log, /legacy\s+version=未标注\s+releaseDate=未知/);
+  assert.match(log, /action=catalog_sync\s+status=pass/);
+});

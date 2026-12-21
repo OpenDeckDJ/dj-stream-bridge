@@ -95,6 +95,42 @@ function createServices(client, {
   const loginEpoch = new Map(), playbackTables = new Set();
   const catalogCache = createCatalogCache();
   const providerNames = Object.keys(registry);
+  const syncSignalPath = path.join(sharedDir, '.catalog-sync');
+  let lastSyncMtime = 0, lastSyncCheck = 0;
+  try { lastSyncMtime = fs.statSync(syncSignalPath).mtimeMs; } catch {}
+
+  function clearCatalogMemory() {
+    catalogCache.clear();
+    for (const name of Object.keys(registry)) {
+      try { registry[name]?.invalidateCache?.({provider: name, reason: 'sync'}); } catch {}
+    }
+  }
+
+  function syncCatalog({broadcast = true} = {}) {
+    clearCatalogMemory();
+    if (!broadcast) return;
+    try {
+      fs.mkdirSync(sharedDir, {recursive: true});
+      fs.writeFileSync(syncSignalPath, String(Date.now()) + '\n', {mode: 0o644});
+      lastSyncMtime = fs.statSync(syncSignalPath).mtimeMs;
+      lastSyncCheck = Date.now();
+    } catch {}
+  }
+
+  function checkExternalSync() {
+    const now = Date.now();
+    if (now - lastSyncCheck < 500) return false;
+    lastSyncCheck = now;
+    try {
+      const mtime = fs.statSync(syncSignalPath).mtimeMs;
+      if (mtime > lastSyncMtime) {
+        lastSyncMtime = mtime;
+        clearCatalogMemory();
+        return true;
+      }
+    } catch {}
+    return false;
+  }
 
   function authFor(name) {
     const provider = registry[name];
@@ -420,6 +456,7 @@ function createServices(client, {
     slotAccountPolicy, rememberPlaylistOwner, resolvePlaylistOwner, authKindOf, chartIdOf, curatedIdsOf, authFor, verifierFor,
     accountFor, credentialsFor, adoptProvider, providerNames, loginAvailable, logoutAvailable,
     beginSlotLogin, logoutProvider, accountRevisionOf, adoptLogin, attachPlayback, catalogCache,
+    syncCatalog, checkExternalSync,
     close() {
       slotLogin.close();
       for (const catalog of catalogs.values()) { try { catalog?.close?.(); } catch {} }

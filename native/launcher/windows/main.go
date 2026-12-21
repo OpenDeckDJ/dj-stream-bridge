@@ -362,7 +362,8 @@ func main() {
 	}
 
 	err = runTrayLoop(trayCallbacks{
-		onOpenPanel: func() { sendCmd("open") },
+		onOpenPanel:   func() { sendCmd("open") },
+		onSyncCatalog: func() { sendCmd("sync-catalog") },
 		onOpenPlugins: func() {
 			_ = os.MkdirAll(pluginsDir, 0o755)
 			explorer := "explorer.exe"

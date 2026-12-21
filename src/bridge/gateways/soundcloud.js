@@ -245,10 +245,22 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     };
   }
 
+  function latestIso(...vals) {
+    let best = '', bestMs = -Infinity;
+    for (const v of vals) {
+      if (typeof v !== 'string' || !v.trim()) continue;
+      const ms = Date.parse(v);
+      if (Number.isFinite(ms) && ms > bestMs) { bestMs = ms; best = v.trim(); }
+    }
+    return best;
+  }
+
   function playlistBody(row, tracks, {fixedNumeric} = {}) {
     const numeric = fixedNumeric ?? numericId(String(row.id), 'playlist');
     const creatorId = hashId('creator:' + (row.creator?.name || 'unknown'));
     const mapped = Array.isArray(tracks) ? tracks.map(trackBody) : [];
+    const createdAt = row.createdAt || '2020-01-01T00:00:00Z';
+    const lastModified = latestIso(row.trackUpdatedAt, row.updatedAt) || createdAt;
     return copyPlaylistMeta({
       id: numeric, kind: 'playlist', urn: 'soundcloud:playlists:' + numeric,
       title: row.title, description: row.description || '',
@@ -256,7 +268,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       duration: mapped.reduce((sum, item) => sum + Number(item.duration || 0), 0),
       is_album: false, playlist_type: 'playlist', set_type: 'playlist', sharing: 'public',
       artwork_url: artworkUrl(row.cover),
-      created_at: '2020-01-01T00:00:00Z', display_date: '2020-01-01T00:00:00Z', last_modified: '2020-01-01T00:00:00Z',
+      created_at: createdAt, display_date: createdAt, last_modified: lastModified,
       permalink_url: 'https://soundcloud.com/local/sets/' + numeric,
       user: {id: creatorId, kind: 'user', urn: 'soundcloud:users:' + creatorId, username: row.creator?.name || '本地桥', permalink_url: 'https://soundcloud.com/local'},
       tracks: mapped,
@@ -891,14 +903,21 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     return json(res, 200, {collection: [], next_href: null});
   }
 
-  return async function handler(req, res) {
+  async function handler(req, res) {
     try { await route(req, res, new URL(req.url, 'https://' + (req.headers.host || 'api.soundcloud.com'))); }
     catch (error) {
       log('[sc-error] ' + req.method + ' ' + (error.status || 502) + (error.code ? ' ' + error.code : ''));
       if (res.headersSent) { res.end(); return; }
       json(res, error.status || 502, {error: error.status && error.status < 500 ? error.message : '上游服务或媒体暂时不可用'});
     }
+  }
+  handler.prewarm = async () => {
+    const uid = gw.accountUid();
+    if (!uid) return false;
+    await gw.cachedUserPlaylists(uid, 100, 0, undefined, {withAccount: true});
+    return true;
   };
+  return handler;
 }
 
 const createSoundCloudServer = (options) => https.createServer(

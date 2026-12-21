@@ -82,15 +82,37 @@ function trackBody(track) {
   };
 }
 
+function tidalTimestamp(value, fallback = '2024-01-01T00:00:00.000+0000') {
+  if (typeof value !== 'string' || !value.trim()) return fallback;
+  const s = value.trim();
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?[+-]\d{4}$/.test(s)) return s;
+  const d = new Date(s);
+  if (!Number.isFinite(d.getTime())) return fallback;
+  return d.toISOString().replace(/Z$/, '+0000');
+}
+
+function latestIso(...vals) {
+  let best = '', bestMs = -Infinity;
+  for (const v of vals) {
+    if (typeof v !== 'string' || !v.trim()) continue;
+    const ms = Date.parse(v);
+    if (Number.isFinite(ms) && ms > bestMs) { bestMs = ms; best = v.trim(); }
+  }
+  return best;
+}
+
 function playlistBody(row) {
   const uuid = row.uuid || (row.id != null ? 'pl_' + row.id : '');
   const img = row.image || null;
   const creator = row.creator || {id: 1, name: 'bridge'};
   const ts = '2024-01-01T00:00:00.000+0000';
+  const created = tidalTimestamp(row.created || row.createdAt, ts);
+  const lastUpdated = tidalTimestamp(row.lastUpdated || latestIso(row.updatedAt, row.trackUpdatedAt), created);
+  const lastItemAddedAt = tidalTimestamp(row.lastItemAddedAt || row.trackUpdatedAt || row.updatedAt, lastUpdated);
   return copyPlaylistMeta({
     uuid, title: row.title, numberOfTracks: row.numberOfTracks ?? row.trackCount ?? 0,
     numberOfVideos: 0, description: row.description || '', duration: 0,
-    lastUpdated: row.lastUpdated || ts, created: row.created || ts, lastItemAddedAt: row.lastItemAddedAt || ts,
+    lastUpdated, created, lastItemAddedAt,
     image: img, squareImage: row.squareImage ?? img,
     type: row.type === 'EDITORIAL' ? 'EDITORIAL' : 'USER', publicPlaylist: true, sharingLevel: 'PUBLIC',
     url: 'https://listen.tidal.com/playlist/' + uuid,
@@ -574,13 +596,17 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
         const cursorOffset = cursorRaw != null && /^\d+$/.test(cursorRaw) ? Number(cursorRaw) : offset;
         const rows = await gw.cachedUserPlaylists(uid, limit, cursorOffset, requestSignal(req, res));
         const ts = '2024-01-01T00:00:00.000Z';
+        let latest = ts;
         const items = rows.items.map((row) => {
           const data = playlistBody(row);
-          return {id: data.uuid, trn: 'trn:playlist:' + data.uuid, itemType: 'PLAYLIST', addedAt: ts, lastModifiedAt: ts, name: data.title || '歌单', parent: null, data};
+          const itemUpdated = latestIso(row.trackUpdatedAt, row.updatedAt) || ts;
+          const itemAdded = row.createdAt || ts;
+          if (itemUpdated > latest) latest = itemUpdated;
+          return {id: data.uuid, trn: 'trn:playlist:' + data.uuid, itemType: 'PLAYLIST', addedAt: itemAdded, lastModifiedAt: itemUpdated, name: data.title || '歌单', parent: null, data};
         });
         const total = definedTotal(rows.totalNumberOfItems, rows.total, items.length);
         const nextCursor = Number.isFinite(total) && cursorOffset + items.length < total ? String(cursorOffset + items.length) : null;
-        return json(res, 200, {lastModifiedAt: ts, limit, offset: cursorOffset, totalNumberOfItems: total, cursor: nextCursor, items});
+        return json(res, 200, {lastModifiedAt: latest, limit, offset: cursorOffset, totalNumberOfItems: total, cursor: nextCursor, items});
       } catch (error) { return sendStrict(res, error); }
     }
 
@@ -777,7 +803,7 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
     return json(res, 200, emptyPage(limit, offset));
   }
 
-  return async function handler(req, res) {
+  async function handler(req, res) {
     try {
       if (!['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) return json(res, 405, {error: '仅支持读取与歌单写操作'});
       await route(req, res);
@@ -787,7 +813,14 @@ function createTidalGateway({services, providerName, audioDir = DEFAULT_AUDIO_DI
       log('[error] ' + status);
       json(res, status, {error: status === 502 ? '上游服务或媒体暂时不可用' : error.message});
     }
+  }
+  handler.prewarm = async () => {
+    const uid = gw.accountUid();
+    if (!uid) return false;
+    await gw.cachedUserPlaylists(uid, 50, 0);
+    return true;
   };
+  return handler;
 }
 
 function createGatewayServer(options) {

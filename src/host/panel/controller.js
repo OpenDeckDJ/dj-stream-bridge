@@ -447,6 +447,10 @@ async function runMaintenance(argv) {
     recordDiagnostic(stateDir, {kind: 'panel', action: 'verify', status: 'fail', code: error.code});
     console.error('启动时账号自检失败，请在面板中重新校验。');
   });
+  async function syncCatalog() {
+    return services?.syncCatalog?.() || {at: new Date().toISOString()};
+  }
+
   let closing;
   const panel = await createPanelServer({
     startupVerification,
@@ -454,16 +458,17 @@ async function runMaintenance(argv) {
     bindings: bindingApi(host?.bindings, root), accounts: accountsManager, audioSettings, cacheRoot: path.join(root, '.state', 'cache'),
     pluginsDir, onOpenPluginsDir: () => openFolder(pluginsDir),
     onInstallPlugin: installPlugin,
-    onShutdown: async () => stop(),
+    onSyncCatalog: syncCatalog,
+    onShutdown: async (reason) => stop(reason),
   });
 
   // The launcher sends shutdown and closes stdin. Both must await the same cleanup.
-  function shutdown() {
-    closing ??= closeResources();
+  function shutdown(reason = 'shutdown') {
+    closing ??= closeResources(reason);
     return closing;
   }
-  async function closeResources() {
-    panel.notifyShutdown?.('shutdown');
+  async function closeResources(reason = 'shutdown') {
+    await panel.notifyShutdown?.(reason);
     accountsManager.close?.();
     await panel.close();
     await gateway.stop({onlyIfManaged: true}).catch((e) => console.error('停止替换网关失败：' + e.message));
@@ -472,7 +477,7 @@ async function runMaintenance(argv) {
     const report = await recovery.restore(null, {scope: 'session'});
     await recordDiagnostic(stateDir, {kind: 'panel', action: 'shutdown', status: report.failed.length ? 'fail' : 'pass', failedCount: report.failed.length});
   }
-  const stop = () => shutdown().then(() => process.exit(0), (error) => {
+  const stop = (reason = 'shutdown') => shutdown(typeof reason === 'string' ? reason : 'shutdown').then(() => process.exit(0), (error) => {
     console.error(error.message);
     process.exit(1);
   });
@@ -488,7 +493,11 @@ async function runMaintenance(argv) {
         const cmd = buf.slice(0, nl).trim();
         buf = buf.slice(nl + 1);
         if (cmd === 'open') openPanel(panel.mintOpenUrl());
-        else if (cmd === 'restore') {
+        else if (cmd === 'sync-catalog') {
+          syncCatalog()
+            .then(() => recordDiagnostic(stateDir, {kind: 'panel', action: 'catalog_sync', status: 'pass'}))
+            .catch((error) => console.error('同步曲库失败：' + error.message));
+        } else if (cmd === 'restore') {
           panel.stopBridge().catch((error) => console.error('停止网关失败：' + error.message))
             .finally(() => recovery.restore(null, {scope: 'session'}).catch((error) => console.error('还原失败：' + error.message)));
         } else if (cmd === 'shutdown') stop();

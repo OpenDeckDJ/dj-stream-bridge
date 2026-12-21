@@ -427,3 +427,81 @@ test('TIDAL startup shapes (wrapped playlistsAndFavoritePlaylists, favorites/ids
   const secondSearch = await req('http://127.0.0.1:' + srv2.address().port + '/v1/search/tracks?query=x');
   assert.equal(secondSearch.body.items.find((x) => x.title === 'Song 186016').id, id186);
 });
+
+test('TIDAL 透传真实歌单时间戳，offset=0 轻量探测发现新增/改动歌单，且跨进程 syncCatalog 立即失效缓存', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-tidal-sync-'));
+  const stateDir = path.join(dir, 'state'), sharedDir = path.join(dir, 'shared');
+  const prevProbeEnv = process.env.BRIDGE_PLAYLIST_PROBE_MS;
+  process.env.BRIDGE_PLAYLIST_PROBE_MS = '15';
+  let srv = null, s1 = null, s2 = null;
+  t.after(async () => {
+    if (prevProbeEnv === undefined) delete process.env.BRIDGE_PLAYLIST_PROBE_MS;
+    else process.env.BRIDGE_PLAYLIST_PROBE_MS = prevProbeEnv;
+    if (srv) await new Promise((r) => { srv.close(r); srv.closeAllConnections?.(); });
+    s1?.close();
+    s2?.close();
+    fs.rmSync(dir, {recursive: true, force: true});
+  });
+
+  let playlists = [{
+    provider: 'amber', id: 'pl-1', title: 'Set One', trackCount: 1,
+    createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-12-20T10:00:00.000Z', trackUpdatedAt: '2026-12-20T10:30:00.000Z',
+  }];
+  let tracksByPl = {'pl-1': [makeTrack('t1')]};
+  let invalidateDetails = [];
+  const makeProv = () => ({
+    searchTracks: () => ({items: [], total: 0}),
+    getUserPlaylists: (_uid, {limit = 100, offset = 0} = {}) => ({items: playlists.slice(offset, offset + limit), total: playlists.length}),
+    getPlaylist: (id) => playlists.find((p) => p.id === id),
+    getPlaylistTracks: (id) => ({items: tracksByPl[id] || [], total: (tracksByPl[id] || []).length}),
+    getTrack: (id) => makeTrack(id),
+    invalidateCache: (detail) => invalidateDetails.push(detail || 'all'),
+  });
+
+  s1 = createServices('generic', {stateDir, sharedDir, providers: {amber: makeProv()}});
+  s1.accounts.saveProvider('amber', {uid: '42', cookie: 'session=ok'});
+  s2 = createServices('generic', {stateDir: path.join(dir, 'state2'), sharedDir, providers: {amber: makeProv()}});
+  srv = http.createServer(createTidalGateway({services: s1, providerName: 'amber', audioDir: path.join(dir, 'a')}));
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const base = 'http://127.0.0.1:' + srv.address().port;
+
+  // 1) Real timestamps propagate into TIDAL v1 and v2 payloads
+  const v1 = await req(base + '/v1/users/1/playlistsAndFavoritePlaylists?limit=50&offset=0');
+  assert.equal(v1.status, 200);
+  assert.equal(v1.body.items.length, 1);
+  assert.equal(v1.body.items[0].item.created, '2026-01-01T00:00:00.000+0000');
+  assert.equal(v1.body.items[0].item.lastUpdated, '2026-12-20T10:30:00.000+0000');
+  assert.equal(v1.body.items[0].item.lastItemAddedAt, '2026-12-20T10:30:00.000+0000');
+  const v2 = await req(base + '/v2/my-collection/playlists/folders');
+  assert.equal(v2.body.items[0].lastModifiedAt, '2026-12-20T10:30:00.000Z');
+  const trBefore = await req(base + '/v1/playlists/pl_amber:pl-1/tracks?limit=50&offset=0');
+  assert.equal(trBefore.body.items.length, 1);
+
+  // 2) Upstream adds a new playlist and appends a track to pl-1; after cooldown, offset=0 triggers head probe
+  await new Promise((r) => setTimeout(r, 30));
+  playlists = [
+    {provider: 'amber', id: 'pl-2', title: 'New Night Set', trackCount: 1, updatedAt: '2026-12-22T02:00:00.000Z'},
+    {...playlists[0], trackCount: 2, trackUpdatedAt: '2026-12-22T01:59:00.000Z'},
+  ];
+  tracksByPl['pl-1'] = [makeTrack('t1'), makeTrack('t2')];
+  await req(base + '/v1/users/1/playlists?limit=50&offset=0');
+  await new Promise((r) => setTimeout(r, 60));
+
+  const afterProbe = await req(base + '/v1/users/1/playlists?limit=50&offset=0');
+  assert.equal(afterProbe.body.items.length, 2);
+  assert.equal(afterProbe.body.items[0].title, 'New Night Set');
+  const trAfter = await req(base + '/v1/playlists/pl_amber:pl-1/tracks?limit=50&offset=0');
+  assert.equal(trAfter.body.items.length, 2);
+  assert.ok(invalidateDetails.some((d) => d && d.rawResourceId === 'pl-1'));
+
+  // 3) Cross-process sync signal from s2 invalidates s1 cache immediately without waiting for cooldown
+  playlists = [
+    ...playlists,
+    {provider: 'amber', id: 'pl-3', title: 'Instant Sync Set', trackCount: 0, updatedAt: '2026-12-22T03:00:00.000Z'},
+  ];
+  await new Promise((r) => setTimeout(r, 520));
+  s2.syncCatalog();
+  const afterSync = await req(base + '/v1/users/1/playlists?limit=50&offset=0');
+  assert.equal(afterSync.body.items.length, 3);
+  assert.equal(afterSync.body.items[2].title, 'Instant Sync Set');
+});

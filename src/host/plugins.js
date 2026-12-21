@@ -8,7 +8,38 @@ const {setTimeout: delay} = require('node:timers/promises');
 const MAX_PLUGIN_BYTES = 512 * 1024;
 const PLUGIN_NAME = /^[a-z0-9][a-z0-9-]{1,31}$/;
 const PLUGIN_FILE = /^[a-z0-9][a-z0-9-]{1,31}\.js$/;
+const PLUGIN_VERSION = /^[0-9A-Za-z._-]{1,24}$/;
+const PLUGIN_DATE = /^\d{4}-\d{2}-\d{2}$/;
 const loadedStamps = new Map();
+
+function sanitizeVersion(val) {
+  if (typeof val !== 'string') return null;
+  const trimmed = val.trim().replace(/^v/i, '');
+  return PLUGIN_VERSION.test(trimmed) ? trimmed : null;
+}
+
+function sanitizeReleaseDate(val) {
+  if (typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  return PLUGIN_DATE.test(trimmed) ? trimmed : null;
+}
+
+function extractStaticField(source, propName, pattern) {
+  const exportsIdx = source.lastIndexOf('module.exports');
+  const tail = exportsIdx >= 0 ? source.slice(exportsIdx) : source;
+  const resolveIdent = (ident) => {
+    const re = new RegExp('\\b(?:const|let|var)\\s+' + ident + '\\s*=\\s*[\'"]([^\'"]+)[\'"]');
+    const val = re.exec(source)?.[1] || null;
+    return val && pattern.test(val.trim()) ? val.trim() : null;
+  };
+  const direct = new RegExp('\\bexports\\.' + propName + '\\s*=\\s*[\'"]([^\'"]+)[\'"]').exec(source);
+  if (direct && pattern.test(direct[1].trim())) return direct[1].trim();
+  const lit = new RegExp('\\b' + propName + '\\s*:\\s*[\'"]([^\'"]+)[\'"]').exec(tail);
+  if (lit && pattern.test(lit[1].trim())) return lit[1].trim();
+  const identProp = new RegExp('\\b' + propName + '\\s*:\\s*([A-Za-z_$][A-Za-z0-9_$]*)\\b').exec(tail);
+  if (identProp) return resolveIdent(identProp[1]);
+  return null;
+}
 const pendingInstalls = new Map();
 const busyCodes = new Set(['EPERM', 'EBUSY', 'EACCES']);
 
@@ -88,8 +119,10 @@ function loadPlugin(file, {slot = 1, fresh = false} = {}) {
   const verifyCookie = typeof mod.verifyCookie === 'function' ? mod.verifyCookie : null;
   const refreshCookie = typeof mod.refreshCookie === 'function' ? mod.refreshCookie : null;
   const displayName = typeof mod.displayName === 'string' && mod.displayName.trim() ? mod.displayName.trim() : name;
+  const version = sanitizeVersion(mod.version);
+  const releaseDate = sanitizeReleaseDate(mod.releaseDate);
   const localApi = mod.localApi === true;
-  return {name, displayName, slot, file: resolved, createProvider, authKind, chartPlaylistId, curatedPlaylistIds, createAuth, verifyCookie, refreshCookie, localApi};
+  return {name, displayName, version, releaseDate, slot, file: resolved, createProvider, authKind, chartPlaylistId, curatedPlaylistIds, createAuth, verifyCookie, refreshCookie, localApi};
 }
 
 function loadPlugins(files) {
@@ -163,10 +196,12 @@ function installedPluginsInDir(dir) {
     let displayName = id;
     const m = src.match(/displayName\s*:\s*['"]([^'"]+)['"]/);
     if (m?.[1]) displayName = m[1].trim();
+    const version = sanitizeVersion(extractStaticField(src, 'version', /^v?[0-9A-Za-z._-]{1,24}$/));
+    const releaseDate = sanitizeReleaseDate(extractStaticField(src, 'releaseDate', PLUGIN_DATE));
     const loginMethods = parseStaticLoginMethods(src);
     const exact = e.name === id + '.js';
     const candidate = {
-      id, displayName, loginMethods, file: full, fileName: e.name,
+      id, displayName, version, releaseDate, loginMethods, file: full, fileName: e.name,
       size: stat.size, updatedAt: new Date(stat.mtimeMs).toISOString(), mtimeMs: stat.mtimeMs, exact,
     };
     const prev = byId.get(id);
@@ -236,8 +271,9 @@ async function savePlugin(pluginsDir, validated, bytes) {
 
   const previous = existingSameId.find(p => p.fileName === targetName) || existingSameId[0];
   const result = {
-    id: validated.name, displayName: validated.displayName, size: bytes.length,
-    previousFileName: previous?.fileName || null,
+    id: validated.name, displayName: validated.displayName,
+    version: validated.version || null, releaseDate: validated.releaseDate || null,
+    size: bytes.length, previousFileName: previous?.fileName || null,
   };
   if (previous?.identical && (previous.fileName === targetName || existingSameId.length === 1)) {
     return {...result, fileName: previous.fileName, file: previous.file, replaced: false, unchanged: true};

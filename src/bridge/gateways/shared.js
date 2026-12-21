@@ -367,7 +367,32 @@ function prefixPlaylistRow(row, tag) {
   return next;
 }
 
-function createGatewayHelpers({services, primary, catalog, libraryCache, cacheScope = '', logPath}) {
+function createGatewayHelpers({services, primary, catalog, libraryCache, cacheScope = '', logPath, probeCooldownMs} = {}) {
+  const currentProvider = () => {
+    if (typeof services?.servicesFor !== 'function') return null;
+    try { return services.servicesFor(primary, true).provider || null; } catch { return null; }
+  };
+  const headProbeCooldown = Number.isFinite(probeCooldownMs)
+    ? probeCooldownMs
+    : (process.env.BRIDGE_PLAYLIST_PROBE_MS != null ? Number(process.env.BRIDGE_PLAYLIST_PROBE_MS) : 20_000);
+  const headProbes = new Map();
+  const itemStampOf = (row) => {
+    const id = String(row?.id ?? row?.uuid ?? '');
+    const count = row?.trackCount ?? row?.numberOfTracks ?? '';
+    const upd = row?.trackUpdatedAt ?? row?.updatedAt ?? row?.lastUpdated ?? '';
+    return {id, stamp: count + ':' + upd};
+  };
+  const headFingerprint = (items, total) => {
+    const slice = Array.isArray(items) ? items.slice(0, 50) : [];
+    const stamps = new Map();
+    const parts = [];
+    for (const row of slice) {
+      const {id, stamp} = itemStampOf(row);
+      if (id) stamps.set(id, stamp);
+      parts.push(id + '=' + stamp);
+    }
+    return {total: total == null ? null : Number(total), sig: parts.join('|'), stamps};
+  };
   const authKind = () => (typeof services.authKindOf === 'function' ? services.authKindOf(primary) : 'cookie');
   const uidFrom = (a) => {
     if (!a) return null;
@@ -419,7 +444,11 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
     return null;
   };
   const scopedQuery = (query) => (cacheScope ? (query ? cacheScope + ':' + query : cacheScope) : (query || ''));
+  const checkSync = () => {
+    if (services?.checkExternalSync?.()) headProbes.clear();
+  };
   const cachedRead = (kind, rawResourceId, limit, offset, query, load, signal) => {
+    checkSync();
     if (!libraryCache || typeof libraryCache.read !== 'function') return load();
     return libraryCache.read({
       provider: primary, accountRevision: accountRevision(), kind,
@@ -448,6 +477,7 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
     }
   };
   const cachedUserPlaylists = (uid, limit, offset, signal, {withAccount = false} = {}) => {
+    checkSync();
     const toPage = (snapshot) => {
       const page = sliceSnapshot(snapshot, limit, offset);
       // A complete local snapshot can drive continuation links even when the provider omits its total.
@@ -494,6 +524,7 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
     const effectiveUid = (p?.hasOverride && uidFrom(single)) || uid;
     const useAcct = withAccount || Boolean(p?.hasOverride && single);
     const fetchPage = (page) => (useAcct ? runAsAccount(single, () => fetchLibraryPage(effectiveUid, page), true) : fetchLibraryPage(effectiveUid, page));
+    const probeKey = [primary, accountRevision() || '', scopedQuery(''), String(effectiveUid == null ? '' : effectiveUid)].join('\0');
     const tagOwners = (snapshot) => {
       if (single?.id && Array.isArray(snapshot?.items)) {
         for (const row of snapshot.items) {
@@ -501,8 +532,52 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
           if (rawId != null) services.rememberPlaylistOwner?.(primary, String(rawId), single.id);
         }
       }
+      const total = snapshot?.totalNumberOfItems ?? snapshot?.total ?? snapshot?.items?.length ?? 0;
+      const prev = headProbes.get(probeKey);
+      headProbes.set(probeKey, {
+        ...headFingerprint(snapshot?.items, total),
+        checkedAt: Date.now(),
+        inflight: prev?.inflight || null,
+      });
       return snapshot;
     };
+    const maybeProbeHead = () => {
+      if (offset !== 0 || !(headProbeCooldown > 0) || !libraryCache || typeof libraryCache.invalidate !== 'function') return;
+      const entry = headProbes.get(probeKey);
+      if (!entry || entry.inflight || Date.now() - entry.checkedAt < headProbeCooldown) return;
+      entry.checkedAt = Date.now();
+      const job = (async () => {
+        try {
+          const head = await fetchPage({limit: 50, offset: 0});
+          const headTotal = head?.totalNumberOfItems ?? head?.total ?? null;
+          const nextFp = headFingerprint(head?.items, headTotal);
+          const totalChanged = nextFp.total != null && entry.total != null && nextFp.total !== entry.total;
+          const sigChanged = nextFp.sig !== entry.sig;
+          if (!totalChanged && !sigChanged) return;
+          // 仅精准失效发生曲目数或更新时间变化的单个歌单，同时后台并行刷新歌单全量快照。
+          for (const [id, stamp] of nextFp.stamps) {
+            if (entry.stamps.has(id) && entry.stamps.get(id) !== stamp) {
+              const rawPid = id.replace(/^pl_/, '').replace(new RegExp('^' + primary + ':'), '');
+              libraryCache.invalidate({provider: primary, accountRevision: accountRevision(), kinds: ['playlist'], rawResourceId: id});
+              if (rawPid !== id) libraryCache.invalidate({provider: primary, accountRevision: accountRevision(), kinds: ['playlist'], rawResourceId: rawPid});
+              try { currentProvider()?.invalidateCache?.({rawResourceId: rawPid}); } catch {}
+            }
+          }
+          libraryCache.invalidate({provider: primary, accountRevision: accountRevision(), kinds: ['library']});
+          await libraryCache.read({
+            provider: primary, accountRevision: accountRevision(), kind: 'library',
+            rawResourceId: 'all:' + String(effectiveUid == null ? '' : effectiveUid), query: scopedQuery(''),
+            offset: 0, limit: 1, background: true,
+            load: (inner) => collectPlaylistSnapshot(fetchPage, {signal: inner, pageSize: 100}).then(tagOwners),
+          });
+        } catch {}
+      })().finally(() => {
+        const cur = headProbes.get(probeKey);
+        if (cur && cur.inflight === job) cur.inflight = null;
+      });
+      entry.inflight = job;
+    };
+    const wasLoaded = headProbes.has(probeKey);
     const read = libraryCache && typeof libraryCache.read === 'function'
       ? libraryCache.read({
         provider: primary, accountRevision: accountRevision(), kind: 'library',
@@ -511,7 +586,10 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
         load: (inner) => collectPlaylistSnapshot(fetchPage, {signal: inner, pageSize: 100}).then(tagOwners),
       })
       : collectPlaylistSnapshot(fetchPage, {signal, pageSize: 100}).then(tagOwners);
-    return Promise.resolve(read).then(toPage);
+    return Promise.resolve(read).then((snap) => {
+      if (wasLoaded) maybeProbeHead();
+      return toPage(snap);
+    });
   };
   const cachedPlaylistWindow = async (id, limit, offset, signal, {withAccount = false, fallbackQuery = 'tracks'} = {}) => {
     const WINDOW = 500;

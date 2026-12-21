@@ -118,7 +118,8 @@ function createCatalog(client, provider, {providerName, chartId, idMapPath} = {}
 
   function playlistInfo(row, detail = false, uuid) {
     checkProvider(row);
-    const creatorId = row.creator.id ?? (serato ? 1 : 0);
+    const creator = row.creator || {};
+    const creatorId = creator.id ?? (serato ? 1 : 0);
     const info = {
       uuid: uuid ?? (serato ? 'pl_' : '') + scoped(row.id),
       title: row.title,
@@ -126,13 +127,13 @@ function createCatalog(client, provider, {providerName, chartId, idMapPath} = {}
       duration: detail && !serato ? Math.round((row.durationMs || 0) / 1000) : 0,
       description: row.description || '',
       image: serato ? seratoCover(row.cover) : (row.cover || ''),
-      creator: {id: serato ? safeInt31(creatorId, 1) : String(creatorId), name: row.creator.name || providerName},
+      creator: {id: serato ? safeInt31(creatorId, 1) : String(creatorId), name: creator.name || providerName},
     };
     if (serato) {
       info.type = 'PLAYLIST';
-      info.description = row.creator.name || providerName;
+      info.description = creator.name || providerName;
     }
-    for (const key of ['editable', 'deletable', 'owned', 'favorited', 'revision']) {
+    for (const key of ['editable', 'deletable', 'owned', 'favorited', 'revision', 'createdAt', 'updatedAt', 'trackUpdatedAt']) {
       if (row[key] !== undefined) info[key] = row[key];
     }
     return info;

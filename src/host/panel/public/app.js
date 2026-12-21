@@ -140,6 +140,18 @@ const profileName = (profile) => profile.label || profile.nick || '默认账号'
 const clientName = (id) => state.clients.find((c) => c.client === id)?.displayName || id;
 const isNative = (client) => client.client === 'virtualdj';
 const gatewayOn = () => state.gateway.running && state.gateway.managedByPanel && state.gateway.hostsManaged;
+function pluginVersionLabel(p) {
+  if (p?.version && p?.releaseDate) return 'v' + p.version + ' · ' + p.releaseDate;
+  if (p?.version) return 'v' + p.version;
+  if (p?.releaseDate) return p.releaseDate;
+  return '';
+}
+function syncCatalogButton(cls = 'quiet') {
+  return action('同步曲库', async () => {
+    await post('catalog/sync');
+    notice('good', '已刷新曲库缓存。在 DJ 软件里重新点一下歌单或刷新即可看到最新歌单。');
+  }, cls, 'rescan', '正在同步最新歌单与曲库缓存…');
+}
 
 function notice(tone, text) {
   feedback.hidden = !text;
@@ -532,6 +544,7 @@ function renderHome() {
   const header = el('div', {class: 'page-head'}, [
     title('我的 DJ 软件'),
     client ? actions(el('small', {class: 'muted'}, ['上次检查 ' + formatTime(state.checkedAt)]),
+      state.providers.length ? syncCatalogButton('quiet') : null,
       button('刷新状态', scanAgain, 'quiet', 'rescan')) : null,
   ]);
   const banner = upgradeBanner();
@@ -867,7 +880,11 @@ function pluginManager() {
       }
       const result = await post('plugins/install', {files: payloads});
       const needRestart = result.installed.some((p) => p.needsGatewayRestart);
-      const summary = result.installed.map((p) => p.displayName + (p.unchanged ? '插件已安装' : p.replaced ? '插件已更新' : '插件已添加')).join('，');
+      const summary = result.installed.map((p) => {
+        const ver = pluginVersionLabel(p);
+        const tag = ver ? '（' + ver + '）' : '';
+        return p.displayName + tag + (p.unchanged ? '插件已安装' : p.replaced ? '插件已更新' : '插件已添加');
+      }).join('，');
       state.dirty = false;
       const nativeSetup = ['wizard', 'edit'].includes(state.tab) && isNative(currentClient());
       await sync({start: !nativeSetup});
@@ -1334,14 +1351,15 @@ function cacheOptions() {
     summary.textContent = '音频缓存 ' + cache.audioEntries + ' 项（' + size(cache.audioBytes) + '） · 曲库缓存 '
       + cache.catalogEntries + ' 项（' + size(cache.catalogBytes) + '）';
   };
-  const row = actions(...[['audio', '清理音频缓存'], ['catalog', '清理曲库缓存'], ['all', '清理全部缓存']].map(([scope, label]) =>
+  const row = actions(syncCatalogButton(''), ...[['audio', '清理音频缓存'], ['catalog', '清理曲库缓存'], ['all', '清理全部缓存']].map(([scope, label]) =>
     action(label, async () => {
       const result = await post('cache/clear', {scope});
       await update();
       const cleared = result.removedEntries ? '已清理 ' + result.removedEntries + ' 项缓存。' : '';
       const playing = result.skippedActive ? '已保留 ' + result.skippedActive + ' 个正在播放的文件。' : '';
       const failed = result.failedEntries ? '有 ' + result.failedEntries + ' 项清理失败。' : '';
-      notice(failed ? 'warn' : 'good', cleared + playing + failed || '没有可清理的缓存。');
+      const synced = result.catalogSynced ? '已同步清空内存歌单缓存，在 DJ 软件里刷新即可看到最新歌单。' : '';
+      notice(failed ? 'warn' : 'good', cleared + playing + failed + synced || '没有可清理的缓存。');
     })));
   const section = settingsGroup('缓存', '只清理本机缓存，保留正在播放的文件', 'disc', [summary, row]);
   section.ontoggle = () => {
@@ -1392,9 +1410,16 @@ function settingsGroup(heading, text, symbol, children) {
 }
 
 function renderSettings() {
-  const plugins = state.data.installedPlugins.map((p) => el('div', {class: 'split'}, [
-    el('strong', {}, [p.displayName || p.id]), muted(p.fileName + ' · ' + Math.ceil(p.size / 1024) + ' KB'),
-  ]));
+  const plugins = state.data.installedPlugins.map((p) => {
+    const ver = pluginVersionLabel(p);
+    return el('div', {class: 'split'}, [
+      el('div', {class: 'row'}, [
+        el('strong', {}, [p.displayName || p.id]),
+        ver ? pill('pass', ver) : pill('warn', '旧版（未标注版本）'),
+      ]),
+      muted(p.fileName + ' · ' + Math.ceil(p.size / 1024) + ' KB'),
+    ]);
+  });
   const groups = [
     settingsGroup('播放音质', '所有 DJ 软件共用，下一首歌开始生效', 'music', audioOptions()),
     settingsGroup('曲库插件', '添加或更新插件，查看插件目录', 'upload', [

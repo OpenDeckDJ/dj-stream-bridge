@@ -111,6 +111,10 @@ static void gEnsureDir(NSString *dir) {
   openItem.target = self;
   [menu addItem:openItem];
 
+  NSMenuItem *syncItem = [[NSMenuItem alloc] initWithTitle:@"同步曲库（刷新最新歌单）" action:@selector(syncCatalog:) keyEquivalent:@""];
+  syncItem.target = self;
+  [menu addItem:syncItem];
+
   NSMenuItem *pluginsItem = [[NSMenuItem alloc] initWithTitle:@"打开插件目录..." action:@selector(openPluginsFolder:) keyEquivalent:@""];
   pluginsItem.target = self;
   [menu addItem:pluginsItem];
@@ -299,6 +303,10 @@ static void gEnsureDir(NSString *dir) {
 
 - (IBAction)openControlPanel:(id)sender {
   [self sendCommand:@"open"];
+}
+
+- (IBAction)syncCatalog:(id)sender {
+  [self sendCommand:@"sync-catalog"];
 }
 
 - (IBAction)openPluginsFolder:(id)sender {

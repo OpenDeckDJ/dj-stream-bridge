@@ -509,3 +509,24 @@ test('cover proxy sniffs real PNG bytes disguised as image/jpg and SoundCloud ma
   const mediaRes = await req(base + '/media/999/hls', {headers: {'user-agent': 'djay/6.0'}});
   assert.equal(mediaRes.status, 404);
 });
+
+test('SoundCloud 透传真实歌单时间戳到 created_at 与 last_modified', async (t) => {
+  const {base} = await startSc(t, {
+    customProvider: {
+      getUserPlaylists: () => ({
+        items: [{
+          id: 'pl-ts', title: 'Timestamped Set', trackCount: 3,
+          createdAt: '2026-02-01T08:00:00.000Z',
+          updatedAt: '2026-12-21T12:00:00.000Z',
+          trackUpdatedAt: '2026-12-22T01:23:45.000Z',
+        }],
+        total: 1,
+      }),
+    },
+  });
+  const res = await req(base + '/me/playlists?limit=50&offset=0');
+  assert.equal(res.status, 200);
+  const pl = res.body.collection[0];
+  assert.equal(pl.created_at, '2026-02-01T08:00:00.000Z');
+  assert.equal(pl.last_modified, '2026-12-22T01:23:45.000Z');
+});

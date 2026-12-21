@@ -271,7 +271,7 @@ function createEntryHandler({
     return runInSlot(detected, slotName, () => defaultGw(req, res));
   }
 
-  return async function handler(req, res) {
+  async function handler(req, res) {
     if (String(req.url || '').startsWith('/__reload')) {
       sendJson(res, 200, {reloading: true, at: new Date().toISOString()});
       appendLog('[reload] requested');
@@ -351,7 +351,36 @@ function createEntryHandler({
       return kuvo(req, res);
     }
     return dispatchStandard(req, res, {host, live, detected, slotName: 'one', tag: 'tidal', flatMap: bindings, defaultGw: defaultTidal, gatewayFor: tidalFor, passthrough: tidalPassthrough});
+  }
+  handler.prewarmLibraries = async () => {
+    const live = bindingStore?.current();
+    const tasks = [];
+    const seen = new Set();
+    const enqueue = (slotName, provider, client) => {
+      if (!provider || !Array.isArray(services?.providerNames) || !services.providerNames.includes(provider)) return;
+      const key = slotName + ':' + provider;
+      if (seen.has(key)) return;
+      seen.add(key);
+      const gw = slotName === 'two' ? soundcloudFor(provider) : tidalFor(provider);
+      if (typeof gw?.prewarm === 'function') {
+        tasks.push(runInSlot(client, slotName, () => gw.prewarm()).catch(() => false));
+      }
+    };
+    if (live) {
+      for (const app of KNOWN_APPS) {
+        if (!live.hasClient(app)) continue;
+        enqueue('one', live.get(app, 'one')?.provider, app);
+        enqueue('two', live.get(app, 'two')?.provider, app);
+      }
+    } else {
+      for (const [app, p] of Object.entries(bindings)) enqueue('one', p, app);
+      for (const [app, p] of Object.entries(scBindings)) enqueue('two', p, app);
+      if (tidalProvider) enqueue('one', tidalProvider, null);
+      if (soundcloudProvider) enqueue('two', soundcloudProvider, null);
+    }
+    if (tasks.length) await Promise.allSettled(tasks);
   };
+  return handler;
 }
 
 function createEntryServer(options = {}) {
@@ -361,8 +390,16 @@ function createEntryServer(options = {}) {
   const appendLog = createFileLogger(log);
   const runVerify = () => verifyStoredAccounts(services, {allowDirect: true, log: appendLog}).catch((e) => appendLog('[verify] 自检失败：' + e.message));
   let verifyTimer = null;
+  let prewarmTimer = null;
   if (!skipAutoVerify) {
-    runVerify();
+    runVerify().then(() => {
+      if (typeof handler.prewarmLibraries !== 'function') return;
+      prewarmTimer = setTimeout(() => {
+        prewarmTimer = null;
+        handler.prewarmLibraries().catch(() => {});
+      }, 1500);
+      prewarmTimer.unref?.();
+    });
     const minutes = Number(process.env.BRIDGE_VERIFY_MINUTES || 30);
     if (Number.isFinite(minutes) && minutes > 0) {
       verifyTimer = setInterval(runVerify, minutes * 60 * 1000);
@@ -370,7 +407,10 @@ function createEntryServer(options = {}) {
     }
   }
   const server = https.createServer({key: fs.readFileSync(key), cert: fs.readFileSync(cert)}, handler);
-  if (verifyTimer) server.once('close', () => clearInterval(verifyTimer));
+  server.once('close', () => {
+    if (verifyTimer) clearInterval(verifyTimer);
+    if (prewarmTimer) clearTimeout(prewarmTimer);
+  });
   server.on('secureConnection', (s) => appendLog('[sni] ' + (s.servername || '(no-sni)')));
   server.on('tlsClientError', (e, s) => appendLog('tls peer=' + (s?.remoteAddress ? s.remoteAddress + ':' + s.remotePort : '-') + ' sni=' + (s?.servername || '(no-sni)') + ' ' + e.message));
   return server;

@@ -83,6 +83,7 @@ const (
 	menuOpenPlugins  = 1002
 	menuRestoreNet   = 1003
 	menuQuitApp      = 1004
+	menuSyncCatalog  = 1005
 
 	errorAlreadyExists = 183
 	eventModifyState   = 0x0002
@@ -138,6 +139,7 @@ type notifyIconDataW struct {
 
 type trayCallbacks struct {
 	onOpenPanel   func()
+	onSyncCatalog func()
 	onOpenPlugins func()
 	onRestore     func()
 	onQuit        func()
@@ -273,6 +275,7 @@ func showTrayContextMenu(hwnd syscall.Handle) {
 		procAppendMenuW.Call(menu, mfString|mfGrayed|mfDisabled, 0, uintptr(unsafe.Pointer(utf16Ptr("正在退出并还原网络…"))))
 	} else {
 		procAppendMenuW.Call(menu, mfString, menuOpenPanel, uintptr(unsafe.Pointer(utf16Ptr("打开控制面板"))))
+		procAppendMenuW.Call(menu, mfString, menuSyncCatalog, uintptr(unsafe.Pointer(utf16Ptr("同步曲库（刷新最新歌单）"))))
 		procAppendMenuW.Call(menu, mfString, menuOpenPlugins, uintptr(unsafe.Pointer(utf16Ptr("打开插件目录"))))
 		procAppendMenuW.Call(menu, mfSeparator, 0, 0)
 		procAppendMenuW.Call(menu, mfString, menuRestoreNet, uintptr(unsafe.Pointer(utf16Ptr("停止网关并还原网络"))))
@@ -286,6 +289,18 @@ func showTrayContextMenu(hwnd syscall.Handle) {
 	procSetForegroundWindow.Call(uintptr(hwnd))
 	procTrackPopupMenu.Call(menu, tpmLeftAlign|tpmBottomAlign|tpmRightButton, uintptr(pt.x), uintptr(pt.y), 0, uintptr(hwnd), 0)
 	procPostMessageW.Call(uintptr(hwnd), 0, 0, 0)
+}
+
+func showTrayBalloon(title, message string) {
+	if activeTrayNID.hWnd == 0 {
+		return
+	}
+	nid := activeTrayNID
+	nid.uFlags = nifInfo
+	nid.dwInfoFlags = niifInfo
+	copyUTF16(nid.szInfoTitle[:], title)
+	copyUTF16(nid.szInfo[:], message)
+	procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
 }
 
 func beginTrayQuit() {
@@ -335,6 +350,11 @@ func trayWndProc(hwnd syscall.Handle, message uint32, wParam, lParam uintptr) ui
 		case menuOpenPanel:
 			if activeTrayCB.onOpenPanel != nil {
 				go activeTrayCB.onOpenPanel()
+			}
+		case menuSyncCatalog:
+			showTrayBalloon("已触发曲库同步", "正在刷新歌单缓存，请在 DJ 软件中重新点开歌单查看最新内容。")
+			if activeTrayCB.onSyncCatalog != nil {
+				go activeTrayCB.onSyncCatalog()
 			}
 		case menuOpenPlugins:
 			if activeTrayCB.onOpenPlugins != nil {
