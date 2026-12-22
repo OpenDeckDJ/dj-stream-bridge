@@ -12,6 +12,7 @@ const {createSlotAccountsStore} = require('../accounts/slot-accounts');
 const {createPlaylistOrderStore} = require('../catalog/playlist-order');
 const {recordDiagnostic, readDiagnostics} = require('../diagnostics');
 const {writeDesktopLog} = require('./desktop-log');
+const {version: APP_VERSION = '1.0.1'} = require('../../../package.json');
 
 const BODY_LIMIT = 64 * 1024;
 const PLUGIN_UPLOAD_LIMIT = 2 * 1024 * 1024;
@@ -505,7 +506,7 @@ function createPanelServer(options = {}) {
 
     if (m === 'GET' && r === '/panel/v1/bootstrap') {
       await refreshDeployment();
-      return ok(res, {csrfToken: auth.session.csrf, showProxyNotice: preferences.hideProxyNotice !== true, wizard: plan(), upgradeNotice: upgradeNotice(), environment: {platform: process.platform, panelPort: boundPort}});
+      return ok(res, {csrfToken: auth.session.csrf, showProxyNotice: preferences.hideProxyNotice !== true, wizard: plan(), upgradeNotice: upgradeNotice(), environment: {platform: process.platform, panelPort: boundPort, version: APP_VERSION}});
     }
     if (m === 'POST' && r === '/panel/v1/proxy-notice/dismiss') {
       savePreferences({hideProxyNotice: true});
@@ -871,7 +872,7 @@ function createPanelServer(options = {}) {
       res.panelAction = 'diagnostic';
       const extra = typeof options.diagnostics === 'function' ? await options.diagnostics() : {};
       const pack = redactDiagnostics({
-        version: '1.0.0', platform: process.platform, wizard: plan(), health: lastHealth, events: events.slice(-50),
+        version: APP_VERSION, platform: process.platform, wizard: plan(), health: lastHealth, events: events.slice(-50),
         recovery: recovery ? recovery.receipts().map((rc) => ({state: rc.state, mode: rc.mode, resources: rc.resources.map((i) => ({kind: i.kind, scope: i.scope, state: i.state, errorCode: i.errorCode}))})) : [],
         extra,
       });

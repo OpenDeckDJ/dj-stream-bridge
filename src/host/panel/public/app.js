@@ -1986,6 +1986,10 @@ async function main() {
     const boot = await api('/panel/v1/bootstrap');
     state.csrf = boot.csrfToken;
     state.platform = boot.environment.platform;
+    if (boot.environment.version) {
+      const verEl = document.querySelector('#app-version');
+      if (verEl) { verEl.textContent = 'v' + boot.environment.version; verEl.hidden = false; }
+    }
     state.upgradeNotice = boot.upgradeNotice || null;
     if (boot.showProxyNotice) await waitProxyNotice();
     else {
