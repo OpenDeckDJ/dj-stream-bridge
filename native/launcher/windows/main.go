@@ -85,6 +85,67 @@ func validateRuntime(dir string) error {
 	return nil
 }
 
+func isRuntimeReady(dir, tag string) bool {
+	data, err := os.ReadFile(filepath.Join(dir, ".ready"))
+	if err != nil || strings.TrimSpace(string(data)) != tag {
+		return false
+	}
+	return validateRuntime(dir) == nil
+}
+
+func extractRuntimeInto(dir, tag string) error {
+	readyFile := filepath.Join(dir, ".ready")
+	_ = os.Remove(readyFile)
+	_ = os.RemoveAll(dir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	if err := extractZip(embeddedPayload, dir); err != nil {
+		_ = os.Remove(readyFile)
+		return fmt.Errorf("解压内置运行环境失败：%w", err)
+	}
+	if err := validateRuntime(dir); err != nil {
+		_ = os.Remove(readyFile)
+		return err
+	}
+	if err := os.WriteFile(readyFile, []byte(tag+"\n"), 0o644); err != nil {
+		return err
+	}
+	return nil
+}
+
+func cleanupOldRuntimes(runtimeRoot, tag, keepName string) {
+	entries, err := os.ReadDir(runtimeRoot)
+	if err != nil {
+		return
+	}
+	sameTagPrefix := tag + "-"
+	for _, e := range entries {
+		name := e.Name()
+		if !e.IsDir() || name == keepName || name == tag || strings.HasPrefix(name, sameTagPrefix) {
+			continue
+		}
+		_ = os.RemoveAll(filepath.Join(runtimeRoot, name))
+	}
+}
+
+func findExistingFallbackRuntime(runtimeRoot, tag string) string {
+	entries, err := os.ReadDir(runtimeRoot)
+	if err != nil {
+		return ""
+	}
+	prefix := tag + "-"
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), prefix) {
+			cand := filepath.Join(runtimeRoot, e.Name())
+			if isRuntimeReady(cand, tag) {
+				return cand
+			}
+		}
+	}
+	return ""
+}
+
 func ensureRuntimeExtracted() (string, error) {
 	if len(embeddedPayload) == 0 {
 		return "", fmt.Errorf("此可执行文件未包含内置运行环境（payload.zip 为空）")
@@ -96,56 +157,54 @@ func ensureRuntimeExtracted() (string, error) {
 	runtimeRoot := filepath.Join(base, "DJ Streaming Bridge", "runtime")
 	tag := payloadVersionTag()
 	targetDir := filepath.Join(runtimeRoot, tag)
-	readyFile := filepath.Join(targetDir, ".ready")
-	tagMatches := func() bool {
-		data, err := os.ReadFile(readyFile)
-		return err == nil && strings.TrimSpace(string(data)) == tag
+	if isRuntimeReady(targetDir, tag) {
+		cleanupOldRuntimes(runtimeRoot, tag, tag)
+		return targetDir, nil
 	}
-	if tagMatches() {
-		return targetDir, validateRuntime(targetDir)
+	if existing := findExistingFallbackRuntime(runtimeRoot, tag); existing != "" {
+		cleanupOldRuntimes(runtimeRoot, tag, filepath.Base(existing))
+		return existing, nil
 	}
 
 	if err := os.MkdirAll(runtimeRoot, 0o755); err != nil {
 		return "", fmt.Errorf("创建运行目录失败：%w", err)
 	}
 
-	stageDir := filepath.Join(runtimeRoot, fmt.Sprintf(".stage-%s-%d", tag, os.Getpid()))
-	_ = os.RemoveAll(stageDir)
-	if err := extractZip(embeddedPayload, stageDir); err != nil {
-		_ = os.RemoveAll(stageDir)
-		return "", fmt.Errorf("解压内置运行环境失败：%w", err)
-	}
-	if err := validateRuntime(stageDir); err != nil {
-		_ = os.RemoveAll(stageDir)
-		return "", err
-	}
-	if err := os.WriteFile(filepath.Join(stageDir, ".ready"), []byte(tag+"\n"), 0o644); err != nil {
-		_ = os.RemoveAll(stageDir)
-		return "", err
-	}
-
-	if err := os.Rename(stageDir, targetDir); err != nil {
-		// Another process or leftover folder may already exist; check if ready now.
-		if tagMatches() {
-			_ = os.RemoveAll(stageDir)
-			return targetDir, validateRuntime(targetDir)
-		}
-		_ = os.RemoveAll(targetDir)
-		if err2 := os.Rename(stageDir, targetDir); err2 != nil {
-			_ = os.RemoveAll(stageDir)
-			return "", fmt.Errorf("部署内置运行环境失败：%w", err2)
-		}
-	}
-
-	// Best-effort cleanup of older runtime versions
-	if entries, err := os.ReadDir(runtimeRoot); err == nil {
-		for _, e := range entries {
-			if e.IsDir() && e.Name() != tag && !strings.HasPrefix(e.Name(), ".stage-") {
-				_ = os.RemoveAll(filepath.Join(runtimeRoot, e.Name()))
+	// 直接在目标目录原地解压并最后写入 .ready，避免 Windows Defender / 杀毒软件实时扫描新解压的 .exe/.dll 时占用句柄导致目录 os.Rename 报 Access is denied。
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt*150) * time.Millisecond)
+			if isRuntimeReady(targetDir, tag) {
+				cleanupOldRuntimes(runtimeRoot, tag, tag)
+				return targetDir, nil
 			}
 		}
+		if err := extractRuntimeInto(targetDir, tag); err == nil {
+			cleanupOldRuntimes(runtimeRoot, tag, tag)
+			return targetDir, nil
+		} else {
+			lastErr = err
+		}
 	}
-	return targetDir, validateRuntime(targetDir)
+
+	if isRuntimeReady(targetDir, tag) {
+		cleanupOldRuntimes(runtimeRoot, tag, tag)
+		return targetDir, nil
+	}
+
+	// 兜底：若目标目录中有残留进程锁死旧文件，解压到当前进程独立运行目录直接启动，绝不因目录占用阻断启动。
+	fallbackName := fmt.Sprintf("%s-%d", tag, os.Getpid())
+	fallbackDir := filepath.Join(runtimeRoot, fallbackName)
+	if err := extractRuntimeInto(fallbackDir, tag); err != nil {
+		_ = os.RemoveAll(fallbackDir)
+		if lastErr != nil {
+			return "", fmt.Errorf("部署内置运行环境失败：%w", lastErr)
+		}
+		return "", fmt.Errorf("部署内置运行环境失败：%w", err)
+	}
+	cleanupOldRuntimes(runtimeRoot, tag, fallbackName)
+	return fallbackDir, nil
 }
 
 func extractZip(data []byte, dest string) error {
@@ -173,7 +232,11 @@ func extractZip(data []byte, dest string) error {
 		if err != nil {
 			return err
 		}
-		out, err := os.OpenFile(outPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, f.Mode())
+		perm := f.Mode().Perm() | 0o600
+		if perm == 0 {
+			perm = 0o644
+		}
+		out, err := os.OpenFile(outPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
 		if err != nil {
 			_ = rc.Close()
 			return err
@@ -192,6 +255,36 @@ func extractZip(data []byte, dest string) error {
 }
 
 func main() {
+	var (
+		stdinMu      sync.Mutex
+		stdinWriter  io.WriteCloser
+		shuttingDown atomic.Bool
+		panelReady   atomic.Bool
+		childDone    = make(chan struct{})
+		trayReady    = make(chan syscall.Handle, 1)
+		errBufMu     sync.Mutex
+		recentErrors strings.Builder
+	)
+
+	sendCmd := func(line string) {
+		stdinMu.Lock()
+		defer stdinMu.Unlock()
+		if stdinWriter != nil {
+			_, _ = io.WriteString(stdinWriter, line+"\n")
+		}
+	}
+
+	// GUI 模式下先抢单例锁再解压运行环境，防止首次双击较快触发两个进程并发解压争抢目录句柄。
+	if len(os.Args) == 1 {
+		releaseLock, alreadyRunning := acquireSingleton(func() {
+			sendCmd("open")
+		})
+		if alreadyRunning {
+			os.Exit(0)
+		}
+		defer releaseLock()
+	}
+
 	runtimeDir, err := ensureRuntimeExtracted()
 	if err != nil {
 		showErrorBox("DJ 串流桥（DJ Streaming Bridge）启动失败", err.Error())
@@ -223,33 +316,6 @@ func main() {
 		}
 		os.Exit(0)
 	}
-
-	var (
-		stdinMu      sync.Mutex
-		stdinWriter  io.WriteCloser
-		shuttingDown atomic.Bool
-		panelReady   atomic.Bool
-		childDone    = make(chan struct{})
-		trayReady    = make(chan syscall.Handle, 1)
-		errBufMu     sync.Mutex
-		recentErrors strings.Builder
-	)
-
-	sendCmd := func(line string) {
-		stdinMu.Lock()
-		defer stdinMu.Unlock()
-		if stdinWriter != nil {
-			_, _ = io.WriteString(stdinWriter, line+"\n")
-		}
-	}
-
-	releaseLock, alreadyRunning := acquireSingleton(func() {
-		sendCmd("open")
-	})
-	if alreadyRunning {
-		os.Exit(0)
-	}
-	defer releaseLock()
 
 	logFile, _ := os.OpenFile(filepath.Join(stateDir, "app.log"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if logFile != nil {
