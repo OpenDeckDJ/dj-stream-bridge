@@ -32,17 +32,47 @@ var allowedDomains = map[string]struct{}{
 var (
 	uuidPattern        = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	receiptLinePattern = regexp.MustCompile(`^(127\.0\.0\.1|::1) ([a-z0-9.-]+) # dj-music-bridge ([0-9a-f-]+)$`)
+	fqdnPattern        = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$`)
 )
 
 type HostsConfig struct {
-	HostsPath   string
-	ReceiptPath string
-	BackupPath  string
-	LockPath    string
-	NoDNSFlush  bool
+	HostsPath           string
+	ReceiptPath         string
+	BackupPath          string
+	LockPath            string
+	NoDNSFlush          bool
+	ExtraAllowedDomains []string
 }
 
-func validateDomains(raw []string) ([]string, error) {
+func isValidExtraDomain(d string) bool {
+	if len(d) == 0 || len(d) > 253 || !fqdnPattern.MatchString(d) {
+		return false
+	}
+	if d == "localhost" || strings.HasSuffix(d, ".localhost") || strings.HasSuffix(d, ".local") ||
+		strings.HasSuffix(d, ".internal") || strings.HasSuffix(d, ".home.arpa") {
+		return false
+	}
+	return true
+}
+
+func normalizeExtraDomains(raw []string) []string {
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		d := strings.ToLower(strings.TrimSpace(item))
+		if !isValidExtraDomain(d) {
+			continue
+		}
+		if _, dup := seen[d]; !dup {
+			seen[d] = struct{}{}
+			out = append(out, d)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func validateDomains(raw []string, _ []string) ([]string, error) {
 	seen := make(map[string]struct{}, len(raw))
 	out := make([]string, 0, len(raw))
 	for _, item := range raw {
@@ -50,12 +80,15 @@ func validateDomains(raw []string) ([]string, error) {
 		if d == "" {
 			continue
 		}
-		if _, ok := allowedDomains[d]; !ok {
-			return nil, fmt.Errorf("domain not in allowlist: %s", d)
+		if _, okBuiltin := allowedDomains[d]; !okBuiltin && !isValidExtraDomain(d) {
+			return nil, fmt.Errorf("invalid or reserved domain: %s", d)
 		}
 		if _, dup := seen[d]; !dup {
 			seen[d] = struct{}{}
 			out = append(out, d)
+		}
+		if len(out) > 128 {
+			return nil, errors.New("too many domains")
 		}
 	}
 	if len(out) == 0 {
@@ -304,7 +337,7 @@ func sameStrings(a, b []string) bool {
 }
 
 func applyHosts(cfg HostsConfig, rawDomains []string) (string, []string, error) {
-	domains, err := validateDomains(rawDomains)
+	domains, err := validateDomains(rawDomains, cfg.ExtraAllowedDomains)
 	if err != nil {
 		return "", nil, err
 	}

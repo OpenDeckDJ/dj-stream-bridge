@@ -174,8 +174,76 @@ function createUpstreamProxy({upstream, resolveHost, timeoutMs = 15000, log} = {
   };
 }
 
+function createUpstreamFetcher({upstream, resolveHost, timeoutMs = 15000, maxBytes = 16 * 1024 * 1024} = {}) {
+  const override = typeof upstream === 'string' ? parseUpstreamOverride(upstream) : upstream;
+  const resolve = resolveHost || createUpstreamResolver();
+
+  return async function fetchUpstream({targetHost, method = 'GET', path = '/', headers = {}, body, timeoutMs: reqTimeout} = {}) {
+    const hostname = String(targetHost || headers.host || headers.Host || '').split(':')[0].trim();
+    if (!hostname) throw new Error('missing upstream host');
+    let connectHost;
+    let connectPort = 443;
+    let protocol = 'https:';
+    if (override && override.host) {
+      connectHost = override.host;
+      connectPort = Number(override.port) || (override.protocol === 'http:' ? 80 : 443);
+      protocol = override.protocol || 'https:';
+    } else {
+      connectHost = await resolve(hostname);
+    }
+    const cleanHeaders = stripHopByHop(headers);
+    delete cleanHeaders.Host;
+    cleanHeaders.host = hostname;
+    let payload = null;
+    if (body !== undefined && body !== null) {
+      payload = Buffer.isBuffer(body) ? body : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body), 'utf8');
+      cleanHeaders['content-length'] = String(payload.length);
+    }
+    const mod = protocol === 'http:' ? http : https;
+    const options = {
+      host: connectHost,
+      port: connectPort,
+      method: String(method || 'GET').toUpperCase(),
+      path: path || '/',
+      headers: cleanHeaders,
+      timeout: Number(reqTimeout) || timeoutMs,
+      ...(protocol === 'https:' ? {servername: hostname} : {}),
+    };
+    return new Promise((resolveReq, rejectReq) => {
+      const up = mod.request(options, (res) => {
+        const chunks = [];
+        let total = 0;
+        res.on('data', (chunk) => {
+          total += chunk.length;
+          if (total > maxBytes) {
+            up.destroy(new Error('upstream response too large'));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on('end', () => {
+          const buf = Buffer.concat(chunks);
+          resolveReq({
+            status: res.statusCode || 502,
+            headers: stripHopByHop(res.headers),
+            body: buf,
+            text: () => buf.toString('utf8'),
+            json: () => JSON.parse(buf.toString('utf8')),
+          });
+        });
+        res.on('error', rejectReq);
+      });
+      up.on('timeout', () => up.destroy(new Error('upstream timeout')));
+      up.on('error', rejectReq);
+      if (payload) up.end(payload);
+      else up.end();
+    });
+  };
+}
+
 module.exports = {
   createUpstreamProxy,
+  createUpstreamFetcher,
   createUpstreamResolver,
   isLoopbackIp,
   parseUpstreamOverride,

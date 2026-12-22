@@ -269,11 +269,17 @@ function createMacHelperClient(options = {}) {
     return Boolean(p && p.protocol === HELPER_PROTOCOL);
   }
 
-  async function status() {
+  const normalizeExtra = (list) => [...new Set(
+    (Array.isArray(list) ? list : [])
+      .map((d) => String(d || '').trim().toLowerCase())
+      .filter((d) => /^[a-z0-9.-]+$/.test(d)),
+  )].sort();
+
+  async function status({extraDomains = []} = {}) {
     if (platform !== 'darwin') {
       return {
         supported: false, available: false, installed: false, running: false, ready: false,
-        needsUpdate: false, gatewayRunning: false, port: null, domains: [], protocol: null, version: null, label,
+        needsUpdate: false, gatewayRunning: false, port: null, domains: [], extraDomains: [], protocol: null, version: null, label,
       };
     }
     const available = Boolean(sourceBinPath && fs.existsSync(sourceBinPath));
@@ -281,6 +287,7 @@ function createMacHelperClient(options = {}) {
     const p = await ping();
     const running = Boolean(p?.ok);
     const protocolMatch = Boolean(running && p.protocol === HELPER_PROTOCOL);
+    const helperExtra = normalizeExtra(p?.extraDomains);
     let needsUpdate = false;
     if (installed && available && fs.existsSync(binPath)) {
       const srcHash = sha256File(sourceBinPath);
@@ -299,6 +306,7 @@ function createMacHelperClient(options = {}) {
       hostsManaged: Boolean(p?.hostsManaged),
       port: p?.port || null,
       domains: Array.isArray(p?.domains) ? p.domains : [],
+      extraDomains: helperExtra,
       protocol: p?.protocol || null,
       version: p?.version || null,
       label,
@@ -324,7 +332,7 @@ function createMacHelperClient(options = {}) {
     return createPersistentLookupClient(socketPath);
   }
 
-  async function install({legacyPid = null, legacyPidFile = null} = {}) {
+  async function install({legacyPid = null, legacyPidFile = null, extraDomains = []} = {}) {
     if (platform !== 'darwin') {
       throw Object.assign(new Error('仅 macOS 支持免密助手。'), {status: 501, code: 'HELPER_UNSUPPORTED'});
     }
@@ -340,7 +348,9 @@ function createMacHelperClient(options = {}) {
     const stamp = process.pid + '-' + Date.now();
     const cfgTmp = path.join(workDir, '.helper-cfg-' + stamp + '.json');
     const plistTmp = path.join(workDir, '.helper-plist-' + stamp + '.plist');
-    await fsp.writeFile(cfgTmp, JSON.stringify({ownerUid: uid, version}, null, 2) + '\n', {mode: 0o644});
+    const extra = normalizeExtra(extraDomains);
+    const cfgPayload = extra.length ? {ownerUid: uid, version, extraDomains: extra} : {ownerUid: uid, version};
+    await fsp.writeFile(cfgTmp, JSON.stringify(cfgPayload, null, 2) + '\n', {mode: 0o644});
     await fsp.writeFile(plistTmp, buildLaunchDaemonPlist({label, binPath, logPath}), {mode: 0o644});
 
     const legacyCleanup = [];

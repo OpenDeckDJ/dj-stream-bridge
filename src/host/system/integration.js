@@ -224,7 +224,8 @@ function extractManagedDomains(text, session) {
 
 async function applyWindowsHosts(hostsFile, markerFile, domains, {includeIpv6} = {}) {
   const session = crypto.randomUUID();
-  const useIpv6 = typeof includeIpv6 === 'boolean' ? includeIpv6 : await isIpv6LoopbackUsable();
+  // Windows 默认仅写 IPv4 127.0.0.1，避免系统 DNS 优先返回 ::1 后在 TUN/WFP 阻断 IPv6 时导致客户端回环失败。
+  const useIpv6 = includeIpv6 === true;
   const lines = domains.flatMap((h) => (useIpv6
     ? [`127.0.0.1 ${h} # dj-music-bridge ${session}`, `::1 ${h} # dj-music-bridge ${session}`]
     : [`127.0.0.1 ${h} # dj-music-bridge ${session}`]));
@@ -627,8 +628,9 @@ function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve
 
   function targets(domains, configured, envValue) {
     const planned = networkPlan?.().interceptDomains;
-    if (!planned) return parseDomains(domains ?? configured);
-    const permitted = parseDomains(configured, envValue);
+    const configuredList = typeof configured === 'function' ? configured() : configured;
+    if (!planned) return parseDomains(domains ?? configuredList);
+    const permitted = parseDomains(configuredList, envValue);
     const requested = parseDomains(domains ?? planned).filter((n) => planned.includes(n));
     if (requested.some((n) => !permitted.includes(n))) throw Object.assign(new Error('当前绑定的域名超出本机已配置范围'), {status: 409, code: 'DOMAIN_SCOPE'});
     return requested;

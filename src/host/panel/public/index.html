@@ -33,6 +33,22 @@
       <p id="welcome-error" role="alert"></p>
     </div>
   </dialog>
+  <dialog id="plugin-confirm" class="plugin-dialog" aria-labelledby="plugin-confirm-title">
+    <h2 id="plugin-confirm-title">确认加载插件</h2>
+    <div class="plugin-warn" role="alert">
+      <strong>安全提示：请不要随意加载未知来源的插件！</strong>
+      <p>官方仅发布并维护指定用途的曲库插件。第三方或自定义插件会以当前用户权限在本机运行，并可通过虚拟主机接管或修改其声明的任意域名流量；一旦您确认加载，将自动写入绑定（bindings.json）并生效，由此产生的安全、网络与合规风险由您自行承担。</p>
+    </div>
+    <div id="plugin-confirm-list" class="plugin-preview-list"></div>
+    <label class="check plugin-autobind-check">
+      <input id="plugin-confirm-autobind" type="checkbox" checked>
+      <span>确认后自动写入曲库绑定（bindings.json）并立即生效</span>
+    </label>
+    <div class="actions plugin-dialog-actions">
+      <button type="button" id="plugin-confirm-cancel" class="quiet">取消</button>
+      <button type="button" id="plugin-confirm-ok" class="primary">我信任此来源，确认加载</button>
+    </div>
+  </dialog>
   <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
     <symbol id="disc" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="3"/><path d="M5 12a7 7 0 0 1 7-7m7 7a7 7 0 0 1-7 7"/></symbol>
     <symbol id="home" viewBox="0 0 24 24"><path d="M3 10 12 3l9 7v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1Z"/></symbol>

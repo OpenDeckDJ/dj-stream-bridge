@@ -78,7 +78,14 @@ function slotHandler(client, slots, plugins, idMapPath, options = {}) {
       if (url.pathname === '/v1/slots') {
         if (req.method !== 'GET' && req.method !== 'HEAD') return json(405, {code: 'method_not_allowed', error: '曲库插槽只读'});
         assertQuery(url, []);
-        return json(200, Object.fromEntries(active));
+        const entries = pluginEntries(plugins);
+        const visible = {};
+        for (const [slot, name] of active.entries()) {
+          const entry = entries?.get?.(name);
+          if (/^(?:vhost|ext)-/.test(slot) && entry?.provider?.virtualHostOnly) continue;
+          visible[slot] = name;
+        }
+        return json(200, visible);
       }
       const match = /^\/v1\/slots\/([a-z0-9-]+)(\/.*)$/.exec(url.pathname);
       if (match && !active.has(match[1]) && match[2] === '/unbind' && req.method === 'POST') {

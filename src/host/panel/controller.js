@@ -23,6 +23,79 @@ const {bundledMediaTool} = require('../catalog/media-tools');
 const CLIENTS = ['djay', 'rekordbox', 'serato', 'traktor', 'virtualdj'];
 const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
 const tryRequire = (id) => { try { return require(id); } catch { return null; } };
+const AUX_SLOT = /^(?:vhost|ext)-/;
+
+function auxSlotFor(prefix, id) {
+  const clean = String(id || '').toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '') || 'plugin';
+  return (prefix + '-' + clean).slice(0, 32).replace(/-+$/, '');
+}
+
+async function autoBindInstalledPlugin({bindings, plugin, candidates = [], focusClient = null} = {}) {
+  if (!bindings || typeof bindings.current !== 'function' || typeof bindings.upsertClientSlots !== 'function' || !plugin?.id) {
+    return {bound: [], alreadyBound: false};
+  }
+  const current = bindings.current();
+  for (const client of CLIENTS) {
+    if (!current.hasClient(client)) continue;
+    if (current.list(client).some((item) => item.provider === plugin.id)) {
+      return {bound: [], alreadyBound: true};
+    }
+  }
+  const uniqueClients = [];
+  const pushClient = (c) => {
+    if (c && CLIENTS.includes(c) && !uniqueClients.includes(c)) uniqueClients.push(c);
+  };
+  if (focusClient && candidates.includes(focusClient)) pushClient(focusClient);
+  for (const c of candidates) pushClient(c);
+  for (const c of CLIENTS) if (current.hasClient(c)) pushClient(c);
+  if (!uniqueClients.length) {
+    return {bound: [], alreadyBound: false, skippedReason: 'NO_CLIENT'};
+  }
+
+  const pickPrimary = () => {
+    if (focusClient && focusClient !== 'virtualdj' && uniqueClients.includes(focusClient)) return focusClient;
+    const boundManaged = uniqueClients.find((c) => c !== 'virtualdj' && current.hasClient(c));
+    if (boundManaged) return boundManaged;
+    const anyManaged = uniqueClients.find((c) => c !== 'virtualdj');
+    return anyManaged || uniqueClients[0];
+  };
+
+  if (plugin.virtualHostOnly) {
+    const target = pickPrimary();
+    const slot = auxSlotFor('vhost', plugin.id);
+    await bindings.upsertClientSlots({client: target, slots: {[slot]: plugin.id}});
+    return {bound: [{client: target, slot, kind: 'virtual-host'}], alreadyBound: false};
+  }
+
+  const planned = [];
+  for (const client of uniqueClients) {
+    const one = current.hasClient(client) ? current.get(client, 'one') : null;
+    const two = current.hasClient(client) ? current.get(client, 'two') : null;
+    if (!one) planned.push({client, slot: 'one', kind: 'catalog'});
+    else if (!two && one.provider !== plugin.id) planned.push({client, slot: 'two', kind: 'catalog'});
+  }
+
+  const bound = [];
+  if (planned.length) {
+    for (const item of planned) {
+      try {
+        await bindings.upsertClientSlots({client: item.client, slots: {[item.slot]: plugin.id}});
+        bound.push(item);
+      } catch {}
+    }
+    if (bound.length) return {bound, alreadyBound: false};
+  }
+
+  const target = pickPrimary();
+  const hasVHosts = Array.isArray(plugin.virtualHostDomains) && plugin.virtualHostDomains.length > 0;
+  const slot = auxSlotFor(hasVHosts ? 'vhost' : 'ext', plugin.id);
+  try {
+    await bindings.upsertClientSlots({client: target, slots: {[slot]: plugin.id}});
+    return {bound: [{client: target, slot, kind: hasVHosts ? 'virtual-host' : 'extra'}], alreadyBound: false};
+  } catch (err) {
+    return {bound: [], alreadyBound: false, skippedReason: err?.code || 'BIND_FAILED'};
+  }
+}
 
 const start = (options = {}) => startPluginHost({
   ...options,
@@ -135,7 +208,11 @@ function accountApi(root, store, services) {
     signal?.addEventListener('abort', onAbort);
   });
   function knownProviders() {
-    const map = new Map(installedPlugins(root).map((i) => [i.id, {id: i.id, displayName: i.displayName, loginMethods: i.loginMethods || []}]));
+    const map = new Map();
+    for (const i of installedPlugins(root)) {
+      if (i.virtualHostOnly && !(i.loginMethods && i.loginMethods.length)) continue;
+      map.set(i.id, {id: i.id, displayName: i.displayName, loginMethods: i.loginMethods || []});
+    }
     try {
       for (const name of fs.readdirSync(sharedDir)) {
         if (!name.endsWith('-account.json')) continue;
@@ -370,8 +447,19 @@ async function runMaintenance(argv) {
   const recovery = createRecoveryEngine({stateDir, mode: 'managed'});
   let host = null;
   const registry = discoverEntryModules();
-  const allowedDomains = registry.permittedDomains({clients: CLIENTS});
-  const networkPlan = () => registry.networkPlan(host?.bindings.current(), {clients: CLIENTS});
+  const activeBoundProviders = () => {
+    const live = host?.bindings?.current?.();
+    if (!live) return null;
+    const names = new Set();
+    for (const client of CLIENTS) {
+      if (!live.hasClient(client)) continue;
+      for (const item of live.list(client)) if (item?.provider) names.add(item.provider);
+    }
+    return names;
+  };
+  const extraDomains = () => services?.virtualHostDomains?.(activeBoundProviders()) || [];
+  const allowedDomains = () => registry.permittedDomains({clients: CLIENTS, extraDomains: extraDomains()});
+  const networkPlan = () => registry.networkPlan(host?.bindings.current(), {clients: CLIENTS, extraDomains: extraDomains()});
   const pkgVersion = tryRequire('../../../package.json')?.version || '1.0.0';
   const macHelper = process.platform === 'darwin'
     ? createMacHelperClient({stateDir, version: pkgVersion})
@@ -437,24 +525,89 @@ async function runMaintenance(argv) {
   const pluginsDir = path.join(root, 'plugins');
   try { fs.mkdirSync(pluginsDir, {recursive: true}); } catch {}
 
-  async function installPlugin(payload) {
+  function discoverClientIds(hint = null) {
+    if (Array.isArray(hint) && hint.length) return hint.filter((c) => CLIENTS.includes(c));
+    try {
+      const {installedClients} = require('../system/installed-clients');
+      return [...new Set(installedClients().map((e) => e.profile).filter((c) => CLIENTS.includes(c)))];
+    } catch { return []; }
+  }
+
+  async function installPlugin(payload, installOpts = {}) {
     const saved = await installPluginBuffer(pluginsDir, payload);
-    if (saved.unchanged) return saved;
     let hostReloaded = false;
     let gatewayReloaded = false;
     let needsGatewayRestart = false;
-    if (typeof host?.reloadPlugin === 'function') {
+    let needsGatewayRefresh = false;
+    let autoBound = [];
+    let alreadyBound = false;
+    let autoBindSkippedReason = null;
+
+    if (!saved.unchanged && typeof host?.reloadPlugin === 'function') {
       try { hostReloaded = await host.reloadPlugin(saved.id); }
       catch (err) { console.error('[plugin-reload] ' + saved.id + '：' + err.message); }
     }
+
+    if (installOpts?.autoBind !== false && host?.bindings) {
+      const boundResult = await autoBindInstalledPlugin({
+        bindings: host.bindings,
+        plugin: saved,
+        candidates: discoverClientIds(installOpts?.clients),
+        focusClient: installOpts?.focusClient || null,
+      });
+      autoBound = boundResult.bound || [];
+      alreadyBound = Boolean(boundResult.alreadyBound);
+      autoBindSkippedReason = boundResult.skippedReason || null;
+      if (autoBound.length) hostReloaded = true;
+    }
+
     const gwState = await gateway.status().catch(() => null);
     if (gwState?.running) {
-      if (typeof gateway.reloadInProcess === 'function') {
-        try { gatewayReloaded = await gateway.reloadInProcess(); } catch {}
+      if (gwState.needsRefresh) {
+        needsGatewayRefresh = true;
+      } else if (!saved.unchanged || autoBound.length) {
+        if (typeof gateway.reloadInProcess === 'function') {
+          try { gatewayReloaded = await gateway.reloadInProcess(); } catch {}
+        }
+        if (!gatewayReloaded) needsGatewayRestart = true;
       }
-      if (!gatewayReloaded) needsGatewayRestart = true;
     }
-    return {...saved, hostReloaded, gatewayReloaded, needsGatewayRestart};
+    return {
+      ...saved, hostReloaded, gatewayReloaded, needsGatewayRestart, needsGatewayRefresh,
+      autoBound, alreadyBound, autoBindSkippedReason,
+    };
+  }
+
+  async function setPluginBinding({providerId, enabled, focusClient = null, clients = null} = {}) {
+    if (!host?.bindings) throw Object.assign(new Error('曲库宿主未就绪'), {status: 503, code: 'HOST_UNAVAILABLE'});
+    const installed = installedPlugins(root).find((p) => p.id === providerId);
+    if (!installed && enabled) throw Object.assign(new Error('未找到对应的插件文件'), {status: 404, code: 'PLUGIN_MISSING'});
+    const current = host.bindings.current();
+    const changed = [];
+    if (enabled) {
+      const res = await autoBindInstalledPlugin({
+        bindings: host.bindings,
+        plugin: installed,
+        candidates: discoverClientIds(clients),
+        focusClient,
+      });
+      changed.push(...(res.bound || []));
+    } else {
+      for (const client of CLIENTS) {
+        if (!current.hasClient(client)) continue;
+        const toClear = {};
+        for (const item of current.list(client)) {
+          if (item.provider === providerId && AUX_SLOT.test(item.slot)) {
+            toClear[item.slot] = null;
+          }
+        }
+        if (Object.keys(toClear).length) {
+          await host.bindings.upsertClientSlots({client, slots: toClear});
+          for (const slot of Object.keys(toClear)) changed.push({client, slot, bound: false});
+        }
+      }
+    }
+    return {providerId, enabled: Boolean(enabled), changed};
   }
 
   await recordDiagnostic(stateDir, {
@@ -528,13 +681,20 @@ async function runMaintenance(argv) {
     console.log('[bridge-state] gateway=' + next);
   }
 
+  const clientLogsMod = tryRequire('../../bridge/system/client-logs');
+  const collectClientLogs = clientLogsMod?.collectDjClientLogs
+    ? (ctx) => clientLogsMod.collectDjClientLogs(ctx)
+    : null;
+
   let closing;
   const panel = await createPanelServer({
     startupVerification,
-    port: options.port, stateDir, recovery, integration, registry, networkPlan, gateway, macHelper, slotAccounts, playlistOrder,
+    port: options.port, stateDir, rootDir: root, sharedDir: resolveSharedDir(root), collectClientLogs,
+    recovery, integration, registry, networkPlan, extraDomains, gateway, macHelper, slotAccounts, playlistOrder,
     bindings: bindingApi(host?.bindings, root), accounts: accountsManager, audioSettings, unavailablePolicy, cacheRoot: path.join(root, '.state', 'cache'),
     pluginsDir, onOpenPluginsDir: () => openFolder(pluginsDir),
     onInstallPlugin: installPlugin,
+    onSetPluginBinding: setPluginBinding,
     onSyncCatalog: syncCatalog,
     onListPlaylists: listProviderPlaylists,
     onGatewayState: reportGatewayState,
@@ -601,4 +761,4 @@ async function runMaintenance(argv) {
   return panel;
 }
 
-module.exports = {start, runMaintenance, resolveSharedDir};
+module.exports = {start, runMaintenance, resolveSharedDir, autoBindInstalledPlugin, auxSlotFor};

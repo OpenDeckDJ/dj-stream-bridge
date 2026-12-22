@@ -521,3 +521,48 @@ test('TIDAL 透传真实歌单时间戳，offset=0 轻量探测发现新增/改�
   assert.equal(afterSync.body.items.length, 3);
   assert.equal(afterSync.body.items[2].title, 'Instant Sync Set');
 });
+
+test('rekordbox 自动为置顶歌单注入 #01 ★ 前缀覆盖字母排序，favorites/playlists 透传真实 created 时间，非 rekordbox 默认保持原标题', async (t) => {
+  const {base, services} = await startGw(t, {
+    client: 'generic',
+    provider: {
+      getUserPlaylists: () => ({
+        items: [
+          {provider: 'amber', id: 'pl-a', title: 'Alpha Set', trackCount: 2, owned: true, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-02T00:00:00.000Z'},
+          {provider: 'amber', id: 'pl-z', title: 'Zulu Fav', trackCount: 5, owned: false, favorited: true, createdAt: '2026-03-15T12:00:00.000Z', updatedAt: '2026-04-01T12:00:00.000Z'},
+          {provider: 'amber', id: 'pl-c', title: '中文舞曲', trackCount: 3, owned: true, createdAt: '2026-02-01T00:00:00.000Z', updatedAt: '2026-02-05T00:00:00.000Z'},
+        ],
+        total: 3,
+      }),
+    },
+  });
+
+  // Default prefixTitles: false, pin pl-z
+  services.playlistOrder.save('amber', {mode: 'original', pinnedIds: ['pl-z'], moves: [], prefixTitles: false});
+
+  // rekordbox gets "#01 ★ " ONLY on pinned playlist (ASCII '#' 0x23 sorts before 'A', '0', and CJK in juce::String::compare)
+  const rbFav = await req(base + '/v1/users/1/favorites/playlists?limit=50&offset=0', {headers: {'user-agent': 'rekordbox/7.2.14'}});
+  assert.equal(rbFav.status, 200);
+  assert.equal(rbFav.body.items[0].item.uuid, 'pl_amber:pl-z');
+  assert.equal(rbFav.body.items[0].item.title, '#01 ★ Zulu Fav');
+  assert.equal(rbFav.body.items[1].item.title, 'Alpha Set');
+  assert.equal(rbFav.body.items[2].item.title, '中文舞曲');
+  assert.ok(rbFav.body.items[0].item.title < rbFav.body.items[1].item.title);
+  assert.ok(rbFav.body.items[0].item.title < rbFav.body.items[2].item.title);
+  // Wrapper created inherits playlist created (not hardcoded 2024-01-01)
+  assert.equal(rbFav.body.items[0].created, rbFav.body.items[0].item.created);
+  assert.notEqual(rbFav.body.items[0].created, '2024-01-01T00:00:00.000+0000');
+
+  // djay (non-rekordbox) receives clean unprefixed titles in pinned order when prefixTitles is false
+  const djayList = await req(base + '/v1/users/1/playlistsAndFavoritePlaylists?limit=50&offset=0', {headers: {'user-agent': 'djay/6.0.3'}});
+  assert.equal(djayList.body.items[0].playlist.uuid, 'pl_amber:pl-z');
+  assert.equal(djayList.body.items[0].playlist.title, 'Zulu Fav');
+  assert.equal(djayList.body.items[1].playlist.title, 'Alpha Set');
+
+  // When a custom sort mode is configured, rekordbox upgrades automatically to full numeric prefixes ("01 · ★ ", "02 · ")
+  services.playlistOrder.save('amber', {mode: 'name_desc', pinnedIds: ['pl-z'], moves: [], prefixTitles: false});
+  const rbCustom = await req(base + '/v1/users/1/playlists?limit=50&offset=0', {headers: {'user-agent': 'rekordbox/7.2.14'}});
+  assert.equal(rbCustom.body.items[0].title, '01 · ★ Zulu Fav');
+  assert.match(rbCustom.body.items[1].title, /^02 · /);
+  assert.match(rbCustom.body.items[2].title, /^03 · /);
+});

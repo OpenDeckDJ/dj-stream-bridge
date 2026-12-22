@@ -10,7 +10,124 @@ const PLUGIN_NAME = /^[a-z0-9][a-z0-9-]{1,31}$/;
 const PLUGIN_FILE = /^[a-z0-9][a-z0-9-]{1,31}\.js$/;
 const PLUGIN_VERSION = /^[0-9A-Za-z._-]{1,24}$/;
 const PLUGIN_DATE = /^\d{4}-\d{2}-\d{2}$/;
+const VIRTUAL_HOST = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
+const RESERVED_VHOST = /(?:^|\.)(?:localhost|local|internal|home\.arpa)$/i;
 const loadedStamps = new Map();
+
+function isValidVirtualHost(raw) {
+  if (typeof raw !== 'string') return false;
+  const host = raw.trim().toLowerCase();
+  return VIRTUAL_HOST.test(host) && !RESERVED_VHOST.test(host);
+}
+
+function normalizeVirtualHosts(raw, label = '') {
+  const out = Object.create(null);
+  if (raw == null) return out;
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw pluginError('PLUGIN_INVALID', 'virtualHosts 必须是 {主机名: 处理函数} 对象' + (label ? '：' + label : ''));
+  }
+  for (const [rawHost, handler] of Object.entries(raw)) {
+    const host = String(rawHost).trim().toLowerCase();
+    if (!isValidVirtualHost(host)) throw pluginError('PLUGIN_INVALID', 'virtualHosts 主机名不合法：' + rawHost);
+    if (typeof handler !== 'function') throw pluginError('PLUGIN_INVALID', 'virtualHosts 处理函数缺失：' + rawHost);
+    if (Object.hasOwn(out, host)) throw pluginError('PLUGIN_INVALID', 'virtualHosts 主机名重复：' + rawHost);
+    out[host] = handler;
+  }
+  return out;
+}
+
+function extractStaticVirtualHosts(source) {
+  if (typeof source !== 'string' || !source.includes('virtualHosts')) return [];
+  const hosts = new Set();
+  const re = /\bvirtualHosts\s*[:=]\s*\{/g;
+  let match;
+  while ((match = re.exec(source)) !== null) {
+    let i = match.index + match[0].length;
+    let depth = 1;
+    let quote = null;
+    let lineComment = false;
+    let blockComment = false;
+    let escaped = false;
+    let expectKey = true;
+    while (i < source.length && depth > 0) {
+      const ch = source[i];
+      const next = source[i + 1];
+      if (lineComment) {
+        if (ch === '\n') lineComment = false;
+        i += 1; continue;
+      }
+      if (blockComment) {
+        if (ch === '*' && next === '/') { blockComment = false; i += 2; continue; }
+        i += 1; continue;
+      }
+      if (quote) {
+        if (escaped) { escaped = false; i += 1; continue; }
+        if (ch === '\\') { escaped = true; i += 1; continue; }
+        if (ch === quote) quote = null;
+        i += 1; continue;
+      }
+      if (ch === '/' && next === '/') { lineComment = true; i += 2; continue; }
+      if (ch === '/' && next === '*') { blockComment = true; i += 2; continue; }
+      if (depth === 1 && expectKey) {
+        if (/\s/.test(ch)) { i += 1; continue; }
+        if (ch === '\'' || ch === '"') {
+          const q = ch;
+          let j = i + 1;
+          let key = '';
+          while (j < source.length && source[j] !== q) {
+            if (source[j] === '\\') { j += 2; continue; }
+            key += source[j++];
+          }
+          if (source[j] === q) {
+            let k = j + 1;
+            while (k < source.length && /\s/.test(source[k])) k += 1;
+            if (source[k] === ':') {
+              const candidate = key.trim().toLowerCase();
+              if (isValidVirtualHost(candidate)) hosts.add(candidate);
+              expectKey = false;
+              i = k + 1;
+              continue;
+            }
+          }
+        }
+      }
+      if (ch === '\'' || ch === '"' || ch === '`') { quote = ch; i += 1; continue; }
+      if (ch === '{' || ch === '(' || ch === '[') { depth += 1; i += 1; continue; }
+      if (ch === '}' || ch === ')' || ch === ']') {
+        depth -= 1;
+        if (depth === 1 && ch === '}') expectKey = false;
+        i += 1; continue;
+      }
+      if (depth === 1 && ch === ',') { expectKey = true; i += 1; continue; }
+      i += 1;
+    }
+  }
+  return [...hosts].sort();
+}
+
+function detectStaticVirtualHostOnly(source, virtualHostDomains) {
+  if (!Array.isArray(virtualHostDomains) || !virtualHostDomains.length) return false;
+  if (/\bvirtualHostOnly\s*:\s*true\b|\bcatalog\s*:\s*false\b/.test(source)) return true;
+  if (/\bvirtualHostOnly\s*:\s*false\b|\bcatalog\s*:\s*true\b/.test(source)) return false;
+  return !/\b(?:resolvePlayback|getUserPlaylists|getTrack|getPlaylistTracks|createAuth|verifyCookie|loginMethods|browserLogin|chartPlaylistId)\b/.test(source);
+}
+
+function detectProviderVirtualHostOnly(plugin, provider) {
+  const domains = Object.keys((provider && provider.virtualHosts) || plugin?.virtualHosts || {});
+  if (!domains.length) return false;
+  if (plugin?.virtualHostOnlyExplicit === true) return true;
+  if (plugin?.virtualHostOnlyExplicit === false) return false;
+  const hasCatalog = Boolean(
+    typeof provider?.resolvePlayback === 'function'
+    || typeof provider?.getUserPlaylists === 'function'
+    || typeof provider?.getTrack === 'function'
+    || typeof provider?.getPlaylistTracks === 'function'
+    || typeof plugin?.createAuth === 'function'
+    || typeof plugin?.verifyCookie === 'function'
+    || plugin?.chartPlaylistId
+  );
+  return !hasCatalog;
+}
 
 function sanitizeVersion(val) {
   if (typeof val !== 'string') return null;
@@ -105,11 +222,19 @@ function loadPlugin(file, {slot = 1, fresh = false} = {}) {
   const mod = require(resolved);
   loadedStamps.set(resolved, stamp);
   if (!mod || typeof mod !== 'object') throw pluginError('PLUGIN_INVALID', '插件必须导出对象');
-  const {name, createProvider} = mod;
+  const {name} = mod;
   if (typeof name !== 'string' || !PLUGIN_NAME.test(name)) {
     throw pluginError('PLUGIN_INVALID', '插件需导出合法的 name');
   }
-  if (typeof createProvider !== 'function') throw pluginError('PLUGIN_INVALID', '插件需导出 createProvider(api)');
+  const virtualHosts = normalizeVirtualHosts(mod.virtualHosts, resolved);
+  const virtualHostDomains = Object.keys(virtualHosts).sort();
+  const hasCreateProvider = typeof mod.createProvider === 'function';
+  if (!hasCreateProvider && !virtualHostDomains.length) {
+    throw pluginError('PLUGIN_INVALID', '插件需导出 createProvider(api) 或 virtualHosts');
+  }
+  const createProvider = hasCreateProvider
+    ? mod.createProvider
+    : () => ({searchTracks: () => ({items: [], total: 0})});
   const authKind = mod.authKind === 'session' ? 'session' : 'cookie';
   const chartPlaylistId = typeof mod.chartPlaylistId === 'string' ? mod.chartPlaylistId : null;
   const curatedPlaylistIds = Array.isArray(mod.curatedPlaylistIds)
@@ -122,7 +247,18 @@ function loadPlugin(file, {slot = 1, fresh = false} = {}) {
   const version = sanitizeVersion(mod.version);
   const releaseDate = sanitizeReleaseDate(mod.releaseDate);
   const localApi = mod.localApi === true;
-  return {name, displayName, version, releaseDate, slot, file: resolved, createProvider, authKind, chartPlaylistId, curatedPlaylistIds, createAuth, verifyCookie, refreshCookie, localApi};
+  const virtualHostOnlyExplicit = mod.virtualHostOnly === true || mod.catalog === false
+    ? true
+    : (mod.virtualHostOnly === false || mod.catalog === true ? false : (!hasCreateProvider ? true : null));
+  const virtualHostOnly = virtualHostDomains.length > 0 && (
+    virtualHostOnlyExplicit === true
+    || (virtualHostOnlyExplicit === null && detectStaticVirtualHostOnly(bytes.toString('utf8'), virtualHostDomains))
+  );
+  return {
+    name, displayName, version, releaseDate, slot, file: resolved, createProvider, authKind,
+    chartPlaylistId, curatedPlaylistIds, createAuth, verifyCookie, refreshCookie, localApi,
+    virtualHosts, virtualHostDomains, virtualHostOnly, virtualHostOnlyExplicit,
+  };
 }
 
 function loadPlugins(files) {
@@ -153,10 +289,17 @@ function buildRegistry(plugins, api, options = {}) {
     if (typeof plugin.refreshCookie === 'function') {
       Object.defineProperty(provider, 'refreshCookie', {value: plugin.refreshCookie, enumerable: false, configurable: true});
     }
+    const mergedVHosts = Object.assign(Object.create(null), plugin.virtualHosts || {});
+    if (provider && provider.virtualHosts != null && provider.virtualHosts !== plugin.virtualHosts) {
+      Object.assign(mergedVHosts, normalizeVirtualHosts(provider.virtualHosts, plugin.name));
+    }
+    const virtualHostOnly = detectProviderVirtualHostOnly(plugin, {...provider, virtualHosts: mergedVHosts});
     Object.defineProperties(provider, {
       authKind: {value: plugin.authKind || 'cookie', enumerable: false, configurable: true},
       chartPlaylistId: {value: plugin.chartPlaylistId ?? null, enumerable: false, configurable: true},
       curatedPlaylistIds: {value: plugin.curatedPlaylistIds || [], enumerable: false, configurable: true},
+      virtualHosts: {value: mergedVHosts, enumerable: false, configurable: true},
+      virtualHostOnly: {value: virtualHostOnly, enumerable: false, configurable: true},
     });
     registry[plugin.name] = provider;
   }
@@ -199,9 +342,11 @@ function installedPluginsInDir(dir) {
     const version = sanitizeVersion(extractStaticField(src, 'version', /^v?[0-9A-Za-z._-]{1,24}$/));
     const releaseDate = sanitizeReleaseDate(extractStaticField(src, 'releaseDate', PLUGIN_DATE));
     const loginMethods = parseStaticLoginMethods(src);
+    const virtualHostDomains = extractStaticVirtualHosts(src);
+    const virtualHostOnly = detectStaticVirtualHostOnly(src, virtualHostDomains);
     const exact = e.name === id + '.js';
     const candidate = {
-      id, displayName, version, releaseDate, loginMethods, file: full, fileName: e.name,
+      id, displayName, version, releaseDate, loginMethods, virtualHostDomains, virtualHostOnly, file: full, fileName: e.name,
       size: stat.size, updatedAt: new Date(stat.mtimeMs).toISOString(), mtimeMs: stat.mtimeMs, exact,
     };
     const prev = byId.get(id);
@@ -273,6 +418,8 @@ async function savePlugin(pluginsDir, validated, bytes) {
   const result = {
     id: validated.name, displayName: validated.displayName,
     version: validated.version || null, releaseDate: validated.releaseDate || null,
+    virtualHostDomains: Array.isArray(validated.virtualHostDomains) ? [...validated.virtualHostDomains] : [],
+    virtualHostOnly: Boolean(validated.virtualHostOnly),
     size: bytes.length, previousFileName: previous?.fileName || null,
   };
   if (previous?.identical && (previous.fileName === targetName || existingSameId.length === 1)) {
@@ -328,5 +475,6 @@ async function installPluginBuffer(pluginsDir, {fileName = 'plugin.js', content}
 
 module.exports = {
   loadPlugin, loadPlugins, buildRegistry, installedPlugins, installedPluginsInDir,
-  resolvePluginFile, installPluginBuffer, extractStaticName, PLUGIN_FILE, MAX_PLUGIN_BYTES,
+  resolvePluginFile, installPluginBuffer, extractStaticName, extractStaticVirtualHosts,
+  normalizeVirtualHosts, isValidVirtualHost, PLUGIN_FILE, MAX_PLUGIN_BYTES,
 };

@@ -91,6 +91,10 @@ function createKuvoProxy({
       const accessToken = issueTidalJwt({cuk, client: 'rekordbox'});
       if (log) log('[kuvo-sso] POST ' + pathname + ' -> issued JWT (cuk=' + (params.client_unique_key ? 'client' : 'stored') + ')');
       return send(res, 200, {
+        result: true,
+        verified: true,
+        ex_access_token: accessToken,
+        expire_datetime: DEFAULT_EXPIRE_DATETIME,
         access_token: accessToken,
         refresh_token: 'dj-music-bridge-local-refresh.rekordbox',
         token_type: 'Bearer',
@@ -112,6 +116,11 @@ function createKuvoProxy({
         verified: true,
         ex_access_token: accessToken,
         expire_datetime: DEFAULT_EXPIRE_DATETIME,
+        access_token: accessToken,
+        refresh_token: 'dj-music-bridge-local-refresh.rekordbox',
+        token_type: 'Bearer',
+        expires_in: 86400,
+        scope: 'r_usr w_usr',
       });
     }
 

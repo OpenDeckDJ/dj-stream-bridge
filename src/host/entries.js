@@ -48,6 +48,10 @@ function createEntryModuleRegistry(modules = []) {
       for (const name of domains.intercept) intercept.add(name.toLowerCase());
       for (const name of domains.passthrough) passthrough.add(name.toLowerCase());
     }
+    for (const raw of options?.extraDomains || []) {
+      const name = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+      if (name) intercept.add(name);
+    }
     return {
       interceptDomains: [...intercept].sort(),
       passthroughDomains: [...passthrough].sort(),
@@ -67,12 +71,16 @@ function createEntryModuleRegistry(modules = []) {
     return null;
   }
 
-  function permittedDomains({clients} = {}) {
+  function permittedDomains({clients, extraDomains} = {}) {
     const allowed = new Set();
     const list = clients || [...profiles];
     for (const mod of modules) {
       const domains = mod.domains({bindings: null, clients: list});
       for (const name of domains?.intercept || []) allowed.add(name.toLowerCase());
+    }
+    for (const raw of extraDomains || []) {
+      const name = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+      if (name) allowed.add(name);
     }
     return [...allowed].sort();
   }

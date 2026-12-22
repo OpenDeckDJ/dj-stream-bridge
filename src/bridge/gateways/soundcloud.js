@@ -344,6 +344,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
   const cacheBase = audioDir || fallbackCacheBase;
   const hlsRoot = nodePath.join(cacheBase, 'hls-fmp4', primary);
   const mp3Root = nodePath.join(cacheBase, 'sc-mp3', primary);
+  const progRoot = nodePath.join(cacheBase, 'sc-prog', primary);
   const encode = createEncoder(ffmpegBin, observeFfmpeg, spawnImpl);
 
   function ensureCacheDir(dir, format, fallbackSub) {
@@ -429,6 +430,36 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     } finally { fs.rmSync(temp, {force: true}); }
   }
 
+  async function prepareProgressive(audio, dir, id) {
+    const started = Date.now();
+    const file = nodePath.join(dir, String(id) + '.mp3');
+    const direct = audio.format === 'mp3';
+    const hit = readAudioCache(file, audio.fingerprint);
+    record('cache_read', hit ? 'hit' : 'miss', {started, format: 'mp3', sampleRate: audio.sampleRate});
+    const temp = file + '.part';
+    try {
+      if (!hit && !direct) await encode(audio, 'mp3', temp);
+      const input = hit ? file : direct ? audio.file : temp;
+      const output = direct ? audio : await inspectAudio(input);
+      if (output.format !== 'mp3') {
+        throw Object.assign(new Error('MP3 缓存格式无效'), {code: 'INCOMPLETE_AUDIO'});
+      }
+      const bytes = fs.statSync(input).size;
+      if (!hit) {
+        try { fs.renameSync(input, file); }
+        catch (err) {
+          if (!shared.isPermissionError(err)) throw err;
+          fs.rmSync(file, {force: true});
+          fs.rmSync(file + '.json', {force: true});
+          fs.renameSync(input, file);
+        }
+        markAudioCache(file, audio.fingerprint, {bytes, bitrate: output.bitrate, sampleRate: output.sampleRate, duration: output.duration});
+        record('cache_write', 'ok', {started, audio: output, bytes});
+      }
+      return {file, mediaName: 'stream.mp3', mimeType: 'audio/mpeg', bytes, bitrate: output.bitrate, sampleRate: output.sampleRate, duration: output.duration};
+    } finally { fs.rmSync(temp, {force: true}); }
+  }
+
   const mediaKey = (id, opts, kind) => gw.playbackCacheScope(opts.level, opts.allowLow) + ':' + kind + ':' + id;
   function currentMedia(key) {
     const item = published.get(key);
@@ -436,30 +467,41 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     return item;
   }
 
-  // 同一次装载依次经过 play、media、清单，客户端也可能跳过其中一步。
+  // 同一次装载依次经过 play、media、清单/流，客户端也可能跳过其中一步。
   // 再次从同一入口装载时重新取源，保留并发读取共享同一份媒体的行为。
   async function prepareMedia(id, opts, kind, stage = 'playlist') {
     const key = mediaKey(id, opts, kind);
     if (jobs.has(key)) {
       const result = await jobs.get(key);
-      if (stage === 'playlist' || result.stage === 'play') result.stage = stage;
+      if (stage === 'playlist' || stage === 'stream' || result.stage === 'play') result.stage = stage;
       return result;
     }
     const warm = published.get(key);
-    const follow = (stage === 'media' && warm?.stage === 'play') ||
-      (stage === 'playlist' && (warm?.stage === 'play' || warm?.stage === 'media'));
-    if (follow && Date.now() - warm.at < 30000 && currentMedia(key)) {
+    const progressive = kind === 'progressive';
+    const follow = progressive
+      ? ((stage === 'stream' && Date.now() - (warm?.at || 0) < 180000) || (stage === 'play' && warm?.stage === 'play' && Date.now() - warm.at < 3000))
+      : ((stage === 'media' && warm?.stage === 'play') ||
+        (stage === 'playlist' && (warm?.stage === 'play' || warm?.stage === 'media')));
+    if (follow && (progressive || Date.now() - warm.at < 30000) && currentMedia(key)) {
       warm.stage = stage;
       return warm;
     }
     published.delete(key);
     const scope = gw.playbackCacheScope(opts.level, opts.allowLow);
     const hls = kind === 'hls';
-    const rawDir = hls ? nodePath.join(hlsRoot, scope, String(id)) : nodePath.join(mp3Root, scope);
-    const dir = ensureCacheDir(rawDir, kind, hls ? ['hls-fmp4', primary, scope, String(id)] : ['sc-mp3', primary, scope]);
+    const rawDir = hls ? nodePath.join(hlsRoot, scope, String(id))
+      : progressive ? nodePath.join(progRoot, scope)
+        : nodePath.join(mp3Root, scope);
+    const dir = ensureCacheDir(rawDir, progressive ? 'mp3' : kind, hls
+      ? ['hls-fmp4', primary, scope, String(id)]
+      : progressive ? ['sc-prog', primary, scope] : ['sc-mp3', primary, scope]);
     const encoder = Boolean(spawnImpl) || hasFfmpeg(ffmpegBin);
     const preferAac = hls && !encoder && provider.supportsAac === true;
     const prepare = async audio => {
+      if (progressive) {
+        const result = await prepareProgressive(audio, dir, id);
+        return {...result, fingerprint: audio.fingerprint};
+      }
       const useHls = hls || audio.codec === 'aac';
       const outputDir = useHls && !hls
         ? ensureCacheDir(nodePath.join(hlsRoot, scope, String(id)), 'hls', ['hls-fmp4', primary, scope, String(id)])
@@ -532,7 +574,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       || (checked.state === 'unavailable' && (!policy.autoMatch || cachedMatch === null));
     if (blocked) {
       const opts = playbackOpts();
-      for (const kind of ['djay', 'hls']) published.delete(mediaKey(raw, opts, kind));
+      for (const kind of ['djay', 'hls', 'progressive']) published.delete(mediaKey(raw, opts, kind));
       record('source', 'failed', {code: 'PLAYBACK_UNAVAILABLE', httpStatus: 403});
     }
     return withTrack ? {blocked, track: checked.track} : blocked;
@@ -582,13 +624,23 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     }
   }
 
-  const djayClient = req => req._bridgeClient ? req._bridgeClient === 'djay' : /djay/i.test(String(req.headers['user-agent'] || ''));
-  const seratoClient = req => req._bridgeClient ? req._bridgeClient === 'serato' : /serato/i.test(String(req.headers['user-agent'] || ''));
+  const requestClient = req => {
+    if (req._bridgeClient) return req._bridgeClient;
+    const ua = String(req.headers?.['user-agent'] || '');
+    if (/rekordbox/i.test(ua)) return 'rekordbox';
+    if (/serato/i.test(ua)) return 'serato';
+    if (/djay/i.test(ua)) return 'djay';
+    if (/virtualdj/i.test(ua)) return 'virtualdj';
+    return null;
+  };
+  const djayClient = req => requestClient(req) === 'djay';
+  const seratoClient = req => requestClient(req) === 'serato';
   const djayPath = item => item.mediaName === 'stream.mp3' ? '/djay.m3u8' : '/djay.aac.m3u8';
 
   async function serveStream(req, res, numeric, forceMp3 = false) {
     const raw = rawId(numeric), opts = playbackOpts();
     if (await checkPlayable(raw)) return json(res, 403, {error: '曲目不可播放', code: 'playback_unavailable'});
+    const isDjay = djayClient(req);
     if (forceMp3) {
       const cached = currentMedia(mediaKey(raw, opts, 'djay'));
       if (cached?.mediaName === 'stream.mp3' && (req.headers.range || req.method === 'HEAD' || cached.firstRead)) {
@@ -596,8 +648,15 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
         if (!req.headers.range) record('cache_read', 'hit', {format: 'mp3', bytes: cached.bytes, sampleRate: cached.sampleRate});
         return serveLocalFile(req, res, cached.file, 'audio/mpeg');
       }
+      if (!isDjay) {
+        try {
+          const item = await prepareMedia(raw, opts, 'progressive', 'stream');
+          return serveLocalFile(req, res, item.file, item.mimeType || 'audio/mpeg');
+        } catch (error) {
+          return sendFailure(res, error);
+        }
+      }
     }
-    const isDjay = djayClient(req);
     const scope = gw.playbackCacheScope(opts.level, opts.allowLow);
     const dir = ensureCacheDir(nodePath.join(mp3Root, scope), 'mp3', ['sc-mp3', primary, scope]);
     return withScSource(raw, opts, dir, async audio => {
@@ -800,13 +859,34 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     }
   }
 
+  function sanitizeScLogPath(pathname) {
+    const parts = String(pathname || '/').split('/').filter(Boolean).slice(0, 6);
+    return '/' + parts.map((seg, idx) => {
+      if (idx === 0 && /^v\d+$/i.test(seg)) return seg;
+      if (/^(tracks|playlists|users|me|me\.json|oauth2?|token|authorize|connect|features|feature_flags|capabilities|licenses|subscriptions|mypage|media|hls|progressive|play|beacons|search|catalog|experiences|home|library|liked_songs|genres|collections|recommendations|pinned|recent|played|recently-played|likes|uploads|trending|images|p|stream|stream\.mp3|hls\.m3u8|djay\.m3u8|djay\.aac\.m3u8|stream\.m4s|stream-aac\.m4s|stream-djay\.m4s|segment|waveform|__version|__login)$/i.test(seg)) return seg;
+      return '*';
+    }).join('/');
+  }
+
   async function route(req, res, url) {
     const p = url.pathname;
     const path = p.replace(/^\/v2(?=\/)/, '').replace(/\/+$/, '') || '/';
     const q = url.searchParams;
     const limit = Number(q.get('limit') || 25), offset = Number(q.get('offset') || 0);
     const readOnly = req.method === 'GET' || req.method === 'HEAD';
-    log('[sc] ' + req.method + ' ' + path.split('/')[1]);
+    const logPathTag = sanitizeScLogPath(p);
+    const startedAt = Date.now();
+    const clientTag = req._bridgeClient || '-';
+    const rangeTag = req.headers.range ? ' range=' + String(req.headers.range).slice(0, 32) : '';
+    log('[sc] ' + req.method + ' ' + logPathTag + ' client=' + clientTag + rangeTag);
+    const trackDetail = /\/(play|stream(?:\.mp3)?|hls\.m3u8|djay(?:\.aac)?\.m3u8|stream(?:-[a-z]+)?\.m4s|authorize|connect|oauth2?\/token)$/.test(path);
+    if (typeof res.once === 'function') {
+      res.once('finish', () => {
+        if (trackDetail || res.statusCode >= 400) {
+          log('[sc-res] ' + req.method + ' ' + logPathTag + ' status=' + res.statusCode + ' ' + (Date.now() - startedAt) + 'ms client=' + clientTag);
+        }
+      });
+    }
 
     if (await dispatchLibraryWrite(req, res, path, q)) return;
     if (loginGate && p.startsWith('/__login')) {
@@ -878,7 +958,30 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       const streamUrl = prefix + '/stream.mp3';
       const beaconUrl = PARTNER_HOST + '/tracks/' + numeric + '/play/beacons';
       const beacons = {play: beaconUrl, pause: beaconUrl, stop: beaconUrl, checkpoint: beaconUrl};
-      if (isRekordbox) return json(res, 200, {media: {http: streamUrl, hls: '', rtmp: '', http_hq: '', preview_mp3_128_url: streamUrl, hls_hq: '', hls_sq: ''}, beacons});
+      if (isRekordbox) {
+        // rekordbox SoundCloudStream 打开 stream.mp3 时仅有 4000ms 超时，而 /play 接口超时为 10000ms；
+        // 在 /play 内预先下载并落盘缓存（最多等待 8500ms），避免冷源 >4s 时客户端直接报 StatusCode=-1，且复用缓存消除重复下载。
+        const opts = playbackOpts();
+        const waitMs = Number(process.env.BRIDGE_RB_SC_PREWARM_MS || 8500);
+        const prep = prepareMedia(raw, opts, 'progressive', 'play');
+        prep.catch(() => {});
+        try {
+          let timer = null;
+          await Promise.race([
+            prep,
+            new Promise((resolve) => {
+              timer = setTimeout(resolve, waitMs);
+              timer.unref?.();
+            }),
+          ]);
+          if (timer) clearTimeout(timer);
+        } catch (error) {
+          const mapped = providerStatus(error);
+          record('source', 'failed', {error, httpStatus: mapped.status});
+          return json(res, mapped.status, {error: mapped.error, code: mapped.code});
+        }
+        return json(res, 200, {media: {http: streamUrl, hls: '', rtmp: '', http_hq: '', preview_mp3_128_url: streamUrl, hls_hq: '', hls_sq: ''}, beacons});
+      }
       const opts = playbackOpts();
       try {
         const prepared = isDjay ? await prepareMedia(raw, opts, 'djay', 'play') : null;
@@ -974,7 +1077,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
         const uid = gw.accountUid();
         if (!uid) throw Object.assign(new Error('未登录'), {status: 401, code: 'login_required'});
         if (/library|playlists|collections/i.test(path)) {
-          const page = await gw.cachedUserPlaylists(uid, limit, offset, requestSignal(req, res), {withAccount: true, reverse: seratoClient(req)});
+          const page = await gw.cachedUserPlaylists(uid, limit, offset, requestSignal(req, res), {withAccount: true, reverse: seratoClient(req), client: requestClient(req)});
           const rows = page.items.map((row) => playlistBody(row));
           return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, pageTotal(page), rows.length)});
         }
@@ -1016,7 +1119,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       try {
         const uid = gw.accountUid();
         if (!uid) throw Object.assign(new Error('未登录'), {status: 401, code: 'login_required'});
-        const page = await gw.cachedUserPlaylists(uid, limit, offset, requestSignal(req, res), {withAccount: true, reverse: seratoClient(req)});
+        const page = await gw.cachedUserPlaylists(uid, limit, offset, requestSignal(req, res), {withAccount: true, reverse: seratoClient(req), client: requestClient(req)});
         const rows = page.items.map((row) => playlistBody(row));
         return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, pageTotal(page), rows.length)});
       } catch (error) { return sendFailure(res, error); }
@@ -1044,7 +1147,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       const uid = /^me$/i.test(refId) ? gw.accountUid() : (mapped !== refId ? mapped.replace(/^artist:/, '') : gw.accountUid());
       if (!uid) return json(res, 401, {error: '请先登录当前曲库', code: 'login_required'});
       try {
-        const page = await gw.cachedUserPlaylists(uid, limit, offset, requestSignal(req, res), {withAccount: true, reverse: seratoClient(req)});
+        const page = await gw.cachedUserPlaylists(uid, limit, offset, requestSignal(req, res), {withAccount: true, reverse: seratoClient(req), client: requestClient(req)});
         const rows = page.items.map((row) => playlistBody(row));
         return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, pageTotal(page), rows.length)});
       } catch (error) { return sendFailure(res, error); }

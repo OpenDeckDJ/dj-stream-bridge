@@ -32,8 +32,9 @@ const (
 )
 
 type HelperConfig struct {
-	OwnerUID uint32 `json:"ownerUid"`
-	Version  string `json:"version"`
+	OwnerUID     uint32   `json:"ownerUid"`
+	Version      string   `json:"version"`
+	ExtraDomains []string `json:"extraDomains,omitempty"`
 }
 
 type ServerConfig struct {
@@ -65,6 +66,7 @@ type Response struct {
 	Port         uint16   `json:"port,omitempty"`
 	TargetPort   uint16   `json:"targetPort,omitempty"`
 	Domains      []string `json:"domains,omitempty"`
+	ExtraDomains []string `json:"extraDomains,omitempty"`
 	HostsManaged bool     `json:"hostsManaged,omitempty"`
 	Session      string   `json:"session,omitempty"`
 	OwnerPID     int32    `json:"ownerPid,omitempty"`
@@ -119,7 +121,11 @@ func newHelperServer(cfg ServerConfig) (*HelperServer, error) {
 		if version == "" {
 			version = fileCfg.Version
 		}
+		if len(fileCfg.ExtraDomains) > 0 {
+			cfg.Hosts.ExtraAllowedDomains = normalizeExtraDomains(append(cfg.Hosts.ExtraAllowedDomains, fileCfg.ExtraDomains...))
+		}
 	}
+	cfg.Hosts.ExtraAllowedDomains = normalizeExtraDomains(cfg.Hosts.ExtraAllowedDomains)
 	if version == "" {
 		version = "1.0.0"
 	}
@@ -336,6 +342,7 @@ func (s *HelperServer) handlePing() Response {
 		Port:         port,
 		TargetPort:   targetPort,
 		Domains:      domains,
+		ExtraDomains: append([]string(nil), s.cfg.Hosts.ExtraAllowedDomains...),
 		HostsManaged: managed,
 		Session:      session,
 		OwnerPID:     ownerPID,
@@ -356,7 +363,7 @@ func (s *HelperServer) handleStart(req Request, peerPID int32) Response {
 	if req.TargetPort < 1024 || req.TargetPort > 65535 {
 		return Response{OK: false, Code: "BAD_REQUEST", Error: "目标端口无效"}
 	}
-	domains, err := validateDomains(req.Domains)
+	domains, err := validateDomains(req.Domains, s.cfg.Hosts.ExtraAllowedDomains)
 	if err != nil {
 		return Response{OK: false, Code: "DOMAIN_SCOPE", Error: err.Error()}
 	}

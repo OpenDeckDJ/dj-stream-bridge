@@ -12,7 +12,7 @@ const {createSlotAccountsStore} = require('../accounts/slot-accounts');
 const {createPlaylistOrderStore} = require('../catalog/playlist-order');
 const {recordDiagnostic, readDiagnostics} = require('../diagnostics');
 const {writeDesktopLog} = require('./desktop-log');
-const {version: APP_VERSION = '1.0.1'} = require('../../../package.json');
+const {version: APP_VERSION = '1.0.3'} = require('../../../package.json');
 
 const BODY_LIMIT = 64 * 1024;
 const PLUGIN_UPLOAD_LIMIT = 2 * 1024 * 1024;
@@ -23,6 +23,7 @@ const STATIC_TYPES = {
 const SENSITIVE_KEY = /cookie|token|password|secret|authorization|credential|private.?key|set-cookie/i;
 const CLIENT_NAME = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const PROVIDER_NAME = /^[a-z0-9][a-z0-9-]{1,31}$/;
+const AUX_SLOT = /^(?:vhost|ext)-/;
 const SECURITY_HEADERS = {
   'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'",
   'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
@@ -213,6 +214,7 @@ function createPanelServer(options = {}) {
     function slotStatus(client, {slot, providerId}) {
       if (!providerId) return 'empty';
       if (!providers.has(providerId)) return 'missing';
+      if (AUX_SLOT.test(String(slot || ''))) return 'ready';
       const account = byId.get(providerId);
       if (!account?.signedIn) return 'login';
       const {libraryProfileIds, playbackProfileId} = slotAccounts.get(client, slot);
@@ -295,8 +297,8 @@ function createPanelServer(options = {}) {
   function configuredSlot() {
     const {slotStatus} = libraries();
     return bindings.snapshot().clients.some(({client, slots}) =>
-      client !== 'virtualdj' && selected.includes(client) && discovered.some((c) => c.clientId === client) &&
-      slots.some((slot) => slotStatus(client, slot) === 'ready'));
+      selected.includes(client) && discovered.some((c) => c.clientId === client) &&
+      slots.some((slot) => (client !== 'virtualdj' || AUX_SLOT.test(String(slot.slot || ''))) && slotStatus(client, slot) === 'ready'));
   }
 
   async function startWhenReady({retry, consent}) {
@@ -435,7 +437,51 @@ function createPanelServer(options = {}) {
       entry.displayName = displayName;
       byClient.set(clientId, entry);
     }
+    const providerMap = new Map(providers);
+    for (const acc of byId.values()) {
+      if (!providerMap.has(acc.providerId)) providerMap.set(acc.providerId, acc.displayName || acc.providerId);
+    }
+    const installed = options.pluginsDir
+      ? installedPluginsInDir(options.pluginsDir).map(({id, displayName, version, releaseDate, virtualHostDomains, virtualHostOnly, fileName, size, updatedAt}) => ({
+        id, displayName, version: version || null, releaseDate: releaseDate || null,
+        virtualHostDomains: Array.isArray(virtualHostDomains) ? virtualHostDomains : [],
+        virtualHostOnly: Boolean(virtualHostOnly),
+        fileName, size, updatedAt,
+      }))
+      : [];
+    const installedById = new Map(installed.map((item) => [item.id, item]));
+    for (const item of installed) {
+      if (!providerMap.has(item.id)) providerMap.set(item.id, item.displayName || item.id);
+    }
+    const boundSummary = new Map();
+    const virtualHostBindings = [];
     for (const entry of byClient.values()) {
+      const auxSlots = [];
+      const catalogSlots = [];
+      for (const s of entry.slots) {
+        if (s.providerId) {
+          const info = boundSummary.get(s.providerId) || {clients: new Set(), aux: false, catalog: false};
+          info.clients.add(entry.client);
+          if (AUX_SLOT.test(String(s.slot || ''))) info.aux = true;
+          else info.catalog = true;
+          boundSummary.set(s.providerId, info);
+        }
+        if (AUX_SLOT.test(String(s.slot || ''))) auxSlots.push(s);
+        else catalogSlots.push(s);
+      }
+      for (const s of auxSlots) {
+        if (!s.providerId) continue;
+        const meta = installedById.get(s.providerId);
+        virtualHostBindings.push({
+          client: entry.client,
+          slot: s.slot,
+          providerId: s.providerId,
+          displayName: meta?.displayName || providerMap.get(s.providerId) || s.providerId,
+          domains: meta?.virtualHostDomains || [],
+          status: s.status ?? slotStatus(entry.client, s),
+        });
+      }
+      entry.slots = catalogSlots;
       for (const slot of ['one', 'two']) if (!entry.slots.some((s) => s.slot === slot)) entry.slots.push({slot, providerId: null});
       entry.slots.sort((a, b) => a.slot.localeCompare(b.slot));
       const slotMeta = bindings.slotMeta?.(entry.client) || registry.slotMetaFor(entry.client);
@@ -446,19 +492,16 @@ function createPanelServer(options = {}) {
         s.status ??= slotStatus(entry.client, s);
       }
     }
-    const providerMap = new Map(providers);
-    for (const acc of byId.values()) {
-      if (!providerMap.has(acc.providerId)) providerMap.set(acc.providerId, acc.displayName || acc.providerId);
-    }
-    const installed = options.pluginsDir
-      ? installedPluginsInDir(options.pluginsDir).map(({id, displayName, version, releaseDate, fileName, size, updatedAt}) => ({
-        id, displayName, version: version || null, releaseDate: releaseDate || null, fileName, size, updatedAt,
-      }))
-      : [];
-    const installedById = new Map(installed.map((item) => [item.id, item]));
-    for (const item of installed) {
-      if (!providerMap.has(item.id)) providerMap.set(item.id, item.displayName || item.id);
-    }
+    const installedAnnotated = installed.map((item) => {
+      const b = boundSummary.get(item.id);
+      return {
+        ...item,
+        bound: Boolean(b),
+        auxBound: Boolean(b?.aux),
+        catalogBound: Boolean(b?.catalog),
+        boundClients: b ? [...b.clients] : [],
+      };
+    });
     return {
       revision: base.revision || 0, clients: [...byClient.values()],
       providers: [...providerMap.keys()],
@@ -466,8 +509,11 @@ function createPanelServer(options = {}) {
         id, displayName, installed: providers.has(id),
         version: installedById.get(id)?.version || null,
         releaseDate: installedById.get(id)?.releaseDate || null,
+        virtualHostDomains: installedById.get(id)?.virtualHostDomains || [],
+        virtualHostOnly: Boolean(installedById.get(id)?.virtualHostOnly),
       })),
-      installedPlugins: installed,
+      installedPlugins: installedAnnotated,
+      virtualHostBindings,
       slotAccounts: slotAccounts.getAll(),
       pluginsDir: options.pluginsDir || null,
     };
@@ -601,27 +647,68 @@ function createPanelServer(options = {}) {
       const installer = typeof options.onInstallPlugin === 'function'
         ? options.onInstallPlugin
         : (item) => installPluginBuffer(options.pluginsDir, item);
+      const installOpts = {
+        autoBind: body.autoBind !== false,
+        focusClient: typeof body.focusClient === 'string' && CLIENT_NAME.test(body.focusClient) ? body.focusClient : null,
+        clients: discovered.map((c) => c.clientId),
+      };
       const installed = [];
       for (const item of list) {
         if (!item || typeof item.content !== 'string') return fail(res, 422, 'BAD_PLUGIN', '插件文件内容无效');
         try {
-          const saved = await installer({fileName: typeof item.fileName === 'string' ? item.fileName : 'plugin.js', content: item.content});
+          const saved = await installer({fileName: typeof item.fileName === 'string' ? item.fileName : 'plugin.js', content: item.content}, installOpts);
           const itemResult = {
             id: saved.id, displayName: saved.displayName,
             version: saved.version || null, releaseDate: saved.releaseDate || null,
+            virtualHostDomains: Array.isArray(saved.virtualHostDomains) ? saved.virtualHostDomains : [],
+            virtualHostOnly: Boolean(saved.virtualHostOnly),
             fileName: saved.fileName,
             replaced: Boolean(saved.replaced), unchanged: Boolean(saved.unchanged), previousFileName: saved.previousFileName || null,
             size: saved.size || 0, hostReloaded: Boolean(saved.hostReloaded),
             gatewayReloaded: Boolean(saved.gatewayReloaded), needsGatewayRestart: Boolean(saved.needsGatewayRestart),
+            needsGatewayRefresh: Boolean(saved.needsGatewayRefresh),
+            autoBound: Array.isArray(saved.autoBound) ? saved.autoBound : [],
+            alreadyBound: Boolean(saved.alreadyBound),
+            autoBindSkippedReason: saved.autoBindSkippedReason || null,
           };
+          for (const b of itemResult.autoBound) {
+            if (b?.client && discovered.some((c) => c.clientId === b.client) && !selected.includes(b.client)) {
+              selected.push(b.client);
+            }
+          }
           installed.push(itemResult);
           note(res, {kind: 'plugin_install', id: saved.id, replaced: itemResult.replaced},
-            {...itemResult, status: itemResult.unchanged ? 'skipped' : 'pass'});
+            {...itemResult, status: itemResult.unchanged && !itemResult.autoBound.length ? 'skipped' : 'pass'});
         } catch (err) {
           return fail(res, 422, err.code || 'PLUGIN_INVALID', err.message || '插件校验失败', false, err);
         }
       }
       return ok(res, {installed, bindings: bindingsView()});
+    }
+    if (m === 'POST' && r === '/panel/v1/plugins/binding') {
+      res.panelAction = 'plugin_binding';
+      if (typeof options.onSetPluginBinding !== 'function') {
+        return fail(res, 501, 'UNSUPPORTED', '当前运行模式不支持切换插件绑定');
+      }
+      const body = await jsonBody(req);
+      const providerId = typeof body.providerId === 'string' ? body.providerId.trim() : '';
+      if (!PROVIDER_NAME.test(providerId)) return fail(res, 422, 'BAD_PROVIDER', '插件标识无效');
+      const enabled = body.enabled !== false;
+      const result = await options.onSetPluginBinding({
+        providerId,
+        enabled,
+        focusClient: typeof body.focusClient === 'string' && CLIENT_NAME.test(body.focusClient) ? body.focusClient : null,
+        clients: discovered.map((c) => c.clientId),
+      });
+      if (enabled && Array.isArray(result?.changed)) {
+        for (const b of result.changed) {
+          if (b?.client && discovered.some((c) => c.clientId === b.client) && !selected.includes(b.client)) {
+            selected.push(b.client);
+          }
+        }
+      }
+      note(res, {kind: 'plugin_binding', provider: providerId, enabled}, {status: 'pass', bound: enabled});
+      return ok(res, {...result, bindings: bindingsView(), gateway: await gateway.status().catch(() => null)});
     }
     if (m === 'GET' && r === '/panel/v1/audio') return ok(res, audioSettings.get());
     if (m === 'PUT' && r === '/panel/v1/audio') {
@@ -640,8 +727,9 @@ function createPanelServer(options = {}) {
       return ok(res, saved);
     }
     if (m === 'GET' && r === '/panel/v1/helper') {
+      const extra = typeof options.extraDomains === 'function' ? options.extraDomains() : [];
       const helperStatus = options.macHelper && typeof options.macHelper.status === 'function'
-        ? await options.macHelper.status()
+        ? await options.macHelper.status({extraDomains: extra})
         : {supported: false, available: false, installed: false, running: false, ready: false, needsUpdate: false};
       return ok(res, helperStatus);
     }
@@ -652,9 +740,11 @@ function createPanelServer(options = {}) {
       }
       const gwBefore = await Promise.resolve().then(() => gateway.status()).catch(() => null);
       const legacy = typeof gateway.legacyPidInfo === 'function' ? gateway.legacyPidInfo() : null;
+      const extra = typeof options.extraDomains === 'function' ? options.extraDomains() : [];
       const installed = await options.macHelper.install({
         legacyPid: legacy?.pid || null,
         legacyPidFile: legacy?.pidFile || null,
+        extraDomains: extra,
       });
       let migrated = false;
       if (installed.helper?.ready && gwBefore?.running && !gwBefore.helperMode) {
@@ -796,7 +886,7 @@ function createPanelServer(options = {}) {
     }
     if (m === 'GET' && r === '/panel/v1/playlists/order') {
       const view = bindingsView();
-      const available = view.providerOptions.filter((p) => p.installed).map(({id, displayName}) => ({id, displayName}));
+      const available = view.providerOptions.filter((p) => p.installed && !p.virtualHostOnly).map(({id, displayName}) => ({id, displayName}));
       const requested = url.searchParams.get('provider') || '';
       const selectedProvider = (PROVIDER_NAME.test(requested) && available.some((p) => p.id === requested))
         ? requested : (available[0]?.id || null);
@@ -895,7 +985,11 @@ function createPanelServer(options = {}) {
         const installedPlugins = options.pluginsDir ? installedPluginsInDir(options.pluginsDir) : [];
         const result = await writeDesktopLog({
           audio: audioSettings.get(), unavailable: unavailablePolicy.get(), clients: discovered, selected, health: lastHealth,
-          certificate: lastCert, plugin: lastPlugin, gateway: currentGateway, installedPlugins, events: history,
+          certificate: lastCert, plugin: lastPlugin, gateway: currentGateway, installedPlugins,
+          bindings: bindings.snapshot(),
+          stateDir: options.stateDir, rootDir: options.rootDir, sharedDir: options.sharedDir,
+          collectClientLogs: options.collectClientLogs,
+          events: history,
         });
         recordPanel(res);
         return ok(res, result);

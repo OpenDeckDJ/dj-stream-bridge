@@ -60,8 +60,16 @@ func TestHostsByteExactRollbackAndAllowlist(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, _, err := applyHosts(cfg, []string{"evil.example.com"}); err == nil {
-		t.Fatalf("expected non-allowlisted domain to fail")
+	// Reject invalid and reserved local domains.
+	for _, bad := range []string{"localhost", "printer.local", "sub.localhost", "*.example.com", "bad host", "127.0.0.1"} {
+		if _, _, err := applyHosts(cfg, []string{bad}); err == nil {
+			t.Fatalf("expected invalid/reserved domain %q to fail", bad)
+		}
+	}
+
+	// Accept arbitrary valid user-confirmed plugin virtual-host FQDNs.
+	if doms, err := validateDomains([]string{"API.Vendor.Test", "api.tidal.com"}, nil); err != nil || len(doms) != 2 || doms[1] != "api.vendor.test" {
+		t.Fatalf("expected valid plugin virtual-host domain to pass, got %v err=%v", doms, err)
 	}
 
 	sess, applied, err := applyHosts(cfg, []string{"api.tidal.com", "login.tidal.com"})

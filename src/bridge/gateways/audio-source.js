@@ -24,7 +24,13 @@ function createEncoder(ffmpeg, observeFfmpeg, spawnImpl) {
     if (format === 'mp3') args.push('-ar', '44100', '-ac', '2', '-c:a', 'libmp3lame', '-b:a', String(bitrate));
     else if (format === 'flac') args.push('-c:a', 'flac');
     else if (copy) args.push('-c:a', 'copy', '-bsf:a', 'aac_adtstoasc');
-    else args.push('-ac', '2', '-c:a', spawnImpl ? 'aac' : detectAacEncoder(ffmpeg), '-profile:a', 'aac_low', '-b:a', String(bitrate));
+    else {
+      const aacCodec = spawnImpl ? 'aac' : detectAacEncoder(ffmpeg);
+      args.push('-ac', '2', '-c:a', aacCodec);
+      // FFmpeg 9+ 的 AudioToolbox aac_at 不再接受字符串型 -profile:a aac_low，默认即输出 AAC-LC。
+      if (aacCodec !== 'aac_at') args.push('-profile:a', 'aac_low');
+      args.push('-b:a', String(bitrate));
+    }
     if (format === 'm4a') args.push('-movflags', '+faststart');
     if (format === 'm4a' || format === 'hls') args.push('-movie_timescale', String(audio.sampleRate), '-f', 'mp4');
     else args.push('-f', format);

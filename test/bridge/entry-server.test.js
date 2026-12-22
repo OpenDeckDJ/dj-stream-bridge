@@ -718,3 +718,64 @@ test('SC <-> TIDAL cross-slot writes and external/phone playlist edits sync on f
   assert.equal(firstRefresh.body.items[0].playlist.title, 'Phone New Set');
   assert.ok(firstRefresh.body.items.some((x) => x.playlist.title === 'Renamed On Phone'));
 });
+
+test('rekordbox Kuvo code2token 返回完整字段，client_unique_key 与多平台绑定下准确识别 rekordbox', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-entry-rb-oauth-'));
+  const services = createServices('generic', {
+    stateDir: path.join(dir, 'state'),
+    providers: {alpha: dummyProvider('alpha'), beta: dummyProvider('beta')},
+  });
+  services.accounts.saveProvider('alpha', {uid: '10', cookie: 'session=ok'});
+  services.accounts.saveProvider('beta', {uid: '20', cookie: 'session=ok'});
+  const liveSnapshot = {
+    hasClient: (c) => c === 'rekordbox' || c === 'serato',
+    get: (c, slot) => {
+      if (c === 'rekordbox' && slot === 'one') return {provider: 'alpha'};
+      if (c === 'serato' && slot === 'one') return {provider: 'beta'};
+      return null;
+    },
+  };
+  const server = http.createServer(createEntryHandler({
+    services,
+    audioDir: path.join(dir, 'audio'),
+    bindingStore: {current: () => liveSnapshot},
+    resolveClient: () => null,
+  }));
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(async () => {
+    await new Promise((r) => { server.close(r); server.closeAllConnections?.(); });
+    services.close();
+    fs.rmSync(dir, {recursive: true, force: true});
+  });
+  const port = server.address().port;
+
+  // 1) detectClientFromRequest recognizes client_unique_key even from a generic system browser UA
+  assert.equal(detectClientFromRequest({url: '/authorize?client_unique_key=rb-win-1&state=abc', headers: {'user-agent': 'Mozilla/5.0'}}), 'rekordbox');
+
+  // 2) OAuth authorize from system browser with client_unique_key + loopback redirect resolves rekordbox -> alpha (302 redirect, not passthrough)
+  const auth = await sendReq(port, {
+    host: 'login.tidal.com',
+    url: '/authorize?client_unique_key=rb-win-1&redirect_uri=http%3A%2F%2F127.0.0.1%3A49152%2Fcallback&state=st42',
+    headers: {'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'},
+  });
+  assert.equal(auth.status, 302);
+  assert.match(auth.headers.location, /code=local-auth-code\.rekordbox/);
+  assert.match(auth.headers.location, /state=st42/);
+
+  // 3) Kuvo POST /code2token returns both parse_oauth_response fields and standard OAuth fields
+  const kuvo = await sendReq(port, {
+    method: 'POST',
+    host: 'cloud.kuvo.com',
+    url: '/api/client/v1/ex_access_token/tidal/code2token',
+    headers: {'user-agent': 'rekordbox/7.2.14', 'content-type': 'application/json'},
+    body: JSON.stringify({code: 'dj-music-bridge-tidal'}),
+  });
+  assert.equal(kuvo.status, 200);
+  assert.equal(kuvo.body.result, true);
+  assert.equal(kuvo.body.verified, true);
+  assert.ok(typeof kuvo.body.ex_access_token === 'string' && kuvo.body.ex_access_token.includes('.'));
+  assert.ok(typeof kuvo.body.expire_datetime === 'string' && kuvo.body.expire_datetime.length > 0);
+  assert.equal(kuvo.body.access_token, kuvo.body.ex_access_token);
+  assert.equal(kuvo.body.token_type, 'Bearer');
+  assert.ok(typeof kuvo.body.refresh_token === 'string' && kuvo.body.refresh_token.length > 0);
+});

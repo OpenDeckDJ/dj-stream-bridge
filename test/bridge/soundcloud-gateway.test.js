@@ -530,3 +530,76 @@ test('SoundCloud 透传真实歌单时间戳到 created_at 与 last_modified', a
   assert.equal(pl.created_at, '2026-02-01T08:00:00.000Z');
   assert.equal(pl.last_modified, '2026-12-22T01:23:45.000Z');
 });
+
+test('rekordbox SoundCloud /play 预热渐进式 MP3，并发 stream.mp3 Range 请求共享缓存仅下载一次并保留 48kHz 原流', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-sc-rb-prog-'));
+  const audioBytes = mp3(320, 48000);
+  let upstreamDownloads = 0;
+  let playbacks = 0;
+  let ffmpegInvoked = 0;
+  const audioSrv = http.createServer((_req, res) => {
+    upstreamDownloads++;
+    setTimeout(() => {
+      res.writeHead(200, {'Content-Type': 'audio/mpeg', 'Content-Length': String(audioBytes.length)});
+      res.end(audioBytes);
+    }, 60);
+  });
+  await new Promise((r) => audioSrv.listen(0, '127.0.0.1', r));
+  const audioUrl = 'http://127.0.0.1:' + audioSrv.address().port + '/48k.mp3';
+
+  const provider = {
+    getTrack: (id) => ({id, title: 'RB Track ' + id, artists: [{id: 'a1', name: 'DJ'}], durationMs: 180000}),
+    resolvePlayback: () => {
+      playbacks++;
+      return {url: audioUrl, mimeType: 'audio/mpeg', format: 'mp3', bitrate: 320000};
+    },
+  };
+  const services = createServices('rekordbox', {stateDir: path.join(dir, 'state'), providers: {amber: provider}});
+  services.accounts.saveProvider('amber', {uid: '99', cookie: 'uin=99'});
+  const handler = createSoundCloudGateway({
+    services,
+    providerName: 'amber',
+    audioDir: path.join(dir, 'audio'),
+    spawnImpl: scriptedSpawn(() => { ffmpegInvoked++; throw new Error('native 48kHz MP3 should not invoke ffmpeg for rekordbox'); }),
+  });
+  const server = http.createServer(handler);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(async () => {
+    await new Promise((r) => { server.close(r); server.closeAllConnections?.(); });
+    await new Promise((r) => { audioSrv.close(r); audioSrv.closeAllConnections?.(); });
+    services.close();
+    fs.rmSync(dir, {recursive: true, force: true});
+  });
+  const base = 'http://127.0.0.1:' + server.address().port;
+  const rbHeaders = {'user-agent': 'rekordbox/7.2.14'};
+
+  // 1) /play prewarms progressive MP3 cache before returning stream.mp3 URL
+  const playRes = await req(base + '/tracks/t48/play', {headers: rbHeaders});
+  assert.equal(playRes.status, 200);
+  const streamUrl = playRes.body.media?.http;
+  assert.match(streamUrl, /\/tracks\/[^/]+\/p\/amber\/stream\.mp3$/);
+  assert.equal(upstreamDownloads, 1);
+  assert.equal(ffmpegInvoked, 0);
+
+  // 2) Subsequent HEAD + concurrent Range GET requests hit local cache without touching upstream again
+  const streamPath = new URL(streamUrl).pathname;
+  const headRes = await fetch(base + streamPath, {method: 'HEAD', headers: rbHeaders});
+  assert.equal(headRes.status, 200);
+  assert.equal(Number(headRes.headers.get('content-length')), audioBytes.length);
+
+  const [r1, r2, fullRes] = await Promise.all([
+    fetch(base + streamPath, {headers: {...rbHeaders, range: 'bytes=0-127'}}),
+    fetch(base + streamPath, {headers: {...rbHeaders, range: 'bytes=128-255'}}),
+    fetch(base + streamPath, {headers: rbHeaders}),
+  ]);
+  assert.equal(r1.status, 206);
+  assert.equal(r2.status, 206);
+  assert.equal(fullRes.status, 200);
+  assert.deepEqual(Buffer.from(await r1.arrayBuffer()), audioBytes.subarray(0, 128));
+  assert.deepEqual(Buffer.from(await r2.arrayBuffer()), audioBytes.subarray(128, 256));
+  const fullBuf = Buffer.from(await fullRes.arrayBuffer());
+  assert.deepEqual(fullBuf, audioBytes);
+  assert.equal(inspectMp3(fullBuf)?.sampleRate, 48000);
+  assert.equal(upstreamDownloads, 1);
+  assert.equal(playbacks, 1);
+});

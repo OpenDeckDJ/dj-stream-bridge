@@ -7,7 +7,25 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const tls = require('node:tls');
+const zlib = require('node:zlib');
 const {test} = require('node:test');
+
+function readZipEntries(buf) {
+  const out = {};
+  let pos = 0;
+  while (pos + 30 <= buf.length && buf.readUInt32LE(pos) === 0x04034b50) {
+    const method = buf.readUInt16LE(pos + 8);
+    const compSize = buf.readUInt32LE(pos + 18);
+    const nameLen = buf.readUInt16LE(pos + 26);
+    const extraLen = buf.readUInt16LE(pos + 28);
+    const name = buf.subarray(pos + 30, pos + 30 + nameLen).toString('utf8');
+    const dataStart = pos + 30 + nameLen + extraLen;
+    const slice = buf.subarray(dataStart, dataStart + compSize);
+    out[name] = (method === 8 ? zlib.inflateRawSync(slice) : slice).toString('utf8');
+    pos = dataStart + compSize;
+  }
+  return out;
+}
 const {createPanelServer} = require('../../src/host/panel/server');
 const {recordDiagnostic, readDiagnostics} = require('../../src/host/diagnostics');
 const {createPlatformIntegration} = require('../../src/host/system/integration');
@@ -395,10 +413,14 @@ test('桌面日志使用写权限、固定目录和唯一文件名，只导出�
 
   const first = await post(route);
   assert.equal(first.status, 200);
-  assert.deepEqual(Object.keys(first.json.data), ['fileName']);
+  assert.deepEqual(Object.keys(first.json.data).sort(), ['fileCount', 'fileName']);
   const {fileName} = first.json.data;
-  assert.match(fileName, /^DJ-Streaming-Bridge-[\w.-]+\.txt$/);
-  const log = fs.readFileSync(path.join(desktop, fileName), 'utf8');
+  assert.match(fileName, /^DJ-Streaming-Bridge-[\w.-]+\.zip$/);
+  const zipBuf = fs.readFileSync(path.join(desktop, fileName));
+  const archive = readZipEntries(zipBuf);
+  assert.ok(archive['summary.txt']);
+  assert.ok(archive['manifest.json']);
+  const log = archive['summary.txt'];
   assert.ok(log.includes(require('../../package.json').version));
   assert.ok(log.includes(process.platform));
   assert.match(log, /导出时间.*\d{4}-\d\d-\d\dT/);
@@ -422,6 +444,7 @@ test('桌面日志使用写权限、固定目录和唯一文件名，只导出�
   assert.match(playback[0], /durationMs=24/);
   assert.doesNotMatch(log, /PRIVATE_MARKER|private-provider|https?:|\/Users\/|token=|cookie|forced\.txt/i);
   assert.ok(!log.includes(root));
+  assert.ok(!JSON.stringify(archive).includes(root));
   const second = await post(route);
   assert.notEqual(second.json.data.fileName, fileName);
   assert.equal(fs.readdirSync(desktop).length, 2);
@@ -1192,7 +1215,7 @@ test('运行中新增曲库域名时自动启动会重新确认并刷新网关�
   // Desktop log reflects updated entry=pass, normalized Serato version, and gateway state without leaking domain names
   const exported = await post('diagnostics/desktop');
   assert.equal(exported.ok, true);
-  const log = fs.readFileSync(path.join(desktop, exported.data.fileName), 'utf8');
+  const log = readZipEntries(fs.readFileSync(path.join(desktop, exported.data.fileName)))['summary.txt'];
   assert.match(log, /serato\s+version=4\.0\.10\.213\s+installCount=1\s+running=true/);
   assert.match(log, /检查时间（UTC）\s+\d{4}-\d\d-\d\dT/);
   assert.match(log, /entry\s+pass/);
@@ -1515,7 +1538,7 @@ test('插件版本号与发布日期在列表、上传、桌面日志和一键�
   // Desktop log includes sanitized plugin versions section
   const exported = await request(panel.port, {method: 'POST', path: '/panel/v1/diagnostics/desktop', headers, body: '{}'});
   assert.equal(exported.status, 200);
-  const log = fs.readFileSync(path.join(desktop, exported.json.data.fileName), 'utf8');
+  const log = readZipEntries(fs.readFileSync(path.join(desktop, exported.json.data.fileName)))['summary.txt'];
   assert.match(log, /【已安装曲库插件】/);
   assert.match(log, /amber\s+version=1\.2\.3\s+releaseDate=2026-12-22/);
   assert.match(log, /legacy\s+version=未标注\s+releaseDate=未知/);

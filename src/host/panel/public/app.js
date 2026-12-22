@@ -143,9 +143,9 @@ async function exportLogsToDesktop(event) {
   status.className = 'pending';
   status.textContent = '正在导出日志…';
   try {
-    const {fileName} = await api('/panel/v1/diagnostics/desktop', {method: 'POST', body: {}});
+    const {fileName, fileCount} = await api('/panel/v1/diagnostics/desktop', {method: 'POST', body: {}});
     status.className = 'pass';
-    status.textContent = '已将 ' + fileName + ' 保存到桌面。';
+    status.textContent = '已将诊断日志包 ' + fileName + (fileCount ? '（含 ' + fileCount + ' 份脱敏文件）' : '') + ' 保存到桌面。';
   } catch (error) {
     status.className = 'bad';
     status.textContent = '日志导出失败。' + (error instanceof TypeError || error instanceof SyntaxError
@@ -344,7 +344,7 @@ async function sync({scan = false, start = false, retry = false} = {}) {
   state.helper = helper || state.helper;
   if (!gateway.running) state.refreshNeeded = false;
   if (gatewayOn()) state.startError = '';
-  state.providers = data.providerOptions.filter((p) => p.installed);
+  state.providers = data.providerOptions.filter((p) => p.installed && !p.virtualHostOnly);
   state.clients = data.clients.map((c) => {
     const found = state.scan.clients.find((item) => item.clientId === c.client);
     return {...c, ...found, detected: Boolean(found), displayName: found?.displayName || c.displayName || c.client};
@@ -566,9 +566,12 @@ function quickGuide(client) {
     el('strong', {}, ['网络曲库 → DJMusicBridge']),
     muted('即使显示「0 Songs」，也可以在歌曲列表右上角输入歌名或歌手名。'),
   ];
+  const rbRestart = client.client === 'rekordbox' && client.running
+    ? ' 如果 rekordbox 是在绑定曲库或刷新连接前就已经打开的，请先重启一次 rekordbox 再点登录。'
+    : '';
   return [
     el('strong', {}, [activeSlots(client).map((s) => s.label).join(' 或 ') + ' → 登录']),
-    muted('第一次使用时，请在 DJ 软件里点「登录」。如果已经登录，可以直接搜歌。'),
+    muted('第一次使用时，请在 DJ 软件里点「登录」。如果已经登录，可以直接搜歌。' + rbRestart),
   ];
 }
 
@@ -997,31 +1000,175 @@ function chooseLibraries(client) {
   ];
 }
 
+const PLUGIN_HOST_RE = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
+const PLUGIN_RESERVED_HOST_RE = /(?:^|\.)(?:localhost|local|internal|home\.arpa)$/i;
+
+function extractStaticVHostsClient(source) {
+  if (typeof source !== 'string' || !source.includes('virtualHosts')) return [];
+  const hosts = new Set();
+  const re = /\bvirtualHosts\s*[:=]\s*\{/g;
+  let match;
+  while ((match = re.exec(source)) !== null) {
+    let i = match.index + match[0].length, depth = 1, quote = null, lineComment = false, blockComment = false, escaped = false, expectKey = true;
+    while (i < source.length && depth > 0) {
+      const ch = source[i], next = source[i + 1];
+      if (lineComment) { if (ch === '\n') lineComment = false; i += 1; continue; }
+      if (blockComment) { if (ch === '*' && next === '/') { blockComment = false; i += 2; continue; } i += 1; continue; }
+      if (quote) {
+        if (escaped) { escaped = false; i += 1; continue; }
+        if (ch === '\\') { escaped = true; i += 1; continue; }
+        if (ch === quote) quote = null;
+        i += 1; continue;
+      }
+      if (ch === '/' && next === '/') { lineComment = true; i += 2; continue; }
+      if (ch === '/' && next === '*') { blockComment = true; i += 2; continue; }
+      if (depth === 1 && expectKey) {
+        if (/\s/.test(ch)) { i += 1; continue; }
+        if (ch === '\'' || ch === '"') {
+          let j = i + 1, key = '';
+          while (j < source.length && source[j] !== ch) {
+            if (source[j] === '\\') { j += 2; continue; }
+            key += source[j++];
+          }
+          if (source[j] === ch) {
+            let k = j + 1;
+            while (k < source.length && /\s/.test(source[k])) k += 1;
+            if (source[k] === ':') {
+              const cand = key.trim().toLowerCase();
+              if (PLUGIN_HOST_RE.test(cand) && !PLUGIN_RESERVED_HOST_RE.test(cand)) hosts.add(cand);
+              expectKey = false;
+              i = k + 1;
+              continue;
+            }
+          }
+        }
+      }
+      if (ch === '\'' || ch === '"' || ch === '`') { quote = ch; i += 1; continue; }
+      if (ch === '{' || ch === '(' || ch === '[') { depth += 1; i += 1; continue; }
+      if (ch === '}' || ch === ')' || ch === ']') { depth -= 1; if (depth === 1 && ch === '}') expectKey = false; i += 1; continue; }
+      if (depth === 1 && ch === ',') { expectKey = true; i += 1; continue; }
+      i += 1;
+    }
+  }
+  return [...hosts].sort();
+}
+
+function inspectPluginSourceStatic(fileName, content) {
+  const nameMatch = /\bname\s*:\s*['"]([a-z0-9][a-z0-9-]{1,31})['"]/.exec(content)
+    || /\bexports\.name\s*=\s*['"]([a-z0-9][a-z0-9-]{1,31})['"]/.exec(content);
+  const dispMatch = /\bdisplayName\s*:\s*['"]([^'"]{1,48})['"]/.exec(content);
+  const verMatch = /\bversion\s*:\s*['"](v?[0-9A-Za-z._-]{1,24})['"]/.exec(content);
+  const dateMatch = /\breleaseDate\s*:\s*['"](\d{4}-\d{2}-\d{2})['"]/.exec(content);
+  return {
+    fileName,
+    id: nameMatch?.[1] || fileName.replace(/\.js$/i, ''),
+    displayName: dispMatch?.[1]?.trim() || nameMatch?.[1] || fileName,
+    version: verMatch?.[1]?.replace(/^v/i, '') || null,
+    releaseDate: dateMatch?.[1] || null,
+    virtualHostDomains: extractStaticVHostsClient(content),
+  };
+}
+
+function confirmPluginLoad(previews) {
+  const dialog = document.querySelector('#plugin-confirm');
+  if (!dialog || typeof dialog.showModal !== 'function') {
+    const lines = previews.map((p) => {
+      const vh = p.virtualHostDomains.length ? '（声明虚拟主机：' + p.virtualHostDomains.join('、') + '）' : '';
+      return '• ' + p.displayName + ' [' + p.fileName + ']' + vh;
+    }).join('\n');
+    const ok = window.confirm('安全提示：请不要随意加载未知来源的插件！\n\n确认后将加载以下插件并自动写入绑定（bindings.json）使其生效：\n' + lines);
+    return Promise.resolve({confirmed: ok, autoBind: true});
+  }
+  const listEl = document.querySelector('#plugin-confirm-list');
+  const autoBindInput = document.querySelector('#plugin-confirm-autobind');
+  const okBtn = document.querySelector('#plugin-confirm-ok');
+  const cancelBtn = document.querySelector('#plugin-confirm-cancel');
+  autoBindInput.checked = true;
+  listEl.replaceChildren(...previews.map((p) => {
+    const ver = pluginVersionLabel(p);
+    return el('div', {class: 'plugin-preview-item'}, [
+      el('div', {class: 'row'}, [
+        el('strong', {}, [p.displayName]),
+        ver ? pill('pass', ver) : null,
+        p.virtualHostDomains.length ? pill('warn', '含虚拟主机') : null,
+      ]),
+      el('small', {class: 'muted'}, ['文件：' + p.fileName + ' · 标识：' + p.id]),
+      p.virtualHostDomains.length
+        ? el('div', {class: 'vhost-domains'}, ['声明虚拟主机：' + p.virtualHostDomains.join('、')])
+        : null,
+    ]);
+  }));
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (confirmed) => {
+      if (settled) return;
+      settled = true;
+      dialog.oncancel = null;
+      okBtn.onclick = null;
+      cancelBtn.onclick = null;
+      if (dialog.open) dialog.close();
+      resolve({confirmed, autoBind: Boolean(autoBindInput.checked)});
+    };
+    dialog.oncancel = (event) => { event.preventDefault(); finish(false); };
+    cancelBtn.onclick = () => finish(false);
+    okBtn.onclick = () => finish(true);
+    dialog.showModal();
+    okBtn.focus();
+  });
+}
+
 function pluginManager() {
   if (!state.data.pluginsDir) return muted('找不到插件目录，请检查串流桥是否安装完整。');
   const input = el('input', {type: 'file', accept: '.js,text/javascript,application/javascript', multiple: true, hidden: true});
   async function upload(fileList) {
     const files = [...fileList];
     if (!files.length || !canLeave()) return;
-    await run('正在检查曲库插件…', async () => {
-      const payloads = [];
+    const payloads = [];
+    const previews = [];
+    try {
       for (const file of files) {
         if (!/\.js$/i.test(file.name)) throw new Error('请选择 .js 格式的曲库插件。');
         if (file.size > 512 * 1024) throw new Error(file.name + ' 超过 512 KB，请检查是否选对了文件。');
-        payloads.push({fileName: file.name, content: await file.text()});
+        const content = await file.text();
+        payloads.push({fileName: file.name, content});
+        previews.push(inspectPluginSourceStatic(file.name, content));
       }
-      const result = await post('plugins/install', {files: payloads});
+    } catch (error) {
+      notice('bad', error.message || '读取插件文件失败。');
+      return;
+    }
+    const decision = await confirmPluginLoad(previews);
+    if (!decision.confirmed) return;
+    await run('正在检查并绑定插件…', async () => {
+      const result = await post('plugins/install', {
+        files: payloads,
+        autoBind: decision.autoBind,
+        focusClient: state.focus || null,
+      });
       const needRestart = result.installed.some((p) => p.needsGatewayRestart);
+      const needRefresh = result.installed.some((p) => p.needsGatewayRefresh);
+      const hasVHost = result.installed.some((p) => Array.isArray(p.virtualHostDomains) && p.virtualHostDomains.length > 0);
       const summary = result.installed.map((p) => {
         const ver = pluginVersionLabel(p);
         const tag = ver ? '（' + ver + '）' : '';
-        return p.displayName + tag + (p.unchanged ? '插件已安装' : p.replaced ? '插件已更新' : '插件已添加');
-      }).join('，');
+        const base = p.displayName + tag + (p.unchanged ? '插件已安装' : p.replaced ? '插件已更新' : '插件已添加');
+        const boundNote = Array.isArray(p.autoBound) && p.autoBound.length
+          ? '，已自动写入绑定（' + p.autoBound.map((b) => clientName(b.client)).filter((v, i, a) => a.indexOf(v) === i).join('、') + '）'
+          : '';
+        const vhNote = Array.isArray(p.virtualHostDomains) && p.virtualHostDomains.length
+          ? '，虚拟主机：' + p.virtualHostDomains.join('、')
+          : '';
+        return base + boundNote + vhNote;
+      }).join('；');
       state.dirty = false;
-      const nativeSetup = ['wizard', 'edit'].includes(state.tab) && isNative(currentClient());
-      await sync({start: !nativeSetup});
+      const nativeSetup = !hasVHost && ['wizard', 'edit'].includes(state.tab) && isNative(currentClient());
+      await sync({scan: true, start: !nativeSetup || needRefresh});
+      if (needRefresh && state.gateway?.needsRefresh) state.refreshNeeded = true;
       paint();
-      notice(needRestart ? 'warn' : 'good', summary + (needRestart ? '。请重启串流桥，让新插件生效。' : '。'));
+      const tail = needRestart
+        ? '。请重启网关或串流桥，让新插件生效。'
+        : (state.gateway?.needsRefresh ? '。已新增虚拟主机域名，请点「刷新连接」以应用新的 hosts 与证书。' : '。');
+      notice(needRestart || state.gateway?.needsRefresh ? 'warn' : 'good', summary + tail);
     });
   }
   input.onchange = async () => {
@@ -1041,7 +1188,11 @@ function pluginManager() {
     upload(event.dataTransfer.files);
   };
   return el('div', {class: 'plugin-box'}, [
-    zone, input, muted('请选择来源可信的 .js 文件。同一平台的新插件会替换旧版。'),
+    el('div', {class: 'plugin-warn'}, [
+      el('strong', {}, ['安全提示：请不要随意加载未知来源的插件']),
+      el('p', {}, ['官方仅发布指定曲库插件；第三方或自定义插件可声明并接管任意虚拟主机域名，确认加载后将自动写入绑定（bindings.json）并生效，请仅加载可信文件并自行承担使用风险。']),
+    ]),
+    zone, input,
     actions(
       action('打开插件目录', async () => {
         await post('plugins/open-dir');
@@ -1682,12 +1833,12 @@ function renderPlaylists() {
       checked: Boolean(pl.rule.prefixTitles),
       onchange: (event) => savePlaylistRule(
         {...pl.rule, prefixTitles: event.target.checked},
-        event.target.checked ? '已开启歌单序号前缀，Serato TIDAL 等按名称排序的软件也将按此顺序显示。' : '已关闭歌单序号前缀。',
+        event.target.checked ? '已开启歌单序号前缀，所有按名称排序的 DJ 软件也将严格按此顺序显示。' : '已关闭全局序号前缀（rekordbox 置顶仍会自动保序）。',
       ),
     }),
-    '给歌单名加序号前缀（让 Serato TIDAL 等默认按名称排序的软件也严格按上方顺序排列）',
+    '给全部歌单名加序号前缀（让所有按名称排序的 DJ 软件都严格按上方顺序排列）',
   ]);
-  const sortHint = muted('说明：djay、rekordbox、Serato SoundCloud 与 VirtualDJ 会自动跟随这里排好的顺序；Serato TIDAL 默认按名称排序，如需固定置顶顺序请勾选上方「序号前缀」。');
+  const sortHint = muted('说明：rekordbox 会强制按歌单标题字母排序，置顶与自定义排序会自动为其加前缀使其立即生效；djay 与 VirtualDJ 自动跟随此处顺序；如在 Serato 中发现仍按名称排序，勾选上方选项即可。');
 
   view.replaceChildren(
     header,
@@ -1953,12 +2104,41 @@ function settingsGroup(heading, text, symbol, children) {
 function renderSettings() {
   const plugins = state.data.installedPlugins.map((p) => {
     const ver = pluginVersionLabel(p);
-    return el('div', {class: 'split'}, [
-      el('div', {class: 'row'}, [
-        el('strong', {}, [p.displayName || p.id]),
-        ver ? pill('pass', ver) : pill('warn', '旧版（未标注版本）'),
+    const vhosts = Array.isArray(p.virtualHostDomains) ? p.virtualHostDomains : [];
+    const boundNames = Array.isArray(p.boundClients) && p.boundClients.length
+      ? p.boundClients.map(clientName).join('、') : '';
+    const bindAction = p.auxBound
+      ? action('停用绑定', async () => {
+        if (!window.confirm('停用插件「' + (p.displayName || p.id) + '」的自动绑定吗？停用后该插件声明的虚拟主机将不再接入网关。')) return;
+        await post('plugins/binding', {providerId: p.id, enabled: false});
+        await sync({scan: true});
+        paint();
+        notice('good', '已停用「' + (p.displayName || p.id) + '」的自动绑定。');
+      }, 'quiet')
+      : !p.bound
+        ? action('自动绑定', async () => {
+          if (!window.confirm('安全提示：请不要随意加载未知来源的插件。\n\n确认信任「' + (p.displayName || p.id) + '」并自动写入绑定（bindings.json）使其生效吗？')) return;
+          await post('plugins/binding', {providerId: p.id, enabled: true, focusClient: state.focus || null});
+          await sync({scan: true, start: true});
+          paint();
+          notice('good', '已自动绑定并启用「' + (p.displayName || p.id) + '」。');
+        }, 'quiet')
+        : null;
+    return el('div', {class: 'plugin-installed-item'}, [
+      el('div', {class: 'split'}, [
+        el('div', {class: 'row'}, [
+          el('strong', {}, [p.displayName || p.id]),
+          ver ? pill('pass', ver) : pill('warn', '旧版（未标注版本）'),
+          vhosts.length ? pill('', '虚拟主机') : null,
+          p.bound ? pill('pass', '已绑定') : pill('warn', '未绑定'),
+        ]),
+        el('div', {class: 'row'}, [
+          muted(p.fileName + ' · ' + Math.ceil(p.size / 1024) + ' KB'),
+          bindAction,
+        ]),
       ]),
-      muted(p.fileName + ' · ' + Math.ceil(p.size / 1024) + ' KB'),
+      boundNames ? el('small', {class: 'muted'}, ['绑定软件：' + boundNames]) : null,
+      vhosts.length ? el('div', {class: 'vhost-domains'}, ['虚拟主机：' + vhosts.join('、')]) : null,
     ]);
   });
   const groups = [

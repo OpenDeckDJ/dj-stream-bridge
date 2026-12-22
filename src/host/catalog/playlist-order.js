@@ -134,14 +134,22 @@ function formatTitlePrefix(index, total, isPinned) {
   return isPinned ? (rank + ' · ★ ') : (rank + ' · ');
 }
 
-function decorateOrderedRow(row, index, total, {isPinned = false, assignTimestamps = false, prefixTitles = false} = {}) {
-  if (!row || typeof row !== 'object' || (!assignTimestamps && !prefixTitles)) return row;
+function formatPinnedOnlyPrefix(index, pinnedTotal) {
+  const width = Math.max(2, String(Math.max(pinnedTotal, 1)).length);
+  return '#' + String(index + 1).padStart(width, '0') + ' ★ ';
+}
+
+function decorateOrderedRow(row, index, total, {isPinned = false, pinnedTotal = 0, assignTimestamps = false, prefixMode = 'none'} = {}) {
+  const shouldPrefix = prefixMode === 'all' || (prefixMode === 'pinned' && isPinned);
+  if (!row || typeof row !== 'object' || (!assignTimestamps && !shouldPrefix)) return row;
   const next = {...row};
   if (assignTimestamps) {
     next._orderedAt = new Date(ORDER_EPOCH_MS - index * 60_000).toISOString();
   }
-  if (prefixTitles) {
-    const prefix = formatTitlePrefix(index, total, isPinned);
+  if (shouldPrefix) {
+    const prefix = prefixMode === 'pinned'
+      ? formatPinnedOnlyPrefix(index, pinnedTotal)
+      : formatTitlePrefix(index, total, isPinned);
     if (typeof next.title === 'string' && next.title && !next.title.startsWith(prefix)) next.title = prefix + next.title;
     if (typeof next.name === 'string' && next.name && !next.name.startsWith(prefix)) next.name = prefix + next.name;
   }
@@ -202,10 +210,21 @@ function applyPlaylistOrder(items, ruleInput, providerName = '', options = {}) {
   const combined = [...pinned, ...rest];
   if (!forGateway) return combined.map((entry) => entry.row);
   const pinnedCount = pinned.length;
+  // rekordbox 客户端内置强制按歌单标题做字符串排序，忽略接口顺序与时间戳：
+  // 仅置顶时为置顶歌单自动加 `#01 ★ `（ASCII '#' 排在数字/字母/中文之前）；改了整体排序或微调位置时自动为全部歌单加序号前缀。
+  const forceAlpha = options?.client === 'rekordbox';
+  const prefixMode = rule.prefixTitles
+    ? 'all'
+    : (forceAlpha && (rule.mode !== 'original' || rule.moves.length > 0))
+      ? 'all'
+      : (forceAlpha && pinnedCount > 0)
+        ? 'pinned'
+        : 'none';
   return combined.map((entry, idx) => decorateOrderedRow(entry.row, idx, combined.length, {
     isPinned: idx < pinnedCount,
+    pinnedTotal: pinnedCount,
     assignTimestamps: hasOrderChange,
-    prefixTitles: rule.prefixTitles,
+    prefixMode,
   }));
 }
 

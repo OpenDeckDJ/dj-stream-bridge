@@ -38,6 +38,43 @@
 
 曲目包含 `provider`、`id`、`title`、`artists`、`album`、`durationMs`。插件的原始 ID 只在该插件内使用。客户端应保存返回的曲目和歌单编号，路径参数使用 URL 编码。数字编号映射写入 `.state/`，切回原插件后可以继续使用。在线曲库协议里的 `uniqueId` 在绑定不变时跨重启仍然有效；进程内的播放实例不会跨重启保留。完整的本地测试样例见 `test/host/plugin-host.test.js` 与 `test/host/online-source.test.js`。
 
+### 安全提示与自动绑定
+
+- **请不要随意加载未知来源的插件**：插件为明文 CommonJS 代码，运行权限与当前系统用户相同。在控制面板选择或拖入 `.js` 插件后，系统会先静态提取插件元信息与声明的虚拟主机域名并弹出确认提示。
+- **用户确认后自动写入 `bindings.json`**：确认加载后，控制面板会自动为已检测到的 DJ 软件写入绑定，无需手工编辑配置文件：
+  - 普通曲库插件优先自动填入空闲的 `one` / `two` 槽位；若两个常用槽位均已占用，则分配独立的辅助槽位（`ext-<插件名>` 或 `vhost-<插件名>`），不覆盖现有曲库绑定。
+  - 纯虚拟主机插件（仅声明 `virtualHosts` 且无曲库播放/歌单能力，或显式声明 `virtualHostOnly: true`）自动绑定到辅助槽位 `vhost-<插件名>`，不占用曲库槽位，也不出现在在线曲库 `GET /v1/slots` 列表中；可在控制面板的「设置与帮助 → 曲库插件」里随时停用或重新启用。
+
+### 虚拟主机（`virtualHosts`，可选）
+
+插件可以额外导出 `virtualHosts`（或在 `createProvider()` 返回对象上提供），声明若干由本机入口网关直接应答或改写的主机名；纯虚拟主机插件甚至可以省略 `createProvider()`：
+
+```js
+module.exports = {
+  name: 'my-plugin',
+  displayName: '自定义虚拟主机',
+  virtualHosts: {
+    'api.vendor.example': async (req, res, ctx) => {
+      if (req.url === '/v1/status') {
+        res.writeHead(200, {'Content-Type': 'application/json'});
+        res.end(JSON.stringify({ok: true}));
+        return;
+      }
+      // 其余路径可直接透明透传给真实上游（绕过本机 hosts，不会死循环）
+      return ctx.passthrough();
+    },
+  },
+};
+```
+
+- 键为小写完整域名（不支持通配符，且拒绝 `localhost`、`*.localhost`、`*.local`、`*.internal`、`*.home.arpa` 等本机保留域），值为 `(req, res, ctx)` 处理函数：
+  - `req` / `res` 为原始 Node.js 请求与响应对象，需自行写响应；处理函数抛错时入口返回 502。
+  - `ctx` 提供 `ctx.host`、`ctx.passthrough(opts)`（直接透传到真实上游）、`ctx.fetchUpstream(opts)`（绕过本机 hosts 请求真实上游，返回 `{status, headers, body, text(), json()}` 便于改写后返回）、`ctx.resolveClient()` 与 `ctx.log(msg)`。
+- 虚拟主机在入口的最前面按实时绑定表动态匹配（忽略 `Host` 大小写）：命中即由已绑定的插件应答，不进入内置流媒体分发；插件热更新立即生效，解绑后立即停止应答；未命中的主机仍按原规则校验与分流，未知主机照旧 421。
+- 主机名与适配器域名一起动态进入 hosts 接管与本机证书范围，仅当声明该虚拟主机的插件处于已绑定状态时生效；新增虚拟主机域名会触发域名确认并自动更新服务器证书 SAN。
+- 主机名不合法、属于保留域、处理函数缺失或大小写冲突重复都会使插件校验失败，按插件无效处理。
+- 虚拟主机只负责应答请求，不提供曲库目录项；纯虚拟主机插件在控制面板确认加载后会自动通过 `vhost-<插件名>` 槽位写入 `bindings.json` 并启用。请勿加载未知来源的插件，第三方或自定义插件产生的风险由使用者自行承担。
+
 ## 在线曲库协议
 
 监听地址是 `http://127.0.0.1:17650`。`Host` 必须等于 `127.0.0.1:` 加上实际端口。缺省 `Origin` 可以接受；`Origin: null`、其它来源和 `Sec-Fetch-Site: cross-site` 返回 403 `forbidden`。只接受以单个 `/` 开头的本机路径。查询参数不能重复，也不能出现该路由没有定义的字段。`GET` 和 `HEAD` 不能带正文。登录和退出使用空正文的 `POST`。客户端身份只来自已登记进程，不能由查询、请求头或正文自行声明。

@@ -71,12 +71,14 @@ readDiagnostics(process.argv[3]).then(events => writeDesktopLog({clients: [], se
 '@
     $hostDir = "$($runtime.FullName)/src/host"
     $name = & "$($runtime.FullName)/node.exe" -e $export "$hostDir/panel/desktop-log.js" "$hostDir/diagnostics.js" "$work/.state/recovery"
-    if ($LASTEXITCODE -ne 0 -or $name -notmatch '^DJ-Streaming-Bridge-[0-9TZ.a-f-]+\.txt$') { throw 'Desktop export failed' }
+    if ($LASTEXITCODE -ne 0 -or $name -notmatch '^DJ-Streaming-Bridge-[0-9TZ.a-f-]+\.zip$') { throw 'Desktop export failed' }
     $file = Join-Path $desktop $name
+    $unzipped = Join-Path $work 'unzipped-log'
     try {
-        if (!(Select-String -Path $file -Quiet -SimpleMatch 'action=shutdown')) { throw 'Desktop log missing shutdown event' }
-        Write-Host 'Packaged runtime exported the shutdown event to the Windows desktop'
-    } finally { Remove-Item -LiteralPath $file -Force }
+        Expand-Archive -LiteralPath $file -DestinationPath $unzipped -Force
+        if (!(Select-String -Path (Join-Path $unzipped 'summary.txt') -Quiet -SimpleMatch 'action=shutdown')) { throw 'Desktop log missing shutdown event' }
+        Write-Host 'Packaged runtime exported the shutdown event to the Windows desktop zip'
+    } finally { Remove-Item -LiteralPath $file,$unzipped -Recurse -Force -ErrorAction SilentlyContinue }
 
     # Exercise a second launch from this test's isolated runtime with both optional tools absent.
     Remove-Item -LiteralPath "$($runtime.FullName)/ffmpeg.exe","$($runtime.FullName)/ffprobe.exe"

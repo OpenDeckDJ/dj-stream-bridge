@@ -9,7 +9,7 @@ const {createTidalGateway} = require('./tidal');
 const {verifyStoredAccounts} = require('../accounts/verify');
 const {createSoundCloudGateway} = require('./soundcloud');
 const {DEFAULT_CUK, createKuvoProxy} = require('./kuvo');
-const {createUpstreamProxy} = require('./upstream');
+const {createUpstreamProxy, createUpstreamFetcher} = require('./upstream');
 const {sendJson, proxyCover, readJsonBody, extractClientFromToken, createFileLogger} = require('./shared');
 const {discoverEntryModules} = require('../../host/entries');
 
@@ -61,7 +61,8 @@ function detectClientFromRequest(req, {allowEmptyUa = true} = {}) {
     const q = new URL(req.url || '/', 'https://' + (host || 'api.tidal.com')).searchParams;
     const hit = clientFromOAuthParams(q.get('redirect_uri') || q.get('redirect'), q.get('client_id'))
       || extractClientFromToken(q.get('code'))
-      || extractClientFromToken(q.get('refresh_token'));
+      || extractClientFromToken(q.get('refresh_token'))
+      || (q.has('client_unique_key') ? 'rekordbox' : null);
     if (hit) return hit;
   } catch {}
   const ua = String(headers['user-agent'] || '');
@@ -89,6 +90,16 @@ async function detectClientFromTokenBody(req) {
 }
 
 const liveHasSlotProvider = (live, slot, name) => Boolean(live && name && KNOWN_APPS.some((a) => live.get(a, slot)?.provider === name));
+
+function boundProviders(live) {
+  if (!live || typeof live.list !== 'function') return null;
+  const names = new Set();
+  for (const app of KNOWN_APPS) {
+    if (!live.hasClient(app)) continue;
+    for (const item of live.list(app)) if (item?.provider) names.add(item.provider);
+  }
+  return names;
+}
 
 function normalizeBindings(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
@@ -172,6 +183,8 @@ function createEntryHandler({
   const kuvoPassthrough = createUpstreamProxy({upstream: kuvoUpstream, resolveHost, log: appendLog});
   const tidalPassthrough = createUpstreamProxy({upstream: tidalUpstream, resolveHost, log: appendLog});
   const scPassthrough = createUpstreamProxy({upstream: soundcloudUpstream, resolveHost, log: appendLog});
+  const vhostPassthrough = createUpstreamProxy({resolveHost, log: appendLog});
+  const vhostFetch = createUpstreamFetcher({resolveHost});
 
   const runInSlot = (client, slotName, fn) => (typeof services?.withSlotContext === 'function'
     ? services.withSlotContext({client: client || 'default', slot: slotName}, fn) : fn());
@@ -278,8 +291,35 @@ function createEntryHandler({
       setTimeout(() => process.exit(0), 200);
       return;
     }
-    const host = String(req.headers.host || '').split(':')[0];
+    const host = String(req.headers.host || '').split(':')[0].trim().toLowerCase();
     const live = bindingStore?.current();
+    // Plugin-declared virtual hosts take precedence over the built-in dispatch
+    // and reflect live bindings/hot-reloads dynamically on each request.
+    const vhosts = typeof services?.virtualHosts === 'function'
+      ? services.virtualHosts(boundProviders(live))
+      : null;
+    if (vhosts && Object.hasOwn(vhosts, host)) {
+      const ctx = {
+        host,
+        passthrough: (opts) => vhostPassthrough(req, res, {targetHost: opts?.targetHost || host}),
+        fetchUpstream: (opts = {}) => vhostFetch({
+          targetHost: opts.targetHost || host,
+          method: opts.method || req.method,
+          path: opts.path || req.url,
+          headers: opts.headers || req.headers,
+          body: opts.body,
+          timeoutMs: opts.timeoutMs,
+        }),
+        resolveClient: () => (typeof resolveClient === 'function' ? Promise.resolve(resolveClient(req)) : Promise.resolve(null)),
+        log: (msg) => appendLog('[virtual-host] ' + host + ' ' + msg),
+      };
+      try { return await vhosts[host](req, res, ctx); }
+      catch (error) {
+        appendLog('[virtual-host] ' + host + ' failed: ' + (error && error.message || error));
+        if (!res.headersSent) sendJson(res, 502, {error: 'virtual host failed'});
+        return;
+      }
+    }
     const slot = registry.slotForHost(host, live || flat);
     if (live && slot) lastBound.set(slot, live);
     if (!slot && !(LOCAL_HOST.test(host) && registry.hasSlot('one'))) {
@@ -313,7 +353,15 @@ function createEntryHandler({
         const u = new URL(req.url || '/', 'https://' + (host || 'api.tidal.com'));
         const redir = u.searchParams.get('redirect_uri') || u.searchParams.get('redirect') || '';
         if (LOOPBACK_REDIRECT.test(redir)) {
-          detected = uniqueSlotClient(live, slot === 'two' ? scBindings : bindings, slot === 'two' ? 'two' : 'one');
+          const slotKey = slot === 'two' ? 'two' : 'one';
+          const flatMap = slot === 'two' ? scBindings : bindings;
+          detected = uniqueSlotClient(live, flatMap, slotKey);
+          if (!detected) {
+            for (const candidate of ['rekordbox', 'virtualdj']) {
+              const bound = live ? (live.hasClient(candidate) && live.get(candidate, slotKey)?.provider) : flatMap[candidate];
+              if (bound) { detected = candidate; break; }
+            }
+          }
         }
       } catch {}
     }
@@ -416,7 +464,7 @@ function createEntryServer(options = {}) {
     if (prewarmTimer) clearTimeout(prewarmTimer);
   });
   server.on('secureConnection', (s) => appendLog('[sni] ' + (s.servername || '(no-sni)')));
-  server.on('tlsClientError', (e, s) => appendLog('tls peer=' + (s?.remoteAddress ? s.remoteAddress + ':' + s.remotePort : '-') + ' sni=' + (s?.servername || '(no-sni)') + ' ' + e.message));
+  server.on('tlsClientError', (e, s) => appendLog('tls peer=' + (s?.remoteAddress ? s.remoteAddress + ':' + s.remotePort : '-') + ' sni=' + (s?.servername || '(no-sni)') + (e?.code ? ' code=' + e.code : '') + ' ' + e.message));
   return server;
 }
 

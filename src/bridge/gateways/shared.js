@@ -548,25 +548,33 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
     }
   };
   const libraryQuery = () => (canShareRaw ? '' : scopedQuery(''));
-  const cachedUserPlaylists = (uid, limit, offset, signal, {withAccount = false, reverse = false} = {}) => {
+  const cachedUserPlaylists = (uid, limit, offset, signal, {withAccount = false, reverse = false, client = null} = {}) => {
     checkSync();
+    const activeClient = client || policy()?.client || null;
     const toPage = (snapshot) => {
       const orderStore = services?.playlistOrder;
       const canOrder = typeof orderStore?.apply === 'function';
       const orderRev = canOrder && typeof orderStore.revision === 'function' ? orderStore.revision(primary) : null;
+      const cacheKey = (orderRev != null ? String(orderRev) : '') + ':' + (activeClient || '');
       let orderedItems;
-      let byKey = snapshot && typeof snapshot === 'object' ? preparedSnapshots.get(snapshot) : null;
-      if (byKey && orderRev != null && byKey.orderRev === orderRev) {
+      let cacheMap = snapshot && typeof snapshot === 'object' ? preparedSnapshots.get(snapshot) : null;
+      let byKey = cacheMap?.get(cacheKey) || null;
+      if (byKey && orderRev != null) {
         orderedItems = byKey.ordered;
       } else {
         const rawItems = snapshot?.items || [];
         const projectedItems = canShareRaw ? rawItems.map((row) => catalog.projectPlaylist(row)) : rawItems;
         orderedItems = canOrder
-          ? orderStore.apply(primary, projectedItems, {forGateway: true})
+          ? orderStore.apply(primary, projectedItems, {forGateway: true, client: activeClient})
           : projectedItems;
         if (snapshot && typeof snapshot === 'object' && orderRev != null) {
+          if (!cacheMap) {
+            cacheMap = new Map();
+            preparedSnapshots.set(snapshot, cacheMap);
+          }
+          if (cacheMap.size > 16) cacheMap.clear();
           byKey = {orderRev, ordered: orderedItems, reversed: null};
-          preparedSnapshots.set(snapshot, byKey);
+          cacheMap.set(cacheKey, byKey);
         }
       }
       let finalItems = orderedItems;

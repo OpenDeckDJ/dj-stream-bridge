@@ -467,10 +467,29 @@ function createServices(client, {
     return null;
   }
 
+  function virtualHosts(activeProviders = null) {
+    const active = activeProviders == null ? null : (activeProviders instanceof Set ? activeProviders : new Set(activeProviders));
+    const out = Object.create(null);
+    for (const name of Object.keys(registry)) {
+      if (active && !active.has(name)) continue;
+      const table = registry[name] && registry[name].virtualHosts;
+      if (!table || typeof table !== 'object') continue;
+      for (const [rawHost, handler] of Object.entries(table)) {
+        const host = String(rawHost || '').trim().toLowerCase();
+        if (host && typeof handler === 'function' && !Object.hasOwn(out, host)) out[host] = handler;
+      }
+    }
+    return out;
+  }
+
+  function virtualHostDomains(activeProviders = null) {
+    return Object.keys(virtualHosts(activeProviders)).sort();
+  }
+
   return {
     client, stateDir, sharedDir, api, accounts, audioSettings, unavailablePolicy, unavailableMatcher, slotAccounts, playlistOrder, servicesFor, withAccount, withSlotContext,
     slotAccountPolicy, rememberPlaylistOwner, resolvePlaylistOwner, authKindOf, chartIdOf, curatedIdsOf, authFor, verifierFor,
-    accountFor, credentialsFor, adoptProvider, providerNames, loginAvailable, logoutAvailable,
+    accountFor, credentialsFor, adoptProvider, providerNames, loginAvailable, logoutAvailable, virtualHosts, virtualHostDomains,
     beginSlotLogin, logoutProvider, accountRevisionOf, adoptLogin, attachPlayback, catalogCache,
     syncCatalog, checkExternalSync,
     close() {

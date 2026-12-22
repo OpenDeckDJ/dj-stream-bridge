@@ -211,6 +211,7 @@ function createGatewayController({root, stateDir, sharedDir, cliPath, host, serv
     if (!cert.systemTrusted) throw Object.assign(new Error('本地根证书尚未通过系统信任，请先完成证书安装'), {status: 422, code: 'CERT_NOT_TRUSTED'});
 
     const current = await status();
+    let skipHelper = false;
     if (current.running && current.managedByPanel) {
       const sameDomains = current.hostsManaged && !current.needsRefresh && !materials?.certUpdated;
       if (sameDomains) return {status: 'pass', already: true, gateway: current};
@@ -234,8 +235,13 @@ function createGatewayController({root, stateDir, sharedDir, cliPath, host, serv
           return {status: 'pass', started: true, gateway: await status()};
         } catch (err) {
           if (replacement) await closeHelperEntry(replacement);
-          if (err?.code === 'PORT_IN_USE' || err?.code === 'DOMAIN_SCOPE') throw err;
-          await stop();
+          if (err?.code === 'PORT_IN_USE') throw err;
+          if (err?.code === 'DOMAIN_SCOPE') {
+            skipHelper = true;
+            await stop();
+          } else {
+            await stop();
+          }
         }
       } else {
         await stop();
@@ -249,7 +255,7 @@ function createGatewayController({root, stateDir, sharedDir, cliPath, host, serv
       }
     }
 
-    const useHelper = Boolean(macHelper && host?.bindings && services && await macHelper.isReady().catch(() => false));
+    const useHelper = Boolean(!skipHelper && macHelper && host?.bindings && services && await macHelper.isReady().catch(() => false));
     const needDarwinElevation = process.platform === 'darwin' && typeof process.getuid === 'function' && process.getuid() !== 0 && entryPort > 0 && entryPort < 1024;
     if (useHelper && (needDarwinElevation || macHelper.forceInTests === true)) {
       const local = await startLocalEntryForHelper();
@@ -259,11 +265,11 @@ function createGatewayController({root, stateDir, sharedDir, cliPath, host, serv
         return {status: 'pass', started: true, gateway: await status()};
       } catch (err) {
         await closeHelperEntry(local);
-        if (err?.code === 'PORT_IN_USE' || err?.code === 'DOMAIN_SCOPE' || !err?.transient) {
-          if (!err?.transient && !needDarwinElevation) throw err;
-          if (err?.code === 'PORT_IN_USE' || err?.code === 'DOMAIN_SCOPE') throw err;
-        }
-        // Transient helper failure: automatically fall back to interactive elevation so the user is never blocked.
+        if (err?.code === 'PORT_IN_USE') throw err;
+        if (err?.code === 'DOMAIN_SCOPE' && !needDarwinElevation) throw err;
+        if (!err?.transient && err?.code !== 'DOMAIN_SCOPE' && !needDarwinElevation) throw err;
+        // Transient helper failure or new plugin virtual-host domains not yet in helper config:
+        // fall back cleanly to interactive elevation so the user is never blocked.
       }
     }
 

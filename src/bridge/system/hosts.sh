@@ -18,11 +18,13 @@ case "${1:-on}" in
     if [[ $# -gt 1 || -n "${BRIDGE_HOSTS_DOMAINS+x}" ]]; then
       requested="${2-${BRIDGE_HOSTS_DOMAINS-}}"
       requested="${requested//,/ }"
-      allowed=" ${DOMAINS[*]} "
       read -r -a DOMAINS <<< "$requested"
       [[ -n "${DOMAINS[*]-}" ]] || exit 0
-      for name in "${DOMAINS[@]}"; do
-        [[ "$allowed" == *" $name "* ]] || { echo "域名不在入口清单内" >&2; exit 1; }
+      for i in "${!DOMAINS[@]}"; do
+        name="$(printf '%s' "${DOMAINS[$i]}" | tr '[:upper:]' '[:lower:]')"
+        DOMAINS[$i]="$name"
+        [[ ${#name} -le 253 && "$name" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]] || { echo "域名不合法：$name" >&2; exit 1; }
+        [[ "$name" != "localhost" && "$name" != *.localhost && "$name" != *.local && "$name" != *.internal && "$name" != *.home.arpa ]] || { echo "禁止接管保留域名：$name" >&2; exit 1; }
       done
     fi
     if [[ ! -e "$RECEIPT" ]]; then

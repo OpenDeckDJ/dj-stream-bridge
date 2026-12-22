@@ -206,7 +206,16 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
   const json = (res, status, body) => (res.setHeader('X-DJ-Music-Bridge', primary), shared.sendJson(res, status, body));
   const log = createFileLogger(logPath, 'TIDAL_GATEWAY_LOG');
   const {record, observeFfmpeg} = createPlaybackDiagnostics(logPath, 'tidal');
-  const wantsFlac = (req) => (req._bridgeClient ? req._bridgeClient !== 'djay' : !/djay/i.test(String(req.headers['user-agent'] || '')));
+  const requestClient = (req) => {
+    if (req._bridgeClient) return req._bridgeClient;
+    const ua = String(req.headers?.['user-agent'] || '');
+    if (/rekordbox/i.test(ua)) return 'rekordbox';
+    if (/serato/i.test(ua)) return 'serato';
+    if (/djay/i.test(ua)) return 'djay';
+    if (/virtualdj/i.test(ua)) return 'virtualdj';
+    return null;
+  };
+  const wantsFlac = (req) => (requestClient(req) ? requestClient(req) !== 'djay' : !/djay/i.test(String(req.headers['user-agent'] || '')));
   const requestedQuality = (req) => {
     const raw = String(new URL(req.url, 'https://api.tidal.com').searchParams.get('audioquality') || '').toUpperCase();
     return ['LOW', 'HIGH', 'LOSSLESS', 'HI_RES'].includes(raw) ? raw : '';
@@ -426,7 +435,10 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
     const ua = String(req.headers['user-agent'] || '');
     const isLoopback = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(\/|$)/i.test(redirect);
     const wantsHtml = /text\/html/.test(req.headers.accept || '') || /(serato|webkit|mozilla|chrome|safari|firefox)/i.test(ua);
-    if (wantsHtml && !/djay/i.test(ua) && !isLoopback) {
+    const redirectScheme = String(redirect).split(':')[0] || 'unknown';
+    const mode = wantsHtml && !/djay/i.test(ua) && !isLoopback ? 'handoff' : '302';
+    log('[tidal-auth] authorize client=' + (client || '-') + ' redirect=' + redirectScheme + (isLoopback ? ':loopback' : '') + ' rt=' + (responseType || 'code') + ' mode=' + mode);
+    if (mode === 'handoff') {
       res.writeHead(200, {'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store'});
       return res.end(handoffPage(target, appLabelForRedirect(redirect)));
     }
@@ -537,7 +549,18 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
 
   async function route(req, res) {
     const url = new URL(req.url, 'https://' + (req.headers.host || 'api.tidal.com'));
-    log('[tidal] ' + req.method + ' ' + sanitizeLogPath(url.pathname));
+    const safePath = sanitizeLogPath(url.pathname);
+    const clientTag = req._bridgeClient || '-';
+    const startedAt = Date.now();
+    log('[tidal] ' + req.method + ' ' + safePath + ' client=' + clientTag);
+    const trackDetail = /\/(authorize|token|sessions|playbackinfo|playbackinfopostpaywall|stream)\b/i.test(url.pathname);
+    if (typeof res.once === 'function') {
+      res.once('finish', () => {
+        if (trackDetail || res.statusCode >= 400) {
+          log('[tidal-res] ' + req.method + ' ' + safePath + ' status=' + res.statusCode + ' ' + (Date.now() - startedAt) + 'ms client=' + clientTag);
+        }
+      });
+    }
     let p = url.pathname.replace(/^\/v\d+/, '');
     if (p.length > 1 && p.endsWith('/')) p = p.replace(/\/+$/, '');
     const q = url.searchParams;
@@ -666,7 +689,7 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
         if (!uid) throw Object.assign(new Error('未登录'), {code: 'LOGIN_REQUIRED'});
         const cursorRaw = q.get('cursor');
         const cursorOffset = cursorRaw != null && /^\d+$/.test(cursorRaw) ? Number(cursorRaw) : offset;
-        const rows = await gw.cachedUserPlaylists(uid, limit, cursorOffset, requestSignal(req, res));
+        const rows = await gw.cachedUserPlaylists(uid, limit, cursorOffset, requestSignal(req, res), {client: requestClient(req)});
         const ts = '2024-01-01T00:00:00.000Z';
         let latest = ts;
         const items = rows.items.map((row) => {
@@ -688,8 +711,15 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
       try {
         const uid = gw.accountUid();
         if (!uid) throw Object.assign(new Error('未登录'), {code: 'LOGIN_REQUIRED'});
-        const r = await gw.cachedUserPlaylists(uid, limit, offset, requestSignal(req, res));
-        return json(res, 200, {limit, offset, totalNumberOfItems: definedTotal(r.totalNumberOfItems, r.total, r.items.length), items: r.items.map((row) => ({created: '2024-01-01T00:00:00.000+0000', type: 'PLAYLIST', cut: null, item: playlistBody(row)}))});
+        const r = await gw.cachedUserPlaylists(uid, limit, offset, requestSignal(req, res), {client: requestClient(req)});
+        return json(res, 200, {
+          limit, offset,
+          totalNumberOfItems: definedTotal(r.totalNumberOfItems, r.total, r.items.length),
+          items: r.items.map((row) => {
+            const pl = playlistBody(row, {ownedUserId: 1});
+            return {created: pl.created, type: 'PLAYLIST', cut: null, item: pl};
+          }),
+        });
       } catch (error) { return sendStrict(res, error); }
     }
     if (/^\/favorites\/(albums|playlists|artists|videos|mixes)$/.test(p)) return json(res, 200, emptyPage(limit, offset));
@@ -735,7 +765,7 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
       try {
         const uid = gw.accountUid();
         if (!uid) throw Object.assign(new Error('未登录'), {code: 'LOGIN_REQUIRED'});
-        const rows = await gw.cachedUserPlaylists(uid, limit, offset, requestSignal(req, res));
+        const rows = await gw.cachedUserPlaylists(uid, limit, offset, requestSignal(req, res), {client: requestClient(req)});
         const wrapped = rows.items.map((row) => {
           const pl = playlistBody(row, {ownedUserId: 1});
           const isFav = row.favorited === true && row.owned !== true;
@@ -753,8 +783,8 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
       try {
         const uid = gw.accountUid();
         if (!uid) throw Object.assign(new Error('未登录'), {code: 'LOGIN_REQUIRED'});
-        const rows = await gw.cachedUserPlaylists(uid, limit, offset, requestSignal(req, res));
-        return json(res, 200, pagePreservingNull(rows.items.map(playlistBody), definedTotal(rows.totalNumberOfItems, rows.total, rows.items.length), limit, offset));
+        const rows = await gw.cachedUserPlaylists(uid, limit, offset, requestSignal(req, res), {client: requestClient(req)});
+        return json(res, 200, pagePreservingNull(rows.items.map((row) => playlistBody(row, {ownedUserId: 1})), definedTotal(rows.totalNumberOfItems, rows.total, rows.items.length), limit, offset));
       } catch (error) { return sendStrict(res, error); }
     }
 
@@ -771,8 +801,8 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
           return json(res, 200, {limit, offset, totalNumberOfItems: adjustedTotal(r.items, mapped, r.totalNumberOfItems, offset), items: mapped});
         }
         if (kind === 'playlists') {
-          const r = await gw.cachedUserPlaylists(uid, limit, offset, requestSignal(req, res));
-          return json(res, 200, {limit, offset, totalNumberOfItems: r.totalNumberOfItems, items: r.items.map((row) => wrap(playlistBody(row), 'PLAYLIST'))});
+          const r = await gw.cachedUserPlaylists(uid, limit, offset, requestSignal(req, res), {client: requestClient(req)});
+          return json(res, 200, {limit, offset, totalNumberOfItems: r.totalNumberOfItems, items: r.items.map((row) => wrap(playlistBody(row, {ownedUserId: 1}), 'PLAYLIST'))});
         }
         return json(res, 200, emptyPage(limit, offset));
       } catch (error) { return sendStrict(res, error); }
