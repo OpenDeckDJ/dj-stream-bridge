@@ -7,13 +7,14 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const https = require('node:https');
-const {withAudioFile, inspectAudio, isLc} = require('../../host/catalog/audio-file');
+const {inspectAudio, parseFlacHeader, isLc} = require('../../host/catalog/audio-file');
+const {byteRange} = require('../../host/catalog/media');
 const {createEncoder} = require('./audio-source');
 const {inspectAac} = require('./aac-fmp4');
 const {createCatalogCache} = require('../../host/catalog/cache');
 const {commitCatalogWrite, providerStatus} = require('../../host/catalog/write');
 const {DEFAULT_CUK, issueTidalJwt} = require('./kuvo');
-const {createAudioSettingsStore} = require('../../host/catalog/audio-settings');
+const {createAudioSettingsStore, assertBitrate} = require('../../host/catalog/audio-settings');
 const {createUnavailablePolicyStore, createUnavailableMatcher, applyUnavailablePolicy} = require('../../host/catalog/unavailable-policy');
 const {createPlaybackDiagnostics} = require('./playback-diagnostics');
 const shared = require('./shared');
@@ -352,49 +353,371 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
   const encode = createEncoder(ffmpegBin, observeFfmpeg);
   const streamKey = (id, level) => gw.playbackCacheScope(level, audioSettings.allowLow()) + ':' + id;
 
+  function commitCachedFile(temp, file, fingerprint, container, started) {
+    const hit = readAudioCache(file, fingerprint);
+    record('cache_read', hit ? 'hit' : 'miss', {started, format: container});
+    if (hit) {
+      fs.rmSync(temp, {force: true});
+      return;
+    }
+    try { fs.renameSync(temp, file); }
+    catch (err) {
+      if (!isPermissionError(err)) throw err;
+      fs.rmSync(file, {force: true});
+      fs.rmSync(file + '.json', {force: true});
+      fs.renameSync(temp, file);
+    }
+    markAudioCache(file, fingerprint);
+    record('cache_write', 'ok', {started, format: container, bytes: fs.statSync(file).size});
+  }
+
+  async function writeToSink(sink, chunk, onErr) {
+    if (onErr()) throw onErr();
+    if (!sink.write(chunk)) {
+      await new Promise((resolve, reject) => {
+        const done = (err) => {
+          sink.removeListener('drain', onDrain);
+          sink.removeListener('error', onError);
+          sink.removeListener('close', onClose);
+          if (err) reject(err); else resolve();
+        };
+        const onDrain = () => done();
+        const onError = (e) => done(e);
+        const onClose = () => done(onErr() || new Error('cache write closed'));
+        sink.once('drain', onDrain);
+        sink.once('error', onError);
+        sink.once('close', onClose);
+      });
+    }
+  }
+
+  async function endSink(sink, onErr) {
+    if (onErr()) throw onErr();
+    await new Promise((resolve, reject) => {
+      const done = (err) => {
+        sink.removeListener('finish', onFinish);
+        sink.removeListener('error', onError);
+        if (err) reject(err); else resolve();
+      };
+      const onFinish = () => done();
+      const onError = (e) => done(e);
+      sink.once('finish', onFinish);
+      sink.once('error', onError);
+      sink.end();
+    });
+  }
+
+  // 对无损直通 FLAC 采用「先验头、边下边传并落盘缓存」：
+  // 读完真实 fLaC STREAMINFO + 首帧同步头即立刻返回 playbackinfo（~200ms），
+  // 同一条上游连接继续流式喂给 /stream/*.flac 并写入磁盘缓存，非直通或非 FLAC 回退到完整校验/转码。
+  async function downloadAndPrepare(req, id, quality, level, key, source, allowLow) {
+    if (!/^https?:\/\//i.test(source?.url || '') || source.trial) {
+      const error = Object.assign(new Error('没有可播放的完整音源'), {status: 403, code: 'PLAYBACK_UNAVAILABLE'});
+      record('source', 'failed', {quality: level, allowLow, error});
+      throw error;
+    }
+    const partFile = path.join(resolvedAudioDir, crypto.randomUUID() + '.source.part');
+    const started = Date.now();
+    const abortCtrl = new AbortController();
+    const timeoutTimer = setTimeout(() => abortCtrl.abort(), 120_000);
+    timeoutTimer.unref?.();
+    let response, audio, action = 'download', sink = null, sinkError = null, handoffToLive = false;
+    const getSinkErr = () => sinkError;
+    try {
+      response = await fetch(source.url, {
+        headers: {'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15', 'Accept-Encoding': 'identity'},
+        signal: abortCtrl.signal,
+      });
+      const range = response.headers.get('content-range');
+      const full = /^bytes 0-(\d+)\/(\d+)$/i.exec(range || '');
+      if (!response.body || ![200, 206].includes(response.status)) {
+        await response.body?.cancel();
+        throw Object.assign(new Error('音源暂时不可用'), {status: [401, 403, 429].includes(response.status) ? response.status : 502});
+      }
+      if ((range || response.status === 206) && (!full || Number(full[1]) + 1 !== Number(full[2]))) {
+        await response.body?.cancel();
+        throw Object.assign(new Error('音源不完整'), {code: 'INCOMPLETE_AUDIO'});
+      }
+      const hasEncoding = response.headers.has('content-encoding');
+      const expected = full ? Number(full[2]) : Number(response.headers.get('content-length'));
+      const knownExpected = !hasEncoding && Number.isFinite(expected) && expected > 0 ? expected : 0;
+
+      sink = fs.createWriteStream(partFile, {mode: 0o600});
+      sink.on('error', (e) => { if (!sinkError) sinkError = e; });
+      const hash = crypto.createHash('sha256');
+      const reader = response.body.getReader();
+      const headChunks = [];
+      let bytesLoaded = 0;
+      let eof = false;
+      let flacProbeDone = !knownExpected;
+      let liveFlacAudio = null;
+
+      while (!eof) {
+        const step = await reader.read();
+        if (step.done) { eof = true; break; }
+        const buf = Buffer.from(step.value.buffer, step.value.byteOffset, step.value.byteLength);
+        if (!buf.length) continue;
+        bytesLoaded += buf.length;
+        hash.update(buf);
+        await writeToSink(sink, buf, getSinkErr);
+        if (!flacProbeDone) {
+          headChunks.push(buf);
+          const mergedHead = headChunks.length === 1 ? headChunks[0] : Buffer.concat(headChunks);
+          const parsed = parseFlacHeader(mergedHead, knownExpected);
+          if (parsed.status === 'ok') {
+            flacProbeDone = true;
+            audio = parsed.audio;
+            action = 'bitrate';
+            assertBitrate(audio, {allowLow});
+            const plan = planFor(req, audio, quality);
+            if (plan.direct && plan.container === 'flac') {
+              // 小文件若已读完则同步落盘，避免额外后台任务；大文件立刻移交后台边下边传。
+              if (bytesLoaded < knownExpected) {
+                liveFlacAudio = {audio, plan};
+                break;
+              }
+            }
+            action = 'download';
+          } else if (parsed.status !== 'need_more') {
+            flacProbeDone = true;
+            headChunks.length = 0;
+          }
+        }
+      }
+
+      if (liveFlacAudio) {
+        const {audio: flacAudio, plan} = liveFlacAudio;
+        const file = path.join(resolvedAudioDir, primary + '-' + encodeURIComponent(key) + '.' + plan.container);
+        if (key !== streamKey(id, level)) {
+          throw Object.assign(new Error('播放设置已变更'), {status: 403, code: 'PLAYBACK_UNAVAILABLE'});
+        }
+        record('source', 'ok', {started, quality: level, allowLow, audio: flacAudio, bytes: knownExpected});
+        const live = {
+          mimeType: MIME[plan.container],
+          expectedBytes: knownExpected,
+          chunks: headChunks,
+          bytesLoaded,
+          done: false,
+          error: null,
+          readyFile: null,
+          fingerprint: null,
+          activeReaders: 0,
+          waiters: new Set(),
+          abort() {
+            clearTimeout(timeoutTimer);
+            abortCtrl.abort();
+          },
+          notify() {
+            for (const fn of this.waiters) fn();
+            this.waiters.clear();
+          },
+          maybeReleaseBuffers() {
+            if (this.done && this.activeReaders <= 0) this.chunks = null;
+          },
+          waitForUpdate(res) {
+            return new Promise((resolve) => {
+              if (this.done || this.error || res.destroyed || res.closed) return resolve();
+              const wake = () => {
+                this.waiters.delete(wake);
+                res.removeListener('close', wake);
+                resolve();
+              };
+              this.waiters.add(wake);
+              res.once('close', wake);
+            });
+          },
+        };
+        const item = {file, container: plan.container, declared: plan.declared, fingerprint: null, live, at: Date.now()};
+        handoffToLive = true;
+        action = null;
+        (async () => {
+          try {
+            while (true) {
+              const step = await reader.read();
+              if (step.done) break;
+              const buf = Buffer.from(step.value.buffer, step.value.byteOffset, step.value.byteLength);
+              if (!buf.length) continue;
+              bytesLoaded += buf.length;
+              hash.update(buf);
+              await writeToSink(sink, buf, getSinkErr);
+              if (live.chunks) live.chunks.push(buf);
+              live.bytesLoaded = bytesLoaded;
+              live.notify();
+            }
+            await endSink(sink, getSinkErr);
+            if (bytesLoaded !== knownExpected) {
+              throw Object.assign(new Error('音源不完整'), {code: 'INCOMPLETE_AUDIO'});
+            }
+            record('download', 'ok', {started, httpStatus: response.status, bytes: bytesLoaded});
+            const fingerprint = hash.digest('hex');
+            if (key === streamKey(id, level)) {
+              commitCachedFile(partFile, file, fingerprint, plan.container, started);
+              live.readyFile = file;
+              live.fingerprint = fingerprint;
+              item.fingerprint = fingerprint;
+              item.live = null;
+            } else {
+              fs.rmSync(partFile, {force: true});
+            }
+            live.done = true;
+            live.notify();
+            live.maybeReleaseBuffers();
+          } catch (err) {
+            try { sink?.destroy(); } catch {}
+            fs.rmSync(partFile, {force: true});
+            live.error = err;
+            live.done = true;
+            live.notify();
+            live.maybeReleaseBuffers();
+            if (streamSources.get(key) === item) streamSources.delete(key);
+            record('download', 'failed', {started, quality: level, allowLow, error: err, httpStatus: response?.status});
+          } finally {
+            clearTimeout(timeoutTimer);
+          }
+        })();
+        return item;
+      }
+
+      await endSink(sink, getSinkErr);
+      clearTimeout(timeoutTimer);
+      if (!bytesLoaded || (expected && !hasEncoding && bytesLoaded !== expected)) {
+        throw Object.assign(new Error('音源不完整'), {code: 'INCOMPLETE_AUDIO'});
+      }
+      record('download', 'ok', {started, httpStatus: response.status, bytes: bytesLoaded});
+      action = 'source';
+      audio = await inspectAudio(partFile, inspectAac);
+      action = 'bitrate';
+      assertBitrate(audio, {allowLow});
+      record('source', 'ok', {started, quality: level, allowLow, audio, bytes: bytesLoaded});
+      action = null;
+
+      const finishStarted = Date.now();
+      const {container, declared, direct} = planFor(req, audio, quality);
+      const file = path.join(resolvedAudioDir, primary + '-' + encodeURIComponent(key) + '.' + container);
+      const fingerprint = hash.digest('hex');
+      const hit = readAudioCache(file, fingerprint);
+      record('cache_read', hit ? 'hit' : 'miss', {started: finishStarted, format: container});
+      if (!hit) {
+        const temp = direct ? partFile : partFile + '.' + container + '.part';
+        try {
+          if (!direct) {
+            await encode({...audio, file: partFile, bytes: bytesLoaded, fingerprint}, container, temp);
+            const output = await inspectAudio(temp, inspectAac);
+            if (output.format !== container || (container === 'm4a' && !isLc(output))) {
+              throw Object.assign(new Error('转换后的音频格式无效'), {code: 'UNSUPPORTED_TYPE'});
+            }
+          }
+          try { fs.renameSync(temp, file); }
+          catch (err) {
+            if (!isPermissionError(err)) throw err;
+            fs.rmSync(file, {force: true});
+            fs.rmSync(file + '.json', {force: true});
+            fs.renameSync(temp, file);
+          }
+          markAudioCache(file, fingerprint);
+          record('cache_write', 'ok', {started: finishStarted, format: container, bytes: fs.statSync(file).size});
+        } finally { if (!direct) fs.rmSync(temp, {force: true}); }
+      }
+      if (key !== streamKey(id, level)) {
+        throw Object.assign(new Error('播放设置已变更'), {status: 403, code: 'PLAYBACK_UNAVAILABLE'});
+      }
+      return {file, container, declared, fingerprint, at: Date.now()};
+    } catch (error) {
+      clearTimeout(timeoutTimer);
+      try { sink?.destroy(); } catch {}
+      if (action) record(error.path === partFile && action === 'download' ? 'cache_write' : action, 'failed',
+        {started, quality: level, allowLow, audio, error, httpStatus: action === 'download' ? response?.status : undefined});
+      throw error;
+    } finally {
+      if (!handoffToLive) await fs.promises.rm(partFile, {force: true});
+    }
+  }
+
+  async function serveLiveStream(req, res, live) {
+    if (live.done) {
+      if (live.error) return sendStrict(res, live.error);
+      if (live.readyFile) return serveLocalFile(req, res, live.readyFile, live.mimeType);
+    }
+    const chunks = live.chunks;
+    if (!chunks) {
+      if (live.readyFile) return serveLocalFile(req, res, live.readyFile, live.mimeType);
+      return sendStrict(res, live.error || Object.assign(new Error('音源暂时不可用'), {status: 502}));
+    }
+    const range = byteRange(req.headers.range, live.expectedBytes);
+    if (!range) {
+      res.writeHead(416, {'Content-Range': 'bytes */' + live.expectedBytes, 'Cache-Control': 'no-store'});
+      return res.end();
+    }
+    const partial = req.headers.range !== undefined;
+    const headers = {
+      'Content-Type': live.mimeType, 'Accept-Ranges': 'bytes',
+      'Content-Length': range.end - range.start + 1, 'Cache-Control': 'no-store',
+    };
+    if (partial) headers['Content-Range'] = 'bytes ' + range.start + '-' + range.end + '/' + live.expectedBytes;
+    res.writeHead(partial ? 206 : 200, headers);
+    if (req.method === 'HEAD') return res.end();
+
+    live.activeReaders += 1;
+    try {
+      let pos = range.start;
+      const targetEnd = range.end + 1;
+      let chunkIdx = 0;
+      let chunkBase = 0;
+      while (pos < targetEnd) {
+        if (req.aborted || res.destroyed || res.closed) return;
+        if (live.error) { res.destroy(live.error); return; }
+        while (chunkIdx < chunks.length && pos < targetEnd) {
+          const buf = chunks[chunkIdx];
+          const chunkEnd = chunkBase + buf.length;
+          if (chunkEnd <= pos) { chunkBase = chunkEnd; chunkIdx += 1; continue; }
+          const sliceStart = Math.max(0, pos - chunkBase);
+          const sliceEnd = Math.min(buf.length, targetEnd - chunkBase);
+          const slice = (sliceStart === 0 && sliceEnd === buf.length) ? buf : buf.subarray(sliceStart, sliceEnd);
+          pos += slice.length;
+          if (sliceEnd === buf.length) { chunkBase = chunkEnd; chunkIdx += 1; }
+          if (!res.write(slice)) {
+            await new Promise((resolve) => {
+              if (res.destroyed || res.closed) return resolve();
+              const done = () => {
+                res.removeListener('drain', done);
+                res.removeListener('close', done);
+                res.removeListener('error', done);
+                resolve();
+              };
+              res.once('drain', done);
+              res.once('close', done);
+              res.once('error', done);
+            });
+            if (req.aborted || res.destroyed || res.closed) return;
+          }
+        }
+        if (pos >= targetEnd) break;
+        if (live.done) {
+          if (live.error || pos < targetEnd) { res.destroy(live.error || new Error('incomplete live stream')); return; }
+          break;
+        }
+        await live.waitForUpdate(res);
+      }
+      if (!res.destroyed && !res.writableEnded) res.end();
+    } finally {
+      live.activeReaders = Math.max(0, live.activeReaders - 1);
+      live.maybeReleaseBuffers();
+    }
+  }
+
   async function preparePlayback(req, id, quality, level) {
     const key = streamKey(id, level);
     const jobKey = key + ':' + wantsFlac(req) + ':' + quality;
     if (jobs.has(jobKey)) return jobs.get(jobKey);
+    const prev = streamSources.get(key);
+    if (prev?.live && !prev.live.done && prev.live.activeReaders === 0) prev.live.abort();
     streamSources.delete(key);
     const job = (async () => {
       const allowLow = audioSettings.allowLow();
       const source = await playbackSource(id, level);
       resolvedAudioDir = ensureWritableCacheDir(resolvedAudioDir, fallbackAudioDir);
       maybePrune();
-      return withAudioFile(source, {dir: resolvedAudioDir, level, allowLow, record, inspectAac}, async audio => {
-        const started = Date.now();
-        const {container, declared, direct} = planFor(req, audio, quality);
-        const file = path.join(resolvedAudioDir, primary + '-' + encodeURIComponent(key) + '.' + container);
-        const fingerprint = audio.fingerprint;
-        const hit = readAudioCache(file, fingerprint);
-        record('cache_read', hit ? 'hit' : 'miss', {started, format: container});
-        if (!hit) {
-          const temp = direct ? audio.file : audio.file + '.' + container + '.part';
-          try {
-            if (!direct) {
-              await encode(audio, container, temp);
-              const output = await inspectAudio(temp, inspectAac);
-              if (output.format !== container || (container === 'm4a' && !isLc(output))) {
-                throw Object.assign(new Error('转换后的音频格式无效'), {code: 'UNSUPPORTED_TYPE'});
-              }
-            }
-            try { fs.renameSync(temp, file); }
-            catch (err) {
-              if (!isPermissionError(err)) throw err;
-              fs.rmSync(file, {force: true});
-              fs.rmSync(file + '.json', {force: true});
-              fs.renameSync(temp, file);
-            }
-            markAudioCache(file, fingerprint);
-            record('cache_write', 'ok', {started, format: container, bytes: fs.statSync(file).size});
-          } finally { if (!direct) fs.rmSync(temp, {force: true}); }
-        }
-        if (key !== streamKey(id, level)) {
-          throw Object.assign(new Error('播放设置已变更'), {status: 403, code: 'PLAYBACK_UNAVAILABLE'});
-        }
-        return {file, container, declared, fingerprint, at: Date.now()};
-      });
+      return downloadAndPrepare(req, id, quality, level, key, source, allowLow);
     })();
     jobs.set(jobKey, job);
     try { return await job; } finally { jobs.delete(jobKey); }
@@ -405,10 +728,13 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
     const level = sourceLevel(effectiveQuality, req);
     const key = streamKey(id, level);
     let item = streamSources.get(key);
-    if (!item || item.container !== ext || Date.now() - item.at > 180000 || !readAudioCache(item.file, item.fingerprint)) {
+    const liveValid = Boolean(item?.live && !item.live.error && (!item.live.done || item.live.readyFile));
+    if (!item || item.container !== ext || Date.now() - item.at > 180000
+      || (!liveValid && !readAudioCache(item.file, item.fingerprint))) {
       try { item = await preparePlayback(req, id, effectiveQuality, level); }
       catch (error) { return sendStrict(res, error); }
     }
+    if (item.live) return serveLiveStream(req, res, item.live);
     return serveLocalFile(req, res, item.file, MIME[item.container]);
   }
 
@@ -553,7 +879,7 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
     const clientTag = req._bridgeClient || '-';
     const startedAt = Date.now();
     log('[tidal] ' + req.method + ' ' + safePath + ' client=' + clientTag);
-    const trackDetail = /\/(authorize|token|sessions|playbackinfo|playbackinfopostpaywall|stream)\b/i.test(url.pathname);
+    const trackDetail = /\/(authorize|token|sessions|playbackinfo|playbackinfopostpaywall|stream|playlists|items|tracks)\b/i.test(url.pathname);
     if (typeof res.once === 'function') {
       res.once('finish', () => {
         if (trackDetail || res.statusCode >= 400) {
@@ -708,6 +1034,9 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
     const userFav = /^\/users\/[^/]+\/favorites\/(albums|artists|videos|mixes|playlists)$/.exec(p);
     if (userFav) {
       if (userFav[1] !== 'playlists') return json(res, 200, emptyPage(limit, offset));
+      // rekordbox 的 My Collection 会同时拉取 /users/:id/playlists 和 /users/:id/favorites/playlists 再在本地去重合并；
+      // 已由 /users/:id/playlists 完整返回全部歌单（含置顶与顺序），此处返回空页可免去一倍重复分页与解析耗时。
+      if (requestClient(req) === 'rekordbox') return json(res, 200, emptyPage(limit, offset));
       try {
         const uid = gw.accountUid();
         if (!uid) throw Object.assign(new Error('未登录'), {code: 'LOGIN_REQUIRED'});
@@ -897,8 +1226,12 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
       const level = sourceLevel(quality, req);
       let item, track;
       try {
-        item = await preparePlayback(req, id, quality, level);
-        track = trackBody(await catalog.track(id));
+        const [prepared, rawTrack] = await Promise.all([
+          preparePlayback(req, id, quality, level),
+          catalog.track(id),
+        ]);
+        item = prepared;
+        track = trackBody(rawTrack);
       } catch (error) { return sendStrict(res, error); }
       rememberPlan(req, id, quality);
       streamSources.set(streamKey(id, level), item);

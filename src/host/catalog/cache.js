@@ -2,8 +2,8 @@
 
 const LIBRARY_FRESH_MS = 3 * 60 * 1000;
 const LIBRARY_STALE_MS = 15 * 60 * 1000;
-const PLAYLIST_FRESH_MS = 20 * 1000;
-const LIKED_FRESH_MS = 20 * 1000;
+const PLAYLIST_FRESH_MS = 3 * 60 * 1000;
+const LIKED_FRESH_MS = 2 * 60 * 1000;
 const SEARCH_FRESH_MS = 15 * 1000;
 const REASON_KINDS = {
   create: ['library', 'search'], update: ['library', 'playlist', 'search'], delete: ['library', 'playlist', 'search'],

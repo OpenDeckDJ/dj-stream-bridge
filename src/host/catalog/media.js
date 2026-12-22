@@ -279,4 +279,4 @@ async function sendAudio(source, req, res, options = {}) {
   }
 }
 
-module.exports = {sendAudio, serveLocalFile, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS};
+module.exports = {sendAudio, serveLocalFile, byteRange, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS};

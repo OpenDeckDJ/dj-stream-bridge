@@ -603,3 +603,48 @@ test('rekordbox SoundCloud /play 预热渐进式 MP3，并发 stream.mp3 Range �
   assert.equal(upstreamDownloads, 1);
   assert.equal(playbacks, 1);
 });
+
+test('rekordbox progressive MP3 剥离 ID3v2/ID3v1 标签并保留原始采样率（防 Windows libmpg123 拒收）', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-sc-rb-noid3-'));
+  const rawFrames = mp3(320, 48000);
+  const id3v2 = Buffer.from([0x49, 0x44, 0x33, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, ...Buffer.alloc(16, 0x41)]);
+  const id3v1 = Buffer.concat([Buffer.from('TAG'), Buffer.alloc(125, 0x00)]);
+  const taggedMp3 = Buffer.concat([id3v2, rawFrames, id3v1]);
+
+  const audioSrv = http.createServer((_req, res) => {
+    res.writeHead(200, {'Content-Type': 'audio/mpeg', 'Content-Length': String(taggedMp3.length)});
+    res.end(taggedMp3);
+  });
+  await new Promise((r) => audioSrv.listen(0, '127.0.0.1', r));
+  const audioUrl = 'http://127.0.0.1:' + audioSrv.address().port + '/tagged.mp3';
+
+  const provider = {
+    getTrack: (id) => ({id, title: 'Tagged ' + id, artists: [{id: 'a1', name: 'DJ'}], durationMs: 180000}),
+    resolvePlayback: () => ({url: audioUrl, mimeType: 'audio/mpeg', format: 'mp3', bitrate: 320000}),
+  };
+  const services = createServices('rekordbox', {stateDir: path.join(dir, 'state'), providers: {amber: provider}});
+  services.accounts.saveProvider('amber', {uid: '99', cookie: 'uin=99'});
+  const handler = createSoundCloudGateway({services, providerName: 'amber', audioDir: path.join(dir, 'audio')});
+  const server = http.createServer(handler);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(async () => {
+    await new Promise((r) => { server.close(r); server.closeAllConnections?.(); });
+    await new Promise((r) => { audioSrv.close(r); audioSrv.closeAllConnections?.(); });
+    services.close();
+    fs.rmSync(dir, {recursive: true, force: true});
+  });
+  const base = 'http://127.0.0.1:' + server.address().port;
+  const rbHeaders = {'user-agent': 'rekordbox/7.2.14'};
+
+  const playRes = await req(base + '/tracks/t-id3/play', {headers: rbHeaders});
+  assert.equal(playRes.status, 200);
+  const streamPath = new URL(playRes.body.media.http).pathname;
+  const fullRes = await fetch(base + streamPath, {headers: rbHeaders});
+  assert.equal(fullRes.status, 200);
+  const out = Buffer.from(await fullRes.arrayBuffer());
+  assert.notEqual(out.subarray(0, 3).toString('latin1'), 'ID3');
+  assert.equal(out[0], 0xff);
+  assert.equal(out[1] & 0xe0, 0xe0);
+  assert.notEqual(out.subarray(out.length - 128, out.length - 125).toString('latin1'), 'TAG');
+  assert.equal(inspectMp3(out)?.sampleRate, 48000);
+});

@@ -430,15 +430,54 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     } finally { fs.rmSync(temp, {force: true}); }
   }
 
-  async function prepareProgressive(audio, dir, id) {
+  function hasMp3Tags(file) {
+    const fd = fs.openSync(file, 'r');
+    try {
+      const size = fs.fstatSync(fd).size;
+      if (size < 3) return false;
+      const head = Buffer.alloc(3);
+      fs.readSync(fd, head, 0, 3, 0);
+      if (head.toString('latin1') === 'ID3') return true;
+      if (size >= 128) {
+        const tail = Buffer.alloc(3);
+        fs.readSync(fd, tail, 0, 3, size - 128);
+        if (tail.toString('latin1') === 'TAG') return true;
+      }
+      return false;
+    } finally { fs.closeSync(fd); }
+  }
+
+  function stripMp3TagsRaw(srcFile, dstFile) {
+    const buf = fs.readFileSync(srcFile);
+    let start = 0;
+    if (buf.length >= 10 && buf.toString('latin1', 0, 3) === 'ID3') {
+      const footer = buf[3] === 4 && (buf[5] & 0x10) ? 10 : 0;
+      start = 10 + footer + (((buf[6] & 127) << 21) | ((buf[7] & 127) << 14) | ((buf[8] & 127) << 7) | (buf[9] & 127));
+    }
+    let end = buf.length;
+    if (end - start >= 128 && buf.toString('latin1', end - 128, end - 125) === 'TAG') end -= 128;
+    fs.writeFileSync(dstFile, buf.subarray(start, end), {mode: 0o600});
+  }
+
+  async function prepareProgressive(audio, dir, id, encoderAvailable) {
     const started = Date.now();
     const file = nodePath.join(dir, String(id) + '.mp3');
-    const direct = audio.format === 'mp3';
-    const hit = readAudioCache(file, audio.fingerprint);
+    // 带 clean-mp3-v1 版本前缀，确保旧版遗留的含 ID3v2 标签缓存自动失效并重建为纯净无标签 MP3。
+    const cacheFingerprint = 'clean-mp3-v1:' + audio.fingerprint;
+    const hit = readAudioCache(file, cacheFingerprint);
     record('cache_read', hit ? 'hit' : 'miss', {started, format: 'mp3', sampleRate: audio.sampleRate});
+    const hasTags = !hit && audio.format === 'mp3' && hasMp3Tags(audio.file);
+    const direct = audio.format === 'mp3' && !hasTags;
     const temp = file + '.part';
     try {
-      if (!hit && !direct) await encode(audio, 'mp3', temp);
+      if (!hit && !direct) {
+        if (audio.format === 'mp3') {
+          if (encoderAvailable) await encode(audio, 'mp3-copy', temp);
+          else stripMp3TagsRaw(audio.file, temp);
+        } else {
+          await encode(audio, 'mp3', temp);
+        }
+      }
       const input = hit ? file : direct ? audio.file : temp;
       const output = direct ? audio : await inspectAudio(input);
       if (output.format !== 'mp3') {
@@ -453,10 +492,10 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
           fs.rmSync(file + '.json', {force: true});
           fs.renameSync(input, file);
         }
-        markAudioCache(file, audio.fingerprint, {bytes, bitrate: output.bitrate, sampleRate: output.sampleRate, duration: output.duration});
+        markAudioCache(file, cacheFingerprint, {bytes, bitrate: output.bitrate, sampleRate: output.sampleRate, duration: output.duration});
         record('cache_write', 'ok', {started, audio: output, bytes});
       }
-      return {file, mediaName: 'stream.mp3', mimeType: 'audio/mpeg', bytes, bitrate: output.bitrate, sampleRate: output.sampleRate, duration: output.duration};
+      return {file, mediaName: 'stream.mp3', mimeType: 'audio/mpeg', bytes, bitrate: output.bitrate, sampleRate: output.sampleRate, duration: output.duration, fingerprint: cacheFingerprint};
     } finally { fs.rmSync(temp, {force: true}); }
   }
 
@@ -499,8 +538,8 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     const preferAac = hls && !encoder && provider.supportsAac === true;
     const prepare = async audio => {
       if (progressive) {
-        const result = await prepareProgressive(audio, dir, id);
-        return {...result, fingerprint: audio.fingerprint};
+        const result = await prepareProgressive(audio, dir, id, encoder);
+        return {...result, fingerprint: result.fingerprint || audio.fingerprint};
       }
       const useHls = hls || audio.codec === 'aac';
       const outputDir = useHls && !hls
@@ -879,7 +918,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     const clientTag = req._bridgeClient || '-';
     const rangeTag = req.headers.range ? ' range=' + String(req.headers.range).slice(0, 32) : '';
     log('[sc] ' + req.method + ' ' + logPathTag + ' client=' + clientTag + rangeTag);
-    const trackDetail = /\/(play|stream(?:\.mp3)?|hls\.m3u8|djay(?:\.aac)?\.m3u8|stream(?:-[a-z]+)?\.m4s|authorize|connect|oauth2?\/token)$/.test(path);
+    const trackDetail = /\/(play|stream(?:\.mp3)?|hls\.m3u8|djay(?:\.aac)?\.m3u8|stream(?:-[a-z]+)?\.m4s|authorize|connect|oauth2?\/token|playlists|tracks)$/.test(path);
     if (typeof res.once === 'function') {
       res.once('finish', () => {
         if (trackDetail || res.statusCode >= 400) {

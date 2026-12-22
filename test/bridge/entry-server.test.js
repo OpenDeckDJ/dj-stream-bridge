@@ -277,8 +277,12 @@ test('deterministic token client binding, self-describing media/cover URLs, and 
   assert.ok(tdPl.body.items[0].uuid.length > 0);
   const tdFavPl = await sendReq(port, {host: 'api.tidal.com', url: '/v1/users/1/favorites/playlists?limit=20&offset=0', headers: {'user-agent': '', authorization: 'Bearer ' + rbTok.body.access_token}});
   assert.equal(tdFavPl.status, 200);
-  assert.equal(typeof tdFavPl.body.items[0].item.uuid, 'string');
-  assert.ok(tdFavPl.body.items[0].item.uuid.length > 0);
+  assert.equal(tdFavPl.body.items.length, 0);
+  services.accounts.saveProvider('alpha', {uid: '888', cookie: 'uid=888; token=ok'});
+  const srFavPl = await sendReq(port, {host: 'api.tidal.com', url: '/v1/users/1/favorites/playlists?limit=20&offset=0', headers: {'user-agent': 'Serato DJ Pro/5.2'}});
+  assert.equal(srFavPl.status, 200);
+  assert.equal(typeof srFavPl.body.items[0].item.uuid, 'string');
+  assert.ok(srFavPl.body.items[0].item.uuid.length > 0);
 });
 
 test('B2B slot account routing: VIP playback delegation, merged multi-account playlists, and dual-slot same-platform isolation', async (t) => {

@@ -545,10 +545,10 @@ test('rekordbox 自动为置顶歌单注入 #01 ★ 前缀覆盖字母排序，f
   services.playlistOrder.save('amber', {mode: 'original', pinnedIds: ['pl-z'], moves: [], prefixTitles: false});
 
   // rekordbox gets "#01 ★ " ONLY on pinned playlist, and unpinned titles starting with space/'!'/'"'/'#' never sort ahead of it
-  const rbFav = await req(base + '/v1/users/1/favorites/playlists?limit=50&offset=0', {headers: {'user-agent': 'rekordbox/7.2.14'}});
-  assert.equal(rbFav.status, 200);
-  const rbTitles = rbFav.body.items.map((x) => x.item.title);
-  assert.equal(rbFav.body.items[0].item.uuid, 'pl_amber:pl-z');
+  const rbList = await req(base + '/v1/users/1/playlists?limit=50&offset=0', {headers: {'user-agent': 'rekordbox/7.2.14'}});
+  assert.equal(rbList.status, 200);
+  const rbTitles = rbList.body.items.map((x) => x.title);
+  assert.equal(rbList.body.items[0].uuid, 'pl_amber:pl-z');
   assert.equal(rbTitles[0], '#01 ★ Zulu Fav');
   assert.equal(rbTitles[1], '「抓耳hook」Melody rap');
   assert.equal(rbTitles[2], '无');
@@ -559,9 +559,17 @@ test('rekordbox 自动为置顶歌单注入 #01 ★ 前缀覆盖字母排序，f
   // Under strict code-point lexicographic sort (rekordbox juce::String::compare), pinned item is guaranteed #1
   const sortedByCodePoint = [...rbTitles].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   assert.equal(sortedByCodePoint[0], '#01 ★ Zulu Fav');
-  // Wrapper created inherits playlist created (not hardcoded 2024-01-01)
-  assert.equal(rbFav.body.items[0].created, rbFav.body.items[0].item.created);
-  assert.notEqual(rbFav.body.items[0].created, '2024-01-01T00:00:00.000+0000');
+  // rekordbox /favorites/playlists returns empty page to avoid 2x duplicate sync (all playlists already served on /playlists)
+  const rbFav = await req(base + '/v1/users/1/favorites/playlists?limit=50&offset=0', {headers: {'user-agent': 'rekordbox/7.2.14'}});
+  assert.equal(rbFav.status, 200);
+  assert.equal(rbFav.body.items.length, 0);
+  assert.equal(rbFav.body.totalNumberOfItems, 0);
+  // Non-rekordbox /favorites/playlists still returns full list and wrapper created inherits real playlist created
+  const seratoFav = await req(base + '/v1/users/1/favorites/playlists?limit=50&offset=0', {headers: {'user-agent': 'Serato DJ Pro/5.2'}});
+  assert.equal(seratoFav.status, 200);
+  assert.equal(seratoFav.body.items[0].item.uuid, 'pl_amber:pl-z');
+  assert.equal(seratoFav.body.items[0].created, seratoFav.body.items[0].item.created);
+  assert.notEqual(seratoFav.body.items[0].created, '2024-01-01T00:00:00.000+0000');
 
   // djay (non-rekordbox) receives clean untouched original titles in pinned order when prefixTitles is false
   const djayList = await req(base + '/v1/users/1/playlistsAndFavoritePlaylists?limit=50&offset=0', {headers: {'user-agent': 'djay/6.0.3'}});
@@ -576,4 +584,116 @@ test('rekordbox 自动为置顶歌单注入 #01 ★ 前缀覆盖字母排序，f
   assert.equal(rbCustom.body.items[0].title, '01 · ★ Zulu Fav');
   assert.match(rbCustom.body.items[1].title, /^02 · /);
   assert.match(rbCustom.body.items[2].title, /^03 · /);
+});
+
+test('TIDAL 无损 FLAC 采用边下边传：playbackinfopostpaywall 验完头部即刻返回，无需等待整首下载完成', async (t) => {
+  // 构造一个 256KB 的合法 FLAC（前段复用标准 flac fixture 头部与帧同步，尾部追加平滑负载）
+  const tailChunk = Buffer.alloc(32 * 1024, 0x5a);
+  const payload = Buffer.concat([flac, tailChunk, tailChunk, tailChunk, tailChunk, tailChunk, tailChunk, tailChunk, tailChunk]);
+  let upstreamFinished = false;
+  let resolveCalls = 0;
+
+  const slowCdn = http.createServer((_req, res) => {
+    res.writeHead(200, {'Content-Type': 'audio/flac', 'Content-Length': String(payload.length), 'Accept-Ranges': 'bytes'});
+    // 先立刻发出合法 FLAC 头部 + 首帧同步，再分 8 批慢速推送剩余字节（总耗时 ~320ms）
+    res.write(flac);
+    let idx = 0;
+    const timer = setInterval(() => {
+      if (res.destroyed) { clearInterval(timer); return; }
+      if (idx < 8) {
+        res.write(tailChunk);
+        idx += 1;
+      } else {
+        clearInterval(timer);
+        upstreamFinished = true;
+        res.end();
+      }
+    }, 40);
+    timer.unref?.();
+  });
+  await new Promise((r) => slowCdn.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => { slowCdn.close(r); slowCdn.closeAllConnections?.(); }));
+  const cdnUrl = 'http://127.0.0.1:' + slowCdn.address().port + '/big.flac';
+
+  const {base, audioDir} = await startGw(t, {
+    provider: {
+      resolvePlayback: () => {
+        resolveCalls += 1;
+        return {url: cdnUrl, mimeType: 'audio/flac', format: 'flac', bitrate: 999000, size: payload.length};
+      },
+    },
+  });
+
+  const tid = (await req(base + '/v1/search/tracks?query=x')).body.items[0].id;
+  const t0 = Date.now();
+  const info = await req(base + '/v1/tracks/' + tid + '/playbackinfopostpaywall?audioquality=LOSSLESS', {
+    headers: {'User-Agent': 'rekordbox/7.2.14'},
+  });
+  const infoMs = Date.now() - t0;
+  assert.equal(info.status, 200);
+  assert.equal(info.body.audioQuality, 'LOSSLESS');
+  assert.equal(upstreamFinished, false, 'playbackinfopostpaywall must return before full slow FLAC download finishes (took ' + infoMs + 'ms)');
+  const manifest = JSON.parse(Buffer.from(info.body.manifest, 'base64').toString('utf8'));
+  assert.equal(manifest.mimeType, 'audio/flac');
+
+  // 立刻发起流式读取与 HEAD、Range 请求，验证与原始字节逐字节一致且只触发一次上游解析
+  const streamPath = new URL(manifest.urls[0]).pathname;
+  const head = await fetch(base + streamPath, {method: 'HEAD', headers: {'User-Agent': 'rekordbox/7.2.14'}});
+  assert.equal(head.status, 200);
+  assert.equal(Number(head.headers.get('content-length')), payload.length);
+
+  const [fullRes, rangeRes] = await Promise.all([
+    fetch(base + streamPath, {headers: {'User-Agent': 'rekordbox/7.2.14'}}),
+    fetch(base + streamPath, {headers: {'User-Agent': 'rekordbox/7.2.14', Range: 'bytes=0-63'}}),
+  ]);
+  assert.equal(fullRes.status, 200);
+  assert.equal(fullRes.headers.get('content-type'), 'audio/flac');
+  assert.equal(Number(fullRes.headers.get('content-length')), payload.length);
+  const fullBytes = Buffer.from(await fullRes.arrayBuffer());
+  assert.deepEqual(fullBytes, payload);
+  assert.equal(rangeRes.status, 206);
+  assert.deepEqual(Buffer.from(await rangeRes.arrayBuffer()), payload.subarray(0, 64));
+  assert.equal(resolveCalls, 1);
+
+  // 下载完成后磁盘缓存应已原子落盘，再次读取走本地磁盘且无需再次 resolvePlayback
+  await new Promise((r) => setTimeout(r, 30));
+  const flacFiles = fs.readdirSync(audioDir).filter((f) => f.endsWith('.flac'));
+  assert.equal(flacFiles.length, 1);
+  assert.equal(fs.existsSync(path.join(audioDir, flacFiles[0] + '.json')), true);
+  const cachedRes = await fetch(base + streamPath, {headers: {'User-Agent': 'rekordbox/7.2.14'}});
+  assert.equal(cachedRes.status, 200);
+  assert.deepEqual(Buffer.from(await cachedRes.arrayBuffer()), payload);
+  assert.equal(resolveCalls, 1);
+});
+
+test('TIDAL 边下边传中途上游断流时不会落盘损坏缓存，且中断客户端流', async (t) => {
+  const fullLen = flac.length + 128 * 1024;
+  const brokenCdn = http.createServer((_req, res) => {
+    res.writeHead(200, {'Content-Type': 'audio/flac', 'Content-Length': String(fullLen), 'Accept-Ranges': 'bytes'});
+    res.write(flac);
+    setTimeout(() => res.destroy(), 60);
+  });
+  await new Promise((r) => brokenCdn.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => { brokenCdn.close(r); brokenCdn.closeAllConnections?.(); }));
+  const cdnUrl = 'http://127.0.0.1:' + brokenCdn.address().port + '/cut.flac';
+
+  const {base, audioDir} = await startGw(t, {
+    provider: {
+      resolvePlayback: () => ({url: cdnUrl, mimeType: 'audio/flac', format: 'flac', bitrate: 999000, size: fullLen}),
+    },
+  });
+  const tid = (await req(base + '/v1/search/tracks?query=x')).body.items[0].id;
+  const info = await req(base + '/v1/tracks/' + tid + '/playbackinfopostpaywall?audioquality=LOSSLESS', {
+    headers: {'User-Agent': 'rekordbox/7.2.14'},
+  });
+  assert.equal(info.status, 200);
+  const manifest = JSON.parse(Buffer.from(info.body.manifest, 'base64').toString('utf8'));
+  const streamPath = new URL(manifest.urls[0]).pathname;
+  await assert.rejects(async () => {
+    const r = await fetch(base + streamPath, {headers: {'User-Agent': 'rekordbox/7.2.14'}});
+    await r.arrayBuffer();
+  });
+  await new Promise((r) => setTimeout(r, 80));
+  const leftover = fs.readdirSync(audioDir).filter((f) => f.endsWith('.flac') || f.endsWith('.part'));
+  assert.deepEqual(leftover, []);
 });

@@ -21,7 +21,7 @@ const playback = async (dir) => (await readDiagnostics(dir)).filter(e => e.kind 
 
 function fixture(t, provider, catalog = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-playback-'));
-  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true, maxRetries: 5, retryDelay: 20}));
   const services = {providerNames: ['fixture'], servicesFor: () => ({provider, catalog})};
   return {services, audioDir: dir, log: path.join(dir, 'gateway.log')};
 }
@@ -188,7 +188,7 @@ test('cachedUserPlaylists projects and sorts a snapshot once across paginated sl
   const {createGatewayHelpers} = require('../../src/bridge/gateways/shared');
   const {createPlaylistOrderStore} = require('../../src/host/catalog/playlist-order');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-pl-memo-'));
-  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true, maxRetries: 5, retryDelay: 20}));
   const orderStore = createPlaylistOrderStore(path.join(dir, 'order.json'));
   const raw = Array.from({length: 6}, (_, i) => ({id: 'p' + i, title: 'PL-' + (6 - i)}));
   let projectCalls = 0;

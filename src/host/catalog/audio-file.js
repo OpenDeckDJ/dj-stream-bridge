@@ -26,6 +26,34 @@ function gaplessTiming(tag, ticks) {
   return duration > 0 && priming + padding + duration === ticks ? {priming, padding, duration} : null;
 }
 
+function parseFlacHeader(buf, totalBytes) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4) return {status: 'need_more'};
+  if (buf.toString('latin1', 0, 4) !== 'fLaC') return {status: 'not_flac'};
+  if (buf.length < 42) return {status: 'need_more'};
+  if ((buf[4] & 127) !== 0 || buf.readUIntBE(5, 3) !== 34) return {status: 'invalid'};
+  const sampleRate = buf.readUIntBE(18, 3) >> 4;
+  const channels = (buf[20] >> 1 & 7) + 1;
+  const samples = (buf[21] & 15) * 2 ** 32 + buf.readUInt32BE(22);
+  let pos = 42, last = buf[4] & 128;
+  while (!last) {
+    if (pos + 4 > buf.length) return pos > 4 * 1024 * 1024 ? {status: 'too_large'} : {status: 'need_more'};
+    last = buf[pos] & 128;
+    pos += 4 + buf.readUIntBE(pos + 1, 3);
+    if (pos > 4 * 1024 * 1024) return {status: 'too_large'};
+  }
+  if (pos + 6 > buf.length) return {status: 'need_more'};
+  if (!samples || !sampleRate || (buf.readUInt16BE(pos) & 0xfffe) !== 0xfff8) return {status: 'invalid'};
+  if (!(Number.isFinite(totalBytes) && totalBytes > pos)) return {status: 'invalid'};
+  const duration = samples / sampleRate;
+  return {
+    status: 'ok',
+    audio: {
+      format: 'flac', codec: 'flac', mimeType: 'audio/flac', lossless: true, sampleRate, channels,
+      bitrate: Math.round((totalBytes - pos) * 8 / duration), duration,
+    },
+  };
+}
+
 async function inspectFlac(file) {
   const input = await fs.promises.open(file, 'r');
   try {
@@ -148,4 +176,4 @@ async function verifiedPlayback(source, settings, use) {
   }, audio.file));
 }
 
-module.exports = {withAudioFile, inspectAudio, fileInput, isLc, gaplessTiming, verifiedPlayback};
+module.exports = {withAudioFile, inspectAudio, parseFlacHeader, fileInput, isLc, gaplessTiming, verifiedPlayback};
