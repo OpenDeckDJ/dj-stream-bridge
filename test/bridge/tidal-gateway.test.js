@@ -528,11 +528,15 @@ test('rekordbox 自动为置顶歌单注入 #01 ★ 前缀覆盖字母排序，f
     provider: {
       getUserPlaylists: () => ({
         items: [
+          {provider: 'amber', id: 'pl-sp1', title: ' 「抓耳hook」Melody rap', trackCount: 2, owned: true, createdAt: '2026-01-01T00:00:00.000Z'},
+          {provider: 'amber', id: 'pl-sp2', title: ' 无', trackCount: 1, owned: true, createdAt: '2026-01-01T00:00:00.000Z'},
+          {provider: 'amber', id: 'pl-bang', title: '!Trap', trackCount: 2, owned: true, createdAt: '2026-01-01T00:00:00.000Z'},
+          {provider: 'amber', id: 'pl-hash', title: '#00 Intro', trackCount: 2, owned: true, createdAt: '2026-01-01T00:00:00.000Z'},
           {provider: 'amber', id: 'pl-a', title: 'Alpha Set', trackCount: 2, owned: true, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-02T00:00:00.000Z'},
           {provider: 'amber', id: 'pl-z', title: 'Zulu Fav', trackCount: 5, owned: false, favorited: true, createdAt: '2026-03-15T12:00:00.000Z', updatedAt: '2026-04-01T12:00:00.000Z'},
           {provider: 'amber', id: 'pl-c', title: '中文舞曲', trackCount: 3, owned: true, createdAt: '2026-02-01T00:00:00.000Z', updatedAt: '2026-02-05T00:00:00.000Z'},
         ],
-        total: 3,
+        total: 7,
       }),
     },
   });
@@ -540,24 +544,31 @@ test('rekordbox 自动为置顶歌单注入 #01 ★ 前缀覆盖字母排序，f
   // Default prefixTitles: false, pin pl-z
   services.playlistOrder.save('amber', {mode: 'original', pinnedIds: ['pl-z'], moves: [], prefixTitles: false});
 
-  // rekordbox gets "#01 ★ " ONLY on pinned playlist (ASCII '#' 0x23 sorts before 'A', '0', and CJK in juce::String::compare)
+  // rekordbox gets "#01 ★ " ONLY on pinned playlist, and unpinned titles starting with space/'!'/'"'/'#' never sort ahead of it
   const rbFav = await req(base + '/v1/users/1/favorites/playlists?limit=50&offset=0', {headers: {'user-agent': 'rekordbox/7.2.14'}});
   assert.equal(rbFav.status, 200);
+  const rbTitles = rbFav.body.items.map((x) => x.item.title);
   assert.equal(rbFav.body.items[0].item.uuid, 'pl_amber:pl-z');
-  assert.equal(rbFav.body.items[0].item.title, '#01 ★ Zulu Fav');
-  assert.equal(rbFav.body.items[1].item.title, 'Alpha Set');
-  assert.equal(rbFav.body.items[2].item.title, '中文舞曲');
-  assert.ok(rbFav.body.items[0].item.title < rbFav.body.items[1].item.title);
-  assert.ok(rbFav.body.items[0].item.title < rbFav.body.items[2].item.title);
+  assert.equal(rbTitles[0], '#01 ★ Zulu Fav');
+  assert.equal(rbTitles[1], '「抓耳hook」Melody rap');
+  assert.equal(rbTitles[2], '无');
+  assert.equal(rbTitles[3], '！Trap');
+  assert.equal(rbTitles[4], '＃00 Intro');
+  assert.equal(rbTitles[5], 'Alpha Set');
+  assert.equal(rbTitles[6], '中文舞曲');
+  // Under strict code-point lexicographic sort (rekordbox juce::String::compare), pinned item is guaranteed #1
+  const sortedByCodePoint = [...rbTitles].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  assert.equal(sortedByCodePoint[0], '#01 ★ Zulu Fav');
   // Wrapper created inherits playlist created (not hardcoded 2024-01-01)
   assert.equal(rbFav.body.items[0].created, rbFav.body.items[0].item.created);
   assert.notEqual(rbFav.body.items[0].created, '2024-01-01T00:00:00.000+0000');
 
-  // djay (non-rekordbox) receives clean unprefixed titles in pinned order when prefixTitles is false
+  // djay (non-rekordbox) receives clean untouched original titles in pinned order when prefixTitles is false
   const djayList = await req(base + '/v1/users/1/playlistsAndFavoritePlaylists?limit=50&offset=0', {headers: {'user-agent': 'djay/6.0.3'}});
   assert.equal(djayList.body.items[0].playlist.uuid, 'pl_amber:pl-z');
   assert.equal(djayList.body.items[0].playlist.title, 'Zulu Fav');
-  assert.equal(djayList.body.items[1].playlist.title, 'Alpha Set');
+  assert.equal(djayList.body.items[1].playlist.title, ' 「抓耳hook」Melody rap');
+  assert.equal(djayList.body.items[2].playlist.title, ' 无');
 
   // When a custom sort mode is configured, rekordbox upgrades automatically to full numeric prefixes ("01 · ★ ", "02 · ")
   services.playlistOrder.save('amber', {mode: 'name_desc', pinnedIds: ['pl-z'], moves: [], prefixTitles: false});

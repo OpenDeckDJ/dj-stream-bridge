@@ -139,9 +139,26 @@ function formatPinnedOnlyPrefix(index, pinnedTotal) {
   return '#' + String(index + 1).padStart(width, '0') + ' ★ ';
 }
 
+const PINNED_COLLISION_REPLACE = new Map([
+  ['!', '\uFF01'],
+  ['"', '\uFF02'],
+  ['#', '\uFF03'],
+]);
+
+function guardUnpinnedTitle(text) {
+  if (typeof text !== 'string' || !text) return text;
+  // 去掉前导 ASCII 空白与控制字符（<= 0x20），并把与 `#`（0x23）抢序的 `!`/`"`/`#` 首字符转为全角，
+  // 确保 rekordbox 按码点字典序排序时，任何未置顶歌单都不会插队到 `#01 ★ ` 之前。
+  const trimmed = text.replace(/^[\x00-\x20]+/, '');
+  if (!trimmed) return '\u00A0';
+  const mapped = PINNED_COLLISION_REPLACE.get(trimmed[0]);
+  return mapped ? mapped + trimmed.slice(1) : trimmed;
+}
+
 function decorateOrderedRow(row, index, total, {isPinned = false, pinnedTotal = 0, assignTimestamps = false, prefixMode = 'none'} = {}) {
   const shouldPrefix = prefixMode === 'all' || (prefixMode === 'pinned' && isPinned);
-  if (!row || typeof row !== 'object' || (!assignTimestamps && !shouldPrefix)) return row;
+  const guardUnpinned = prefixMode === 'pinned' && !isPinned;
+  if (!row || typeof row !== 'object' || (!assignTimestamps && !shouldPrefix && !guardUnpinned)) return row;
   const next = {...row};
   if (assignTimestamps) {
     next._orderedAt = new Date(ORDER_EPOCH_MS - index * 60_000).toISOString();
@@ -152,6 +169,9 @@ function decorateOrderedRow(row, index, total, {isPinned = false, pinnedTotal = 
       : formatTitlePrefix(index, total, isPinned);
     if (typeof next.title === 'string' && next.title && !next.title.startsWith(prefix)) next.title = prefix + next.title;
     if (typeof next.name === 'string' && next.name && !next.name.startsWith(prefix)) next.name = prefix + next.name;
+  } else if (guardUnpinned) {
+    if (typeof next.title === 'string' && next.title) next.title = guardUnpinnedTitle(next.title);
+    if (typeof next.name === 'string' && next.name) next.name = guardUnpinnedTitle(next.name);
   }
   return next;
 }
