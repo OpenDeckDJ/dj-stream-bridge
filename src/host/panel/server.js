@@ -741,13 +741,16 @@ function createPanelServer(options = {}) {
       const gwBefore = await Promise.resolve().then(() => gateway.status()).catch(() => null);
       const legacy = typeof gateway.legacyPidInfo === 'function' ? gateway.legacyPidInfo() : null;
       const extra = typeof options.extraDomains === 'function' ? options.extraDomains() : [];
+      if (gwBefore?.running && gwBefore.helperMode) {
+        await gateway.stop({onlyIfManaged: true}).catch(() => {});
+      }
       const installed = await options.macHelper.install({
         legacyPid: legacy?.pid || null,
         legacyPidFile: legacy?.pidFile || null,
         extraDomains: extra,
       });
       let migrated = false;
-      if (installed.helper?.ready && gwBefore?.running && !gwBefore.helperMode) {
+      if (installed.helper?.ready && gwBefore?.running) {
         stopped = false;
         const restart = await startBridge({automatic: false}).catch(() => null);
         migrated = Boolean(restart?.gateway?.helperMode && restart?.gateway?.running);

@@ -418,3 +418,120 @@ test('panel API exposes helper status, install migrates running legacy gateway, 
     fs.rmSync(dir, {recursive: true, force: true});
   }
 });
+
+test('已启用旧版免密助手时：status 暴露 bundledVersion 与 needsUpdate，更新助手无缝重启旧 helper 网关，第一屏强制弹窗资产完整', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-helper-force-upd-'));
+  const srcBin = path.join(dir, 'bundled-helper');
+  const dstBin = path.join(dir, 'installed-helper');
+  const plistPath = path.join(dir, 'helper.plist');
+  fs.writeFileSync(srcBin, 'new-helper-binary-v1.0.4');
+  fs.writeFileSync(dstBin, 'old-helper-binary-v1.0.1');
+  fs.writeFileSync(plistPath, '<plist/>');
+
+  const client = createMacHelperClient({
+    platform: 'darwin',
+    socketPath: path.join(dir, 'missing.sock'),
+    plistPath,
+    binPath: dstBin,
+    sourceBinPath: srcBin,
+    version: '1.0.4',
+  });
+  const st = await client.status();
+  assert.equal(st.supported, true);
+  assert.equal(st.installed, true);
+  assert.equal(st.available, true);
+  assert.equal(st.needsUpdate, true);
+  assert.equal(st.bundledVersion, '1.0.4');
+
+  // Verify panel POST /panel/v1/helper/install cleanly stops and restarts an active old-helper gateway.
+  let gwRunning = true;
+  let gwHelperMode = true;
+  let stopCalls = 0;
+  let startCalls = 0;
+  let needsUpdate = true;
+  const panel = await createPanelServer({
+    port: 0,
+    stateDir: dir,
+    macHelper: {
+      status: async () => ({
+        supported: true, available: true, installed: true, running: true, ready: true,
+        needsUpdate, version: needsUpdate ? '1.0.1' : '1.0.4', bundledVersion: '1.0.4',
+      }),
+      install: async () => {
+        assert.equal(stopCalls, 1, 'upgrading helper must release stale helper tunnel before replacing daemon');
+        needsUpdate = false;
+        return {
+          status: 'pass',
+          helper: {
+            supported: true, available: true, installed: true, running: true, ready: true,
+            needsUpdate: false, version: '1.0.4', bundledVersion: '1.0.4',
+          },
+          message: 'updated',
+        };
+      },
+      uninstall: async () => ({status: 'pass', helper: {supported: true, available: true, installed: false, running: false, ready: false, needsUpdate: false}}),
+    },
+    recovery: {
+      receipts: () => [],
+      restore: async () => ({restored: [], failed: [], conflicts: []}),
+      uninstall: async () => ({ok: true, report: {restored: [], failed: [], conflicts: []}}),
+    },
+    integration: {
+      inspect: async () => ({clients: []}),
+      verifyCert: async () => ({systemTrusted: true}),
+      readHosts: async () => ({managed: gwRunning}),
+      health: async () => ({checks: []}),
+    },
+    gateway: {
+      status: async () => ({
+        supported: true, running: gwRunning, managedByPanel: gwRunning, hostsManaged: gwRunning,
+        helperMode: gwHelperMode, domains: ['api.tidal.com'], needsGateway: true,
+      }),
+      start: async () => {
+        startCalls += 1;
+        gwRunning = true;
+        gwHelperMode = true;
+        return {
+          status: 'pass',
+          gateway: {supported: true, running: true, managedByPanel: true, hostsManaged: true, helperMode: true, domains: ['api.tidal.com'], needsGateway: true},
+        };
+      },
+      stop: async () => {
+        stopCalls += 1;
+        gwRunning = false;
+        gwHelperMode = false;
+        return {status: 'pass', gateway: {supported: true, running: false, managedByPanel: false, hostsManaged: false, helperMode: false, domains: ['api.tidal.com'], needsGateway: true}};
+      },
+    },
+  });
+  try {
+    const authRes = await fetch(panel.url, {redirect: 'manual'});
+    const cookie = authRes.headers.get('set-cookie').split(';')[0];
+    const base = 'http://127.0.0.1:' + panel.port;
+    const boot = await (await fetch(base + '/panel/v1/bootstrap', {headers: {cookie}})).json();
+    const csrf = boot.data.csrfToken;
+
+    const html = await (await fetch(base + '/', {headers: {cookie}})).text();
+    const js = await (await fetch(base + '/app.js', {headers: {cookie}})).text();
+    assert.match(html, /id="helper-update-modal"/);
+    assert.match(html, /id="helper-update-ok"/);
+    assert.match(html, /id="helper-update-uninstall"/);
+    assert.match(js, /function helperNeedsMandatoryUpdate/);
+    assert.match(js, /if \(helperNeedsMandatoryUpdate\(\)\) return;/);
+    assert.match(js, /dialog\.addEventListener\('cancel', \(event\) => event\.preventDefault\(\)\)/);
+
+    const inst = await (await fetch(base + '/panel/v1/helper/install', {
+      method: 'POST',
+      headers: {cookie, origin: base, 'sec-fetch-site': 'same-origin', 'x-panel-csrf': csrf, 'content-type': 'application/json'},
+      body: '{}',
+    })).json();
+    assert.equal(inst.ok, true);
+    assert.equal(inst.data.migrated, true);
+    assert.equal(inst.data.helper.needsUpdate, false);
+    assert.equal(stopCalls, 1);
+    assert.equal(startCalls, 1);
+  } finally {
+    await panel.close();
+    fs.rmSync(dir, {recursive: true, force: true});
+  }
+});

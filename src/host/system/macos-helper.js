@@ -309,6 +309,7 @@ function createMacHelperClient(options = {}) {
       extraDomains: helperExtra,
       protocol: p?.protocol || null,
       version: p?.version || null,
+      bundledVersion: version,
       label,
     };
   }

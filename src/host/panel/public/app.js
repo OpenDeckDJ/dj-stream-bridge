@@ -218,6 +218,8 @@ function showExited(heading = 'DJ 串流桥已关闭', detail = '后台服务已
   if (state.exited) return;
   state.exited = true;
   stopQr();
+  const helperModal = document.querySelector('#helper-update-modal');
+  if (helperModal?.open) helperModal.close();
   try { state.eventSource?.close(); } catch {}
   state.eventSource = null;
   feedback.hidden = true;
@@ -298,8 +300,150 @@ function action(label, task, cls = '', symbol, message = '正在处理…') {
   return button(label, () => run(message, task), cls, symbol);
 }
 
+function helperNeedsMandatoryUpdate(helper = state.helper) {
+  return Boolean(helper && helper.supported && helper.installed && helper.available && helper.needsUpdate);
+}
+
+let helperModalBusy = false;
+
+function syncHelperUpdateModal() {
+  const dialog = document.querySelector('#helper-update-modal');
+  if (!dialog) return;
+  if (state.exited) {
+    if (dialog.open) dialog.close();
+    return;
+  }
+  const welcome = document.querySelector('#welcome');
+  if (welcome?.open) return;
+  if (!helperNeedsMandatoryUpdate()) {
+    if (dialog.open && !helperModalBusy) dialog.close();
+    return;
+  }
+  if (!dialog._bound) {
+    dialog._bound = true;
+    dialog.addEventListener('cancel', (event) => event.preventDefault());
+  }
+  const helper = state.helper || {};
+  const versionsEl = document.querySelector('#helper-update-versions');
+  if (versionsEl) {
+    const oldVer = helper.version ? 'v' + helper.version : '旧版本';
+    const newVer = helper.bundledVersion ? 'v' + helper.bundledVersion : '最新版本';
+    versionsEl.textContent = '当前系统免密助手：' + oldVer + ' → 需要更新至：' + newVer;
+    versionsEl.hidden = false;
+  }
+  const okBtn = document.querySelector('#helper-update-ok');
+  const retryBtn = document.querySelector('#helper-update-retry-check');
+  const uninstallBtn = document.querySelector('#helper-update-uninstall');
+  const errorEl = document.querySelector('#helper-update-error');
+  const setModalBusy = (busy, okLabel) => {
+    helperModalBusy = busy;
+    if (okBtn) {
+      okBtn.disabled = busy;
+      okBtn.textContent = okLabel || '立即更新免密助手（输入 1 次密码）';
+    }
+    if (retryBtn) retryBtn.disabled = busy;
+    if (uninstallBtn) uninstallBtn.disabled = busy;
+  };
+  if (okBtn && !okBtn._bound) {
+    okBtn._bound = true;
+    okBtn.addEventListener('click', async () => {
+      if (helperModalBusy) return;
+      if (errorEl) errorEl.textContent = '';
+      setModalBusy(true, '正在更新免密助手，请留意系统密码框…');
+      try {
+        const result = await post('helper/install');
+        if (result.helper) state.helper = result.helper;
+        if (result.status === 'pass' && !helperNeedsMandatoryUpdate(result.helper)) {
+          setModalBusy(false);
+          if (retryBtn) retryBtn.hidden = true;
+          if (dialog.open) dialog.close();
+          await run('免密助手已更新，正在恢复曲库连接…', async () => {
+            await sync({scan: true, start: true, retry: true});
+            paint(true);
+            notice('good', result.message || 'macOS 免密助手已更新并生效，后续开关网关与退出不再反复弹密码。');
+          });
+          return;
+        }
+        setModalBusy(false, '重试更新免密助手');
+        if (retryBtn) retryBtn.hidden = false;
+        if (errorEl) {
+          errorEl.textContent = result.message
+            || '新版免密助手已写入系统，但 macOS 尚未允许其后台运行。请前往「系统设置 → 通用 → 登录项与扩展」放行后点击「我已放行，重新检测」。';
+        }
+      } catch (error) {
+        setModalBusy(false);
+        if (errorEl) errorEl.textContent = error.message || '更新未完成，请重试。';
+      }
+    });
+  }
+  if (retryBtn && !retryBtn._bound) {
+    retryBtn._bound = true;
+    retryBtn.addEventListener('click', async () => {
+      if (helperModalBusy) return;
+      if (errorEl) errorEl.textContent = '';
+      setModalBusy(true, '正在检测免密助手状态…');
+      try {
+        const nextHelper = await api('/panel/v1/helper');
+        state.helper = nextHelper;
+        if (nextHelper.ready && !helperNeedsMandatoryUpdate(nextHelper)) {
+          setModalBusy(false);
+          retryBtn.hidden = true;
+          if (dialog.open) dialog.close();
+          await run('免密助手已就绪，正在恢复曲库连接…', async () => {
+            await sync({scan: true, start: true, retry: true});
+            paint(true);
+            notice('good', 'macOS 免密助手已更新并生效，后续开关网关与退出不再反复弹密码。');
+          });
+          return;
+        }
+        setModalBusy(false, '立即更新免密助手（输入 1 次密码）');
+        if (errorEl) {
+          errorEl.textContent = nextHelper.needsUpdate
+            ? '仍检测到旧版免密助手，请点击「立即更新免密助手」完成替换。'
+            : '尚未检测到免密助手运行，请确认已在「系统设置 → 通用 → 登录项与扩展」中允许，或点击「立即更新免密助手」重试。';
+        }
+      } catch (error) {
+        setModalBusy(false);
+        if (errorEl) errorEl.textContent = error.message || '检测失败，请重试。';
+      }
+    });
+  }
+  if (uninstallBtn && !uninstallBtn._bound) {
+    uninstallBtn._bound = true;
+    uninstallBtn.addEventListener('click', async () => {
+      if (helperModalBusy) return;
+      if (!window.confirm('确定停用并卸载 macOS 免密助手吗？\n\n卸载后将移除旧版后台助手，后续开关 443 网关与退出还原将改为每次弹窗输入管理员密码。')) return;
+      if (errorEl) errorEl.textContent = '';
+      setModalBusy(true, '正在卸载旧版免密助手…');
+      try {
+        const result = await post('helper/uninstall');
+        if (result.helper) state.helper = result.helper;
+        setModalBusy(false);
+        if (retryBtn) retryBtn.hidden = true;
+        if (dialog.open) dialog.close();
+        await run('已卸载免密助手，正在刷新状态…', async () => {
+          await sync({scan: true, start: true, retry: true});
+          paint(true);
+          notice('good', result.message || '已卸载 macOS 免密助手，将改回系统密码授权。');
+        });
+      } catch (error) {
+        setModalBusy(false);
+        if (errorEl) errorEl.textContent = error.message || '卸载未完成，请重试。';
+      }
+    });
+  }
+  if (!dialog.open) {
+    if (errorEl) errorEl.textContent = '';
+    if (retryBtn) retryBtn.hidden = true;
+    setModalBusy(false);
+    dialog.showModal();
+    okBtn?.focus();
+  }
+}
+
 async function autoStart(retry = false) {
   if (state.autoDeclined || !state.scan.wizard.networkPlan.needsHosts) return;
+  if (helperNeedsMandatoryUpdate()) return;
   const start = (body) => post('gateway/start', {automatic: true, retry, ...body});
   activity.textContent = '正在检查曲库连接…';
   try {
@@ -322,14 +466,20 @@ async function autoStart(retry = false) {
 }
 
 async function sync({scan = false, start = false, retry = false} = {}) {
+  const fetchHelper = () => api('/panel/v1/helper')
+    .catch(() => ({supported: false, available: false, installed: false, running: false, ready: false, needsUpdate: false}));
   if (scan) {
-    state.scan = await post('discovery/scan');
+    const [scanRes, helperPre] = await Promise.all([post('discovery/scan'), fetchHelper()]);
+    state.scan = scanRes;
+    state.helper = helperPre || state.helper;
     if (state.scan.upgradeNotice) state.upgradeNotice = state.scan.upgradeNotice;
+  } else if (start) {
+    state.helper = (await fetchHelper()) || state.helper;
   }
   if (start) await autoStart(retry);
   const [data, accounts, gateway, plan, helper] = await Promise.all([
     api('/panel/v1/bindings'), api('/panel/v1/accounts'), api('/panel/v1/gateway'), api('/panel/v1/integration/plan'),
-    api('/panel/v1/helper').catch(() => ({supported: false, available: false, installed: false, running: false, ready: false, needsUpdate: false})),
+    fetchHelper(),
   ]);
   state.data = data;
   state.accounts = accounts.accounts;
@@ -392,6 +542,7 @@ function paint(move = false) {
   else if (state.tab === 'playlists') renderPlaylists();
   else if (state.tab === 'accounts') renderAccounts();
   else renderSettings();
+  syncHelperUpdateModal();
   if (move) {
     window.scrollTo(0, 0);
     if (state.busy) state.focusTitle = true;
@@ -2218,6 +2369,7 @@ async function main() {
     paint(true);
     keepSplashForExit = true;
     await closeWelcomeSplash({minDurationMs: 1800});
+    syncHelperUpdateModal();
   } finally {
     if (!keepSplashForExit) await closeWelcomeSplash({immediate: true});
   }

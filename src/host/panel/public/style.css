@@ -858,6 +858,13 @@ details[open] > summary::after { transform: rotate(225deg); margin-top: 4px; }
 #welcome-skip { width: 16px; height: 16px; accent-color: var(--amber); }
 #welcome-error { margin-top: 12px; text-wrap: balance; color: var(--bad); }
 #welcome-error:empty { display: none; }
+.helper-update-dialog { width: min(540px, calc(100vw - 32px)); }
+.helper-update-versions { margin: 8px 0 12px; font-size: 13px; color: var(--muted); }
+.helper-update-warn p + p { margin-top: 8px; }
+.helper-update-error { margin: 12px 0 0; font-size: 13px; color: var(--bad); line-height: 1.6; }
+.helper-update-error:empty { display: none; }
+.helper-update-actions { justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.helper-update-actions .primary { margin-left: auto; }
 @keyframes spin-disc { to { transform: rotate(360deg); } }
 @keyframes spin-disc-rev { to { transform: rotate(-360deg); } }
 @keyframes helix-spin-mini {
