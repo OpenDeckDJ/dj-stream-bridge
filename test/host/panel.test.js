@@ -1257,24 +1257,24 @@ test('Windows Serato 安装过滤、Pro/Lite 优先选择与逗号版本号规�
     [pkgCache]: '4.0.10.213',
   };
 
-  // Pro only + Package Cache + QtWebEngineProcess -> installCount=1, Pro
+  // Pro only + Package Cache + QtWebEngineProcess -> installCount=1, unified displayName=Serato DJ
   const proOnly = summarizeClientEntries(
     [{profile: 'serato', file: proExe}, {profile: 'serato', file: proQt}, {profile: 'serato', file: pkgCache}],
     {versions, runningSet: new Set()},
   )[0];
   assert.equal(proOnly.installCount, 1);
   assert.equal(proOnly.installationId, proExe);
-  assert.equal(proOnly.displayName, 'Serato DJ Pro');
+  assert.equal(proOnly.displayName, 'Serato DJ');
   assert.equal(proOnly.edition, 'pro');
   assert.equal(proOnly.version, '4.0.10.213');
 
-  // Lite only -> displayName=Serato DJ Lite
+  // Lite only -> unified displayName=Serato DJ (edition still tracked as lite)
   const liteOnly = summarizeClientEntries(
     [{profile: 'serato', file: liteExe}],
     {versions, runningSet: new Set()},
   )[0];
   assert.equal(liteOnly.installCount, 1);
-  assert.equal(liteOnly.displayName, 'Serato DJ Lite');
+  assert.equal(liteOnly.displayName, 'Serato DJ');
   assert.equal(liteOnly.edition, 'lite');
   assert.equal(liteOnly.version, '5.2.0.646');
 
@@ -1285,19 +1285,19 @@ test('Windows Serato 安装过滤、Pro/Lite 优先选择与逗号版本号规�
   )[0];
   assert.equal(bothProRunning.installCount, 2);
   assert.equal(bothProRunning.installationId, proExe);
-  assert.equal(bothProRunning.displayName, 'Serato DJ Pro');
+  assert.equal(bothProRunning.displayName, 'Serato DJ');
   assert.equal(bothProRunning.edition, 'pro');
   assert.equal(bothProRunning.version, '4.0.10.213');
   assert.equal(bothProRunning.running, true);
 
-  // Both installed, Lite running -> picks Lite
+  // Both installed, Lite running -> picks Lite while keeping unified displayName=Serato DJ
   const bothLiteRunning = summarizeClientEntries(
     [{profile: 'serato', file: proExe}, {profile: 'serato', file: liteExe}],
     {versions, runningSet: new Set([liteExe.toLowerCase()])},
   )[0];
   assert.equal(bothLiteRunning.installCount, 2);
   assert.equal(bothLiteRunning.installationId, liteExe);
-  assert.equal(bothLiteRunning.displayName, 'Serato DJ Lite');
+  assert.equal(bothLiteRunning.displayName, 'Serato DJ');
   assert.equal(bothLiteRunning.edition, 'lite');
   assert.equal(bothLiteRunning.version, '5.2.0.646');
   assert.equal(bothLiteRunning.running, true);

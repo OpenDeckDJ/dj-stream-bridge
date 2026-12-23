@@ -338,7 +338,7 @@ func showTrayContextMenu(hwnd syscall.Handle) {
 		procAppendMenuW.Call(menu, mfString|mfGrayed|mfDisabled, 0, uintptr(unsafe.Pointer(utf16Ptr(statusText))))
 		procAppendMenuW.Call(menu, mfSeparator, 0, 0)
 		procAppendMenuW.Call(menu, mfString, menuOpenPanel, uintptr(unsafe.Pointer(utf16Ptr("打开控制面板"))))
-		procAppendMenuW.Call(menu, mfString, menuSyncCatalog, uintptr(unsafe.Pointer(utf16Ptr("同步曲库（刷新最新歌单）"))))
+		procAppendMenuW.Call(menu, mfString, menuSyncCatalog, uintptr(unsafe.Pointer(utf16Ptr("同步流媒体曲库至DJ软件"))))
 		procAppendMenuW.Call(menu, mfString, menuOpenPlugins, uintptr(unsafe.Pointer(utf16Ptr("打开插件目录"))))
 		procAppendMenuW.Call(menu, mfSeparator, 0, 0)
 		switch curState {

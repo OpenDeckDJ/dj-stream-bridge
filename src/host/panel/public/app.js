@@ -200,11 +200,11 @@ function pluginVersionLabel(p) {
   if (p?.releaseDate) return p.releaseDate;
   return '';
 }
-function syncCatalogButton(cls = 'quiet') {
-  return action('同步曲库', async () => {
+function syncCatalogButton(cls = 'btn-tool') {
+  return action('同步流媒体曲库至DJ软件', async () => {
     await post('catalog/sync');
     notice('good', '已刷新曲库缓存。在 DJ 软件里重新点一下歌单或刷新即可看到最新歌单。');
-  }, cls, 'rescan', '正在同步最新歌单与曲库缓存…');
+  }, cls, 'rescan', '正在同步流媒体曲库缓存至 DJ 软件…');
 }
 
 function notice(tone, text) {
@@ -875,7 +875,7 @@ function quickGuide(client) {
     muted('即使显示「0 Songs」，也可以在歌曲列表右上角输入歌名或歌手名。'),
   ];
   const rbRestart = client.client === 'rekordbox' && client.running
-    ? ' 如果 rekordbox 是在绑定曲库或刷新连接前就已经打开的，请先重启一次 rekordbox 再点登录。'
+    ? ' 如果 Rekordbox 是在绑定曲库或刷新连接前就已经打开的，请先重启一次 Rekordbox 再点登录。'
     : '';
   return [
     el('strong', {}, [slots.map((s) => s.label).join(' 或 ') + ' → 登录']),
@@ -1020,8 +1020,8 @@ function renderHome() {
   const header = el('div', {class: 'page-head'}, [
     title(client ? '我的 DJ 软件' : standalone.length ? '自定义插件网关' : '我的 DJ 软件'),
     (client || standalone.length) ? actions(el('small', {class: 'muted'}, ['上次检查 ' + formatTime(state.checkedAt)]),
-      state.providers.length ? syncCatalogButton('quiet') : null,
-      button('刷新状态', scanAgain, 'quiet', 'rescan')) : null,
+      state.providers.length ? syncCatalogButton('btn-tool') : null,
+      button('刷新状态', scanAgain, 'btn-tool', 'rescan')) : null,
   ]);
   const banner = upgradeBanner();
   if (!client) {
@@ -2114,15 +2114,15 @@ function paintPlaylistSections(container) {
 
 function renderPlaylists() {
   const pl = state.pl;
-  const header = el('div', {class: 'page-head'}, [
+  const header = el('div', {class: 'page-head page-head-stack'}, [
     el('div', {}, [
       title('歌单排序与置顶'),
-      muted('自定义排序与置顶会直接透传给 djay、Serato、rekordbox 和 VirtualDJ；调整完在 DJ 软件里刷新歌单即可生效。'),
+      muted('自定义排序与置顶会直接透传给 djay Pro、Serato DJ、Rekordbox 和 VirtualDJ；调整完在 DJ 软件里刷新歌单即可生效。'),
     ]),
-    actions(
-      state.providers.length ? syncCatalogButton('quiet') : null,
-      pl.provider ? button('刷新歌单', () => loadPlaylistsOrder({provider: pl.provider, refresh: true}), 'quiet', 'rescan') : null,
-    ),
+    (pl.provider || state.providers.length) ? actions(
+      pl.provider ? button('从流媒体拉取最新歌单', () => loadPlaylistsOrder({provider: pl.provider, refresh: true}), 'btn-tool', 'rescan') : null,
+      state.providers.length ? syncCatalogButton('btn-tool') : null,
+    ) : null,
   ]);
   if (!state.providers.length) {
     view.replaceChildren(header, el('section', {class: 'card'}, [
@@ -2165,7 +2165,7 @@ function renderPlaylists() {
     listsRoot.append(muted('请先登录 ' + providerName(pl.provider) + ' 账号，再加载和排序歌单。'),
       actions(button('前往登录', () => go('accounts'), 'primary', 'accounts')));
   } else if (!pl.items.length) {
-    listsRoot.append(muted('当前账号下暂无歌单，或点击右上角「刷新歌单」重新获取。'));
+    listsRoot.append(muted('当前账号下暂无歌单，或点击上方「从流媒体拉取最新歌单」重新获取。'));
   } else {
     paintPlaylistSections(listsRoot);
   }
@@ -2177,12 +2177,12 @@ function renderPlaylists() {
       checked: Boolean(pl.rule.prefixTitles),
       onchange: (event) => savePlaylistRule(
         {...pl.rule, prefixTitles: event.target.checked},
-        event.target.checked ? '已开启歌单序号前缀，所有按名称排序的 DJ 软件也将严格按此顺序显示。' : '已关闭全局序号前缀（rekordbox 置顶仍会自动保序）。',
+        event.target.checked ? '已开启歌单序号前缀，所有按名称排序的 DJ 软件也将严格按此顺序显示。' : '已关闭全局序号前缀（Rekordbox 置顶仍会自动保序）。',
       ),
     }),
     '给全部歌单名加序号前缀（让所有按名称排序的 DJ 软件都严格按上方顺序排列）',
   ]);
-  const sortHint = muted('说明：rekordbox 会强制按歌单标题字母排序，置顶与自定义排序会自动为其加前缀使其立即生效；djay 与 VirtualDJ 自动跟随此处顺序；如在 Serato 中发现仍按名称排序，勾选上方选项即可。');
+  const sortHint = muted('说明：Rekordbox 会强制按歌单标题字母排序，置顶与自定义排序会自动为其加前缀使其立即生效；djay Pro 与 VirtualDJ 自动跟随此处顺序；如在 Serato DJ 中发现仍按名称排序，勾选上方选项即可。');
 
   view.replaceChildren(
     header,
@@ -2340,7 +2340,7 @@ function gatewayOptions() {
         el('strong', {}, ['曲库网关（443）']),
         pill(gwStatusTone, gwStatusText),
       ]),
-      muted('在本机 443 端口把 TIDAL / SoundCloud 入口流量转接到本机曲库，供 Serato、rekordbox、djay 使用（会临时托管对应域名的 hosts，停止网关或退出串流桥后自动还原）。'),
+      muted('在本机 443 端口把 TIDAL / SoundCloud 入口流量转接到本机曲库，供 Serato DJ、Rekordbox、djay Pro 使用（会临时托管对应域名的 hosts，停止网关或退出串流桥后自动还原）。'),
     ]),
     helperCard,
     gw.needsGateway ? el('div', {class: 'service-item'}, [

@@ -17,7 +17,7 @@ const DEFAULT_CRL_URL = 'http://127.0.0.1:17650/ca.crl';
 const DEPLOYMENT_VERSION = 2;
 const PROXY_PORT = 7890;
 const NO_DOMAINS = {status: 'skipped', code: 'NO_DOMAINS', message: '未配置需要接管的域名'};
-const DISPLAY_NAMES = {djay: 'djay Pro', serato: 'Serato DJ Pro', rekordbox: 'rekordbox', virtualdj: 'VirtualDJ', traktor: 'Traktor Pro'};
+const DISPLAY_NAMES = {djay: 'djay Pro', serato: 'Serato DJ', rekordbox: 'Rekordbox', virtualdj: 'VirtualDJ', traktor: 'Traktor Pro'};
 
 const winPs = () => path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 const pluginFileName = () => (process.platform === 'win32' ? 'DJMusicBridge.dll' : 'DJMusicBridge.bundle');
@@ -49,11 +49,7 @@ function clientEdition(profile, file) {
   return null;
 }
 
-function clientDisplayName(profile, edition) {
-  if (profile === 'serato') {
-    if (edition === 'lite') return 'Serato DJ Lite';
-    if (edition === 'pro') return 'Serato DJ Pro';
-  }
+function clientDisplayName(profile) {
   return DISPLAY_NAMES[profile] || profile;
 }
 

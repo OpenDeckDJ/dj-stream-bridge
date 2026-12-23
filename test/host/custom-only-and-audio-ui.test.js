@@ -101,6 +101,17 @@ test('音质 UI 与门限策略：删除跟随 DJ 软件设置、标注 320/128 
   const appSource = fs.readFileSync(path.join(__dirname, '../../src/host/panel/public/app.js'), 'utf8');
   assert.equal(appSource.includes('优先使用 DJ 软件里的音质设置'), false);
   assert.equal(appSource.includes('负责对接已安装的曲库与自定义插件'), true);
+  assert.equal(appSource.includes('同步流媒体曲库至DJ软件'), true);
+  assert.equal(appSource.includes('从流媒体拉取最新歌单'), true);
+  const {summarizeClientEntries} = require('../../src/host/system/integration');
+  const named = summarizeClientEntries([
+    {profile: 'serato', file: '/Applications/Serato DJ Lite.app/Contents/MacOS/Serato DJ Lite'},
+    {profile: 'rekordbox', file: '/Applications/rekordbox 7/rekordbox.app/Contents/MacOS/rekordbox'},
+    {profile: 'djay', file: '/Applications/djay Pro AI.app/Contents/MacOS/djay Pro AI'},
+  ], {versions: {}, runningSet: new Set()});
+  assert.equal(named.find((c) => c.clientId === 'serato').displayName, 'Serato DJ');
+  assert.equal(named.find((c) => c.clientId === 'rekordbox').displayName, 'Rekordbox');
+  assert.equal(named.find((c) => c.clientId === 'djay').displayName, 'djay Pro');
 
   const audioFn = /function audioOptions\(\)[\s\S]*?\n\}/.exec(appSource)?.[0] || '';
   assert.ok(audioFn.length > 0);

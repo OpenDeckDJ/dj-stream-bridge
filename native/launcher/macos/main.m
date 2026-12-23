@@ -120,7 +120,7 @@ static void gEnsureDir(NSString *dir) {
   openItem.target = self;
   [menu addItem:openItem];
 
-  NSMenuItem *syncItem = [[NSMenuItem alloc] initWithTitle:@"同步曲库（刷新最新歌单）" action:@selector(syncCatalog:) keyEquivalent:@""];
+  NSMenuItem *syncItem = [[NSMenuItem alloc] initWithTitle:@"同步流媒体曲库至DJ软件" action:@selector(syncCatalog:) keyEquivalent:@""];
   syncItem.target = self;
   [menu addItem:syncItem];
 
@@ -218,7 +218,7 @@ static void gEnsureDir(NSString *dir) {
   openItem.target = self;
   [menu addItem:openItem];
 
-  NSMenuItem *syncItem = [[NSMenuItem alloc] initWithTitle:@"同步曲库（刷新最新歌单）" action:@selector(syncCatalog:) keyEquivalent:@""];
+  NSMenuItem *syncItem = [[NSMenuItem alloc] initWithTitle:@"同步流媒体曲库至DJ软件" action:@selector(syncCatalog:) keyEquivalent:@""];
   syncItem.target = self;
   [menu addItem:syncItem];
 

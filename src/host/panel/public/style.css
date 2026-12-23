@@ -124,6 +124,25 @@ button.quiet:hover:not(:disabled), nav button:hover:not(:disabled) {
   border-color: transparent;
 }
 button.danger:hover:not(:disabled) { color: var(--bad); background: #e75a5212; border-color: transparent; }
+button.btn-tool {
+  min-height: 36px;
+  padding: 6px 13px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 550;
+  white-space: nowrap;
+  box-shadow: 0 1px 2px #0000000a;
+}
+button.btn-tool .icon { width: 15px; height: 15px; color: var(--muted); transition: color .14s; }
+button.btn-tool:hover:not(:disabled) {
+  color: var(--amber);
+  border-color: var(--amber);
+  background: var(--tint);
+}
+button.btn-tool:hover:not(:disabled) .icon { color: var(--amber); }
 select { width: 235px; padding-right: 26px; text-overflow: ellipsis; }
 select, textarea, input[type=text] { background-color: var(--inset); }
 textarea { resize: vertical; }
@@ -196,6 +215,9 @@ main { display: grid; gap: 22px; padding: clamp(28px, 5vh, 56px) 0 54px; }
 main > *, .card > *, .dashboard > *, .setting-content > *, .wizard-card > * { min-width: 0; }
 main:not(:has(.dashboard)), body:has(.settings, .account) .notice { max-width: 840px; }
 .page-head p { margin-top: 7px; }
+.page-head > .actions { flex-shrink: 0; justify-content: flex-end; }
+.page-head-stack { flex-direction: column; align-items: stretch; gap: 14px; }
+.page-head-stack > .actions { justify-content: flex-start; gap: 10px; }
 .card {
   position: relative;
   display: grid;
