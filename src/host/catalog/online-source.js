@@ -1,6 +1,6 @@
 'use strict';
 
-const {sendAudio, serveLocalFile} = require('./media');
+const {sendAudio, serveLocalFile, serveLiveStream} = require('./media');
 const {verifiedPlayback} = require('./audio-file');
 const {assertNoBody, assertQuery, pageWindow} = require('./read');
 const ids = require('./source-ids');
@@ -497,7 +497,7 @@ function createOnlineSource(options = {}) {
         resolveOriginal: () => runAs(ctx, pbCtx, () => ctx.provider.resolvePlayback(parsed.rawTrackId, playOpts)),
       })
       : await runAs(ctx, pbCtx, () => ctx.provider.resolvePlayback(parsed.rawTrackId, playOpts));
-    return verifiedPlayback(offer, settings, async (source, audioFile) => {
+    return verifiedPlayback(offer, settings, async (source, audioFile, live) => {
       if (revBefore) {
         const retired = loginFlows.isRetired?.(ctx.providerName, revBefore), after = await loadAccount(ctx);
         if (retired || !isAuthenticated(after) || loginFlows.currentAccount(ctx.providerName) !== revBefore || accountRevisionFor(ctx, after) !== revBefore) {
@@ -509,10 +509,10 @@ function createOnlineSource(options = {}) {
       if (media.protocol !== 'http:' && media.protocol !== 'https:') fail(403, 'playback_unavailable', '当前曲目不可播放');
       const record = ctx.playback.create({
         client: ctx.client, slot: ctx.slot, bindingId: ids.bindingId(ctx.slot, ctx.providerName),
-        rawTrackId: parsed.rawTrackId, providerName: ctx.providerName, accountRevision: revBefore, source, audioFile,
+        rawTrackId: parsed.rawTrackId, providerName: ctx.providerName, accountRevision: revBefore, source, audioFile, live,
       });
       ctx.json(200, {url: 'http://127.0.0.1:' + ctx.req.socket.localPort + '/v1/audio/' + record.id, mimeType: typeof source.mimeType === 'string' && source.mimeType ? source.mimeType : null});
-    });
+    }, {allowLive: true});
   }
 
   const ROUTES = {'/unbind': unbind, '/session': session, '/login': login, '/logout': logout, '/folders': folders, '/folders/items': folderItems, '/stream-url': streamUrl};
@@ -549,6 +549,7 @@ function createOnlineSource(options = {}) {
       const range = req.headers.range || '-';
       try {
         if (record.audioFile) await serveLocalFile(req, res, record.audioFile, record.source.mimeType);
+        else if (record.live) await serveLiveStream(req, res, record.live);
         else {
           const options = client === 'virtualdj' && record.source.mimeType === 'audio/flac'
             ? {contentType: 'audio/flac', ...mediaOptions} : mediaOptions;

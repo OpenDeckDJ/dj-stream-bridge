@@ -54,4 +54,92 @@ function inspectMp3(buf) {
     sampleRate: first.sampleRate, bitrate: Math.round(sum / count), duration: samples / first.sampleRate};
 }
 
-module.exports = {inspectMp3};
+const MIN_PROBE_FRAMES = 8;
+const MAX_ID3_PROBE = 4 * 1024 * 1024;
+
+function parseMp3Header(buf, totalBytes) {
+  if (!Buffer.isBuffer(buf) || buf.length < 10) return {status: 'need_more'};
+  const isId3 = buf.toString('latin1', 0, 3) === 'ID3';
+  const isSync = buf[0] === 0xff && (buf[1] & 0xe6) === 0xe2;
+  if (!isId3 && !isSync) return {status: 'not_mp3'};
+  let pos = 0;
+  while (pos + 10 <= buf.length && buf.toString('latin1', pos, pos + 3) === 'ID3') {
+    const tagLen = id3Length(buf.subarray(pos));
+    if (tagLen <= 0) return {status: 'invalid'};
+    pos += tagLen;
+    if (pos > MAX_ID3_PROBE) return {status: 'too_large'};
+  }
+  if (pos + 16 > buf.length) return {status: 'need_more'};
+  const first = frame(buf, pos);
+  if (!first) return {status: 'invalid'};
+  if (pos + first.length > buf.length) return {status: 'need_more'};
+  const index = gapless(buf, pos, first);
+  if (index) pos += first.length;
+  const audioStart = pos;
+  let count = 0;
+  let firstRate = 0;
+  let allSameBitrate = true;
+  while (count < MIN_PROBE_FRAMES) {
+    if (pos + 4 > buf.length) {
+      if (Number.isFinite(totalBytes) && buf.length >= totalBytes && count >= 2) break;
+      return {status: 'need_more'};
+    }
+    const cur = frame(buf, pos);
+    if (!cur) {
+      if (Number.isFinite(totalBytes) && buf.length >= totalBytes && count >= 2) break;
+      return {status: 'invalid'};
+    }
+    if (cur.sampleRate !== first.sampleRate) return {status: 'invalid'};
+    if (pos + cur.length > buf.length) {
+      if (Number.isFinite(totalBytes) && buf.length >= totalBytes && count >= 2) break;
+      return {status: 'need_more'};
+    }
+    if (!firstRate) firstRate = cur.bitrate;
+    else if (cur.bitrate !== firstRate) allSameBitrate = false;
+    pos += cur.length;
+    count += 1;
+  }
+  if (count < 2 || !firstRate) return {status: 'invalid'};
+  if (!(Number.isFinite(totalBytes) && totalBytes > audioStart)) return {status: 'invalid'};
+  const audioBytes = totalBytes - audioStart;
+  let duration, bitrate;
+  if (index?.frames > 0) {
+    const samples = index.frames * first.samples - (index.padding || 0);
+    if (samples <= 0) return {status: 'invalid'};
+    duration = samples / first.sampleRate;
+    bitrate = Math.round(audioBytes * 8 / duration);
+  } else if (allSameBitrate) {
+    bitrate = firstRate;
+    duration = (audioBytes * 8) / bitrate;
+  } else {
+    return {status: 'vbr_unknown'};
+  }
+  if (!(bitrate > 0 && duration > 0)) return {status: 'invalid'};
+  return {
+    status: 'ok',
+    audio: {
+      format: 'mp3', mimeType: 'audio/mpeg', codec: 'mp3', lossless: false,
+      channels: first.channels, sampleRate: first.sampleRate, bitrate, duration,
+    },
+  };
+}
+
+function stripMp3TagsBuffer(buf) {
+  if (!Buffer.isBuffer(buf) || !buf.length) return null;
+  let start = 0;
+  while (start + 10 <= buf.length && buf.toString('latin1', start, start + 3) === 'ID3') {
+    const tagLen = id3Length(buf.subarray(start));
+    if (tagLen <= 0 || start + tagLen > buf.length) return null;
+    start += tagLen;
+  }
+  let end = buf.length;
+  if (end - start >= 128 && buf.toString('latin1', end - 128, end - 125) === 'TAG') end -= 128;
+  if (end <= start) return null;
+  const stripped = start === 0 && end === buf.length ? buf : buf.subarray(start, end);
+  if (stripped.length < 4 || stripped[0] !== 0xff || (stripped[1] & 0xe6) !== 0xe2) return null;
+  const audio = inspectMp3(stripped);
+  if (!audio) return null;
+  return {buffer: stripped, audio};
+}
+
+module.exports = {inspectMp3, parseMp3Header, stripMp3TagsBuffer};

@@ -25,11 +25,12 @@ function createEncoder(ffmpeg, observeFfmpeg, spawnImpl) {
       // 无损清理封装：剥离 ID3v2/ID3v1/APIC 标签并规范化首帧 Xing/Info 头，零重编码，避免 Windows rekordbox libmpg123 拒收。
       args.push('-c:a', 'copy', '-id3v2_version', '0', '-write_id3v1', '0', '-f', 'mp3');
     } else if (format === 'mp3') {
-      args.push('-ar', '44100', '-ac', '2', '-c:a', 'libmp3lame', '-b:a', String(bitrate), '-id3v2_version', '0', '-write_id3v1', '0', '-f', 'mp3');
-    } else if (format === 'flac') args.push('-c:a', 'flac');
+      args.push('-threads', '0', '-ar', '44100', '-ac', '2', '-c:a', 'libmp3lame', '-b:a', String(bitrate), '-id3v2_version', '0', '-write_id3v1', '0', '-f', 'mp3');
+    } else if (format === 'flac') args.push('-threads', '0', '-c:a', 'flac');
     else if (copy) args.push('-c:a', 'copy', '-bsf:a', 'aac_adtstoasc');
     else {
       const aacCodec = spawnImpl ? 'aac' : detectAacEncoder(ffmpeg);
+      if (aacCodec !== 'aac_at') args.push('-threads', '0');
       args.push('-ac', '2', '-c:a', aacCodec);
       // FFmpeg 9+ 的 AudioToolbox aac_at 不再接受字符串型 -profile:a aac_low，默认即输出 AAC-LC。
       if (aacCodec !== 'aac_at') args.push('-profile:a', 'aac_low');

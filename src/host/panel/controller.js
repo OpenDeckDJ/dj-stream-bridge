@@ -12,6 +12,7 @@ const {createAudioSettingsStore} = require('../catalog/audio-settings');
 const {createUnavailablePolicyStore} = require('../catalog/unavailable-policy');
 const {createSlotAccountsStore} = require('../accounts/slot-accounts');
 const {createPlaylistOrderStore} = require('../catalog/playlist-order');
+const {createStandalonePluginsStore} = require('../standalone-plugins');
 const {collectPlaylistSnapshot} = require('../catalog/cache');
 const {createRecoveryEngine} = require('../system/recovery');
 const {createPlatformIntegration} = require('../system/integration');
@@ -30,16 +31,19 @@ function auxSlotFor(prefix, id) {
   return (prefix + '-' + clean).slice(0, 32).replace(/-+$/, '');
 }
 
-async function autoBindInstalledPlugin({bindings, plugin, candidates = [], focusClient = null} = {}) {
-  if (!bindings || typeof bindings.current !== 'function' || typeof bindings.upsertClientSlots !== 'function' || !plugin?.id) {
-    return {bound: [], alreadyBound: false};
-  }
-  const current = bindings.current();
-  for (const client of CLIENTS) {
-    if (!current.hasClient(client)) continue;
-    if (current.list(client).some((item) => item.provider === plugin.id)) {
-      return {bound: [], alreadyBound: true};
+async function autoBindInstalledPlugin({bindings, plugin, candidates = [], focusClient = null, standalonePlugins = null} = {}) {
+  if (!plugin?.id) return {bound: [], alreadyBound: false};
+  const current = bindings && typeof bindings.current === 'function' ? bindings.current() : null;
+  if (current) {
+    for (const client of CLIENTS) {
+      if (!current.hasClient(client)) continue;
+      if (current.list(client).some((item) => item.provider === plugin.id)) {
+        return {bound: [], alreadyBound: true};
+      }
     }
+  }
+  if (standalonePlugins?.has?.(plugin.id)) {
+    return {bound: [], alreadyBound: true};
   }
   const uniqueClients = [];
   const pushClient = (c) => {
@@ -47,9 +51,19 @@ async function autoBindInstalledPlugin({bindings, plugin, candidates = [], focus
   };
   if (focusClient && candidates.includes(focusClient)) pushClient(focusClient);
   for (const c of candidates) pushClient(c);
-  for (const c of CLIENTS) if (current.hasClient(c)) pushClient(c);
+  if (current) {
+    for (const c of CLIENTS) if (current.hasClient(c)) pushClient(c);
+  }
+  const hasVHosts = Array.isArray(plugin.virtualHostDomains) && plugin.virtualHostDomains.length > 0;
   if (!uniqueClients.length) {
+    if ((plugin.virtualHostOnly || hasVHosts) && typeof standalonePlugins?.enable === 'function') {
+      standalonePlugins.enable(plugin.id);
+      return {bound: [{client: null, slot: auxSlotFor('vhost', plugin.id), kind: 'standalone-virtual-host'}], alreadyBound: false};
+    }
     return {bound: [], alreadyBound: false, skippedReason: 'NO_CLIENT'};
+  }
+  if (!bindings || typeof bindings.upsertClientSlots !== 'function') {
+    return {bound: [], alreadyBound: false};
   }
 
   const pickPrimary = () => {
@@ -87,7 +101,6 @@ async function autoBindInstalledPlugin({bindings, plugin, candidates = [], focus
   }
 
   const target = pickPrimary();
-  const hasVHosts = Array.isArray(plugin.virtualHostDomains) && plugin.virtualHostDomains.length > 0;
   const slot = auxSlotFor(hasVHosts ? 'vhost' : 'ext', plugin.id);
   try {
     await bindings.upsertClientSlots({client: target, slots: {[slot]: plugin.id}});
@@ -153,7 +166,7 @@ function bindingApi(store, root) {
     return current;
   };
   return {
-    providers: () => (root ? installedPlugins(root).map(({id, displayName}) => ({id, displayName})) : []),
+    providers: () => (root ? installedPlugins(root).map(({id, displayName, authKind}) => ({id, displayName, authKind})) : []),
     unloaded: () => store.unloaded(),
     snapshot() {
       const current = store.current();
@@ -210,7 +223,7 @@ function accountApi(root, store, services) {
   function knownProviders() {
     const map = new Map();
     for (const i of installedPlugins(root)) {
-      if (i.virtualHostOnly && !(i.loginMethods && i.loginMethods.length)) continue;
+      if ((i.virtualHostOnly || i.authKind === 'none') && !(i.loginMethods && i.loginMethods.length)) continue;
       map.set(i.id, {id: i.id, displayName: i.displayName, loginMethods: i.loginMethods || []});
     }
     try {
@@ -447,13 +460,15 @@ async function runMaintenance(argv) {
   const recovery = createRecoveryEngine({stateDir, mode: 'managed'});
   let host = null;
   const registry = discoverEntryModules();
+  const standalonePluginsFallback = createStandalonePluginsStore(path.join(resolveSharedDir(root), 'standalone-plugins.json'));
   const activeBoundProviders = () => {
+    const names = new Set((services?.standalonePlugins || standalonePluginsFallback).list());
     const live = host?.bindings?.current?.();
-    if (!live) return null;
-    const names = new Set();
-    for (const client of CLIENTS) {
-      if (!live.hasClient(client)) continue;
-      for (const item of live.list(client)) if (item?.provider) names.add(item.provider);
+    if (live) {
+      for (const client of CLIENTS) {
+        if (!live.hasClient(client)) continue;
+        for (const item of live.list(client)) if (item?.provider) names.add(item.provider);
+      }
     }
     return names;
   };
@@ -510,6 +525,7 @@ async function runMaintenance(argv) {
   const unavailablePolicy = services?.unavailablePolicy || createUnavailablePolicyStore(path.join(resolveSharedDir(root), 'unavailable-policy.json'));
   const slotAccounts = services?.slotAccounts || createSlotAccountsStore(path.join(resolveSharedDir(root), 'slot-accounts.json'));
   const playlistOrder = services?.playlistOrder || createPlaylistOrderStore(path.join(resolveSharedDir(root), 'playlist-order.json'));
+  const standalonePlugins = services?.standalonePlugins || standalonePluginsFallback;
   const gwCtrlMod = tryRequire('../../bridge/gateways/controller');
   const gateway = gwCtrlMod?.createGatewayController
     ? gwCtrlMod.createGatewayController({
@@ -548,16 +564,21 @@ async function runMaintenance(argv) {
       catch (err) { console.error('[plugin-reload] ' + saved.id + '：' + err.message); }
     }
 
-    if (installOpts?.autoBind !== false && host?.bindings) {
+    if (installOpts?.autoBind !== false && (host?.bindings || standalonePlugins)) {
       const boundResult = await autoBindInstalledPlugin({
-        bindings: host.bindings,
+        bindings: host?.bindings,
         plugin: saved,
         candidates: discoverClientIds(installOpts?.clients),
         focusClient: installOpts?.focusClient || null,
+        standalonePlugins,
       });
       autoBound = boundResult.bound || [];
       alreadyBound = Boolean(boundResult.alreadyBound);
       autoBindSkippedReason = boundResult.skippedReason || null;
+      if (autoBound.some((b) => b.client === null) && typeof host?.ensurePlugin === 'function') {
+        try { await host.ensurePlugin(saved.id, {fresh: !saved.unchanged}); }
+        catch (err) { console.error('[plugin-load] ' + saved.id + '：' + err.message); }
+      }
       if (autoBound.length) hostReloaded = true;
     }
 
@@ -590,8 +611,12 @@ async function runMaintenance(argv) {
         plugin: installed,
         candidates: discoverClientIds(clients),
         focusClient,
+        standalonePlugins,
       });
       changed.push(...(res.bound || []));
+      if (changed.some((b) => b.client === null) && typeof host?.ensurePlugin === 'function') {
+        await host.ensurePlugin(providerId);
+      }
     } else {
       for (const client of CLIENTS) {
         if (!current.hasClient(client)) continue;
@@ -605,6 +630,9 @@ async function runMaintenance(argv) {
           await host.bindings.upsertClientSlots({client, slots: toClear});
           for (const slot of Object.keys(toClear)) changed.push({client, slot, bound: false});
         }
+      }
+      if (standalonePlugins.disable(providerId).changed) {
+        changed.push({client: null, slot: auxSlotFor('vhost', providerId), bound: false});
       }
     }
     return {providerId, enabled: Boolean(enabled), changed};
@@ -690,7 +718,7 @@ async function runMaintenance(argv) {
   const panel = await createPanelServer({
     startupVerification,
     port: options.port, stateDir, rootDir: root, sharedDir: resolveSharedDir(root), collectClientLogs,
-    recovery, integration, registry, networkPlan, extraDomains, gateway, macHelper, slotAccounts, playlistOrder,
+    recovery, integration, registry, networkPlan, extraDomains, gateway, macHelper, slotAccounts, playlistOrder, standalonePlugins,
     bindings: bindingApi(host?.bindings, root), accounts: accountsManager, audioSettings, unavailablePolicy, cacheRoot: path.join(root, '.state', 'cache'),
     pluginsDir, onOpenPluginsDir: () => openFolder(pluginsDir),
     onInstallPlugin: installPlugin,

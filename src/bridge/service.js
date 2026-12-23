@@ -18,6 +18,7 @@ const {createAudioSettingsStore} = require('../host/catalog/audio-settings');
 const {createUnavailablePolicyStore, createUnavailableMatcher} = require('../host/catalog/unavailable-policy');
 const {createSlotAccountsStore} = require('../host/accounts/slot-accounts');
 const {createPlaylistOrderStore} = require('../host/catalog/playlist-order');
+const {createStandalonePluginsStore} = require('../host/standalone-plugins');
 
 function defaultRegistry(api, accounts, getCredentials) {
   const files = [process.env.BRIDGE_PLUGIN].filter(Boolean);
@@ -72,6 +73,7 @@ function createServices(client, {
   const unavailableMatcher = createUnavailableMatcher(unavailablePolicy);
   const slotAccounts = createSlotAccountsStore(path.join(sharedDir, 'slot-accounts.json'));
   const playlistOrder = createPlaylistOrderStore(path.join(sharedDir, 'playlist-order.json'));
+  const standalonePlugins = createStandalonePluginsStore(path.join(sharedDir, 'standalone-plugins.json'));
   const requestCookie = new AsyncLocalStorage();
   const slotContext = new AsyncLocalStorage();
   const playlistOwners = new Map();
@@ -187,6 +189,7 @@ function createServices(client, {
   function credentialsFor(name) {
     const ctx = contextRecord();
     if (ctx) return ctx.provider && ctx.provider !== name ? '' : (ctx.cookie || '');
+    if (authKindOf(name) === 'none') return '';
     if (authKindOf(name) === 'session') {
       const scoped = accounts.snapshot(name);
       if (activeRecord(scoped)) return scoped.cookie;
@@ -198,6 +201,13 @@ function createServices(client, {
   async function accountFor(name, {required = false} = {}) {
     if (!Object.hasOwn(registry, name)) throw Object.assign(new Error('未知音乐平台'), {status: 404});
     const provider = registry[name];
+    if (authKindOf(name) === 'none') {
+      return {
+        authenticated: true,
+        account: {uid: 'local', cookie: '', accountRevision: 'none'},
+        accountRevision: 'none',
+      };
+    }
     const isSession = authKindOf(name) === 'session';
     if (isSession && legacyAccount(name)) {
       const state = accounts.snapshot();
@@ -239,6 +249,7 @@ function createServices(client, {
   }
 
   function accountRevisionOf(name) {
+    if (authKindOf(name) === 'none') return 'none';
     const state = storedState(name);
     if (!activeRecord(state)) {
       if (revisions.has(name)) revisions.set(name, {tag: null, revision: null, cleared: true});
@@ -295,6 +306,7 @@ function createServices(client, {
     return Boolean(auth.browserLogin === true || (typeof auth.checkLogin === 'function' && typeof auth.page === 'function'));
   };
   const logoutAvailable = (name) => Object.hasOwn(registry, name)
+    && authKindOf(name) !== 'none'
     && typeof (authKindOf(name) === 'session' ? accounts.expireIfCurrent : accounts.saveProvider) === 'function';
 
   const slotLogin = createSlotLoginBroker({
@@ -468,7 +480,10 @@ function createServices(client, {
   }
 
   function virtualHosts(activeProviders = null) {
-    const active = activeProviders == null ? null : (activeProviders instanceof Set ? activeProviders : new Set(activeProviders));
+    const standalone = standalonePlugins.list();
+    const active = activeProviders == null
+      ? null
+      : new Set([...(activeProviders instanceof Set ? activeProviders : activeProviders), ...standalone]);
     const out = Object.create(null);
     for (const name of Object.keys(registry)) {
       if (active && !active.has(name)) continue;
@@ -487,7 +502,7 @@ function createServices(client, {
   }
 
   return {
-    client, stateDir, sharedDir, api, accounts, audioSettings, unavailablePolicy, unavailableMatcher, slotAccounts, playlistOrder, servicesFor, withAccount, withSlotContext,
+    client, stateDir, sharedDir, api, accounts, audioSettings, unavailablePolicy, unavailableMatcher, slotAccounts, playlistOrder, standalonePlugins, servicesFor, withAccount, withSlotContext,
     slotAccountPolicy, rememberPlaylistOwner, resolvePlaylistOwner, authKindOf, chartIdOf, curatedIdsOf, authFor, verifierFor,
     accountFor, credentialsFor, adoptProvider, providerNames, loginAvailable, logoutAvailable, virtualHosts, virtualHostDomains,
     beginSlotLogin, logoutProvider, accountRevisionOf, adoptLogin, attachPlayback, catalogCache,

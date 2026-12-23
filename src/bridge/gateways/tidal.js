@@ -7,8 +7,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const https = require('node:https');
-const {inspectAudio, parseFlacHeader, isLc} = require('../../host/catalog/audio-file');
-const {byteRange} = require('../../host/catalog/media');
+const {inspectAudio, parseFlacHeader, parseMp3Header, isLc} = require('../../host/catalog/audio-file');
+const {serveLiveStream} = require('../../host/catalog/media');
 const {createEncoder} = require('./audio-source');
 const {inspectAac} = require('./aac-fmp4');
 const {createCatalogCache} = require('../../host/catalog/cache');
@@ -278,14 +278,27 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
     catch (error) { if (String(id).includes(':')) throw error; return catalog.playlist(primary + ':' + id); }
   }
 
-  async function playbackSource(id, level) {
+  async function playbackSource(id, level, {trackPromise} = {}) {
     const started = Date.now();
     const account = gw.playbackAccount();
     const run = (fn) => (typeof services.withAccount === 'function' ? services.withAccount(account ? {...account, provider: primary} : null, fn) : fn());
     let source;
     try {
       const rawId = catalog.resolveTrackId(id);
-      const checked = await inspectTrackAvailability(catalog, id, run);
+      let checked;
+      if (trackPromise) {
+        try {
+          const row = await trackPromise;
+          if (row?.availability === 'preview') checked = {state: 'preview', track: row};
+          else if (row?.availability === 'unavailable') checked = {state: 'unavailable', track: row};
+          else checked = {state: 'ok', track: row || null};
+        } catch (error) {
+          checked = (error?.code === 'PLAYBACK_UNAVAILABLE' || error?.code === 'playback_unavailable')
+            ? {state: 'unavailable', track: null} : {state: 'ok', track: null};
+        }
+      } else {
+        checked = await inspectTrackAvailability(catalog, id, run);
+      }
       if (checked.state === 'preview') {
         throw Object.assign(new Error('曲目不可播放'), {status: 403, code: 'PLAYBACK_UNAVAILABLE'});
       }
@@ -449,8 +462,8 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
       const headChunks = [];
       let bytesLoaded = 0;
       let eof = false;
-      let flacProbeDone = !knownExpected;
-      let liveFlacAudio = null;
+      let headProbeDone = !knownExpected;
+      let liveDirectAudio = null;
 
       while (!eof) {
         const step = await reader.read();
@@ -460,38 +473,42 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
         bytesLoaded += buf.length;
         hash.update(buf);
         await writeToSink(sink, buf, getSinkErr);
-        if (!flacProbeDone) {
+        if (!headProbeDone) {
           headChunks.push(buf);
           const mergedHead = headChunks.length === 1 ? headChunks[0] : Buffer.concat(headChunks);
-          const parsed = parseFlacHeader(mergedHead, knownExpected);
+          let parsed = parseFlacHeader(mergedHead, knownExpected);
+          if (parsed.status !== 'ok' && parsed.status !== 'need_more') {
+            parsed = parseMp3Header(mergedHead, knownExpected);
+          }
           if (parsed.status === 'ok') {
-            flacProbeDone = true;
+            headProbeDone = true;
             audio = parsed.audio;
             action = 'bitrate';
             assertBitrate(audio, {allowLow});
             const plan = planFor(req, audio, quality);
-            if (plan.direct && plan.container === 'flac') {
+            if (plan.direct && (plan.container === 'flac' || plan.container === 'mp3')) {
               // 小文件若已读完则同步落盘，避免额外后台任务；大文件立刻移交后台边下边传。
               if (bytesLoaded < knownExpected) {
-                liveFlacAudio = {audio, plan};
+                liveDirectAudio = {audio, plan};
                 break;
               }
             }
+            headChunks.length = 0;
             action = 'download';
           } else if (parsed.status !== 'need_more') {
-            flacProbeDone = true;
+            headProbeDone = true;
             headChunks.length = 0;
           }
         }
       }
 
-      if (liveFlacAudio) {
-        const {audio: flacAudio, plan} = liveFlacAudio;
+      if (liveDirectAudio) {
+        const {audio: directAudio, plan} = liveDirectAudio;
         const file = path.join(resolvedAudioDir, primary + '-' + encodeURIComponent(key) + '.' + plan.container);
         if (key !== streamKey(id, level)) {
           throw Object.assign(new Error('播放设置已变更'), {status: 403, code: 'PLAYBACK_UNAVAILABLE'});
         }
-        record('source', 'ok', {started, quality: level, allowLow, audio: flacAudio, bytes: knownExpected});
+        record('source', 'ok', {started, quality: level, allowLow, audio: directAudio, bytes: knownExpected});
         const live = {
           mimeType: MIME[plan.container],
           expectedBytes: knownExpected,
@@ -633,79 +650,7 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
     }
   }
 
-  async function serveLiveStream(req, res, live) {
-    if (live.done) {
-      if (live.error) return sendStrict(res, live.error);
-      if (live.readyFile) return serveLocalFile(req, res, live.readyFile, live.mimeType);
-    }
-    const chunks = live.chunks;
-    if (!chunks) {
-      if (live.readyFile) return serveLocalFile(req, res, live.readyFile, live.mimeType);
-      return sendStrict(res, live.error || Object.assign(new Error('音源暂时不可用'), {status: 502}));
-    }
-    const range = byteRange(req.headers.range, live.expectedBytes);
-    if (!range) {
-      res.writeHead(416, {'Content-Range': 'bytes */' + live.expectedBytes, 'Cache-Control': 'no-store'});
-      return res.end();
-    }
-    const partial = req.headers.range !== undefined;
-    const headers = {
-      'Content-Type': live.mimeType, 'Accept-Ranges': 'bytes',
-      'Content-Length': range.end - range.start + 1, 'Cache-Control': 'no-store',
-    };
-    if (partial) headers['Content-Range'] = 'bytes ' + range.start + '-' + range.end + '/' + live.expectedBytes;
-    res.writeHead(partial ? 206 : 200, headers);
-    if (req.method === 'HEAD') return res.end();
-
-    live.activeReaders += 1;
-    try {
-      let pos = range.start;
-      const targetEnd = range.end + 1;
-      let chunkIdx = 0;
-      let chunkBase = 0;
-      while (pos < targetEnd) {
-        if (req.aborted || res.destroyed || res.closed) return;
-        if (live.error) { res.destroy(live.error); return; }
-        while (chunkIdx < chunks.length && pos < targetEnd) {
-          const buf = chunks[chunkIdx];
-          const chunkEnd = chunkBase + buf.length;
-          if (chunkEnd <= pos) { chunkBase = chunkEnd; chunkIdx += 1; continue; }
-          const sliceStart = Math.max(0, pos - chunkBase);
-          const sliceEnd = Math.min(buf.length, targetEnd - chunkBase);
-          const slice = (sliceStart === 0 && sliceEnd === buf.length) ? buf : buf.subarray(sliceStart, sliceEnd);
-          pos += slice.length;
-          if (sliceEnd === buf.length) { chunkBase = chunkEnd; chunkIdx += 1; }
-          if (!res.write(slice)) {
-            await new Promise((resolve) => {
-              if (res.destroyed || res.closed) return resolve();
-              const done = () => {
-                res.removeListener('drain', done);
-                res.removeListener('close', done);
-                res.removeListener('error', done);
-                resolve();
-              };
-              res.once('drain', done);
-              res.once('close', done);
-              res.once('error', done);
-            });
-            if (req.aborted || res.destroyed || res.closed) return;
-          }
-        }
-        if (pos >= targetEnd) break;
-        if (live.done) {
-          if (live.error || pos < targetEnd) { res.destroy(live.error || new Error('incomplete live stream')); return; }
-          break;
-        }
-        await live.waitForUpdate(res);
-      }
-      if (!res.destroyed && !res.writableEnded) res.end();
-    } finally {
-      live.activeReaders = Math.max(0, live.activeReaders - 1);
-      live.maybeReleaseBuffers();
-    }
-  }
-
-  async function preparePlayback(req, id, quality, level) {
+  async function preparePlayback(req, id, quality, level, {trackPromise} = {}) {
     const key = streamKey(id, level);
     const jobKey = key + ':' + wantsFlac(req) + ':' + quality;
     if (jobs.has(jobKey)) return jobs.get(jobKey);
@@ -714,7 +659,7 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
     streamSources.delete(key);
     const job = (async () => {
       const allowLow = audioSettings.allowLow();
-      const source = await playbackSource(id, level);
+      const source = await playbackSource(id, level, {trackPromise});
       resolvedAudioDir = ensureWritableCacheDir(resolvedAudioDir, fallbackAudioDir);
       maybePrune();
       return downloadAndPrepare(req, id, quality, level, key, source, allowLow);
@@ -729,12 +674,12 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
     const key = streamKey(id, level);
     let item = streamSources.get(key);
     const liveValid = Boolean(item?.live && !item.live.error && (!item.live.done || item.live.readyFile));
-    if (!item || item.container !== ext || Date.now() - item.at > 180000
+    if (!item || item.container !== ext || Date.now() - item.at > 1_800_000
       || (!liveValid && !readAudioCache(item.file, item.fingerprint))) {
       try { item = await preparePlayback(req, id, effectiveQuality, level); }
       catch (error) { return sendStrict(res, error); }
     }
-    if (item.live) return serveLiveStream(req, res, item.live);
+    if (item.live) return serveLiveStream(req, res, item.live, (err) => sendStrict(res, err));
     return serveLocalFile(req, res, item.file, MIME[item.container]);
   }
 
@@ -1226,9 +1171,11 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
       const level = sourceLevel(quality, req);
       let item, track;
       try {
+        const trackPromise = Promise.resolve().then(() => gw.runWithPlaybackAccount(() => catalog.track(id)));
+        trackPromise.catch(() => {});
         const [prepared, rawTrack] = await Promise.all([
-          preparePlayback(req, id, quality, level),
-          catalog.track(id),
+          preparePlayback(req, id, quality, level, {trackPromise}),
+          trackPromise,
         ]);
         item = prepared;
         track = trackBody(rawTrack);

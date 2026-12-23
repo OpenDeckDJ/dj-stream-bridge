@@ -12,7 +12,7 @@ const {createSlotAccountsStore} = require('../accounts/slot-accounts');
 const {createPlaylistOrderStore} = require('../catalog/playlist-order');
 const {recordDiagnostic, readDiagnostics} = require('../diagnostics');
 const {writeDesktopLog} = require('./desktop-log');
-const {version: APP_VERSION = '1.0.4'} = require('../../../package.json');
+const {version: APP_VERSION = '1.0.5'} = require('../../../package.json');
 
 const BODY_LIMIT = 64 * 1024;
 const PLUGIN_UPLOAD_LIMIT = 2 * 1024 * 1024;
@@ -114,6 +114,7 @@ function createPanelServer(options = {}) {
   const playlistOrder = options.playlistOrder || createPlaylistOrderStore(
     options.playlistOrderFile || (options.stateDir ? path.join(options.stateDir, 'playlist-order.json') : null),
   );
+  const standalonePlugins = options.standalonePlugins || null;
   const gateway = options.gateway || {
     status: async () => {
       const network = networkPlan();
@@ -204,31 +205,55 @@ function createPanelServer(options = {}) {
     broadcast(entry);
   }
 
+  function activeStandaloneIds() {
+    const ids = standalonePlugins?.list?.() || [];
+    if (!ids.length) return [];
+    if (!options.pluginsDir) return ids;
+    const installed = new Set(installedPluginsInDir(options.pluginsDir).map((i) => i.id));
+    return ids.filter((id) => installed.has(id));
+  }
+
   function libraries() {
     const providers = new Map();
+    const noAuthProviders = new Set();
     for (const item of bindings.providers?.() || []) {
       if (typeof item === 'string') providers.set(item, item);
-      else providers.set(item.id, item.displayName || item.id);
+      else {
+        providers.set(item.id, item.displayName || item.id);
+        if (item.authKind === 'none') noAuthProviders.add(item.id);
+      }
+    }
+    if (options.pluginsDir) {
+      for (const item of installedPluginsInDir(options.pluginsDir)) {
+        if (item.authKind === 'none') noAuthProviders.add(item.id);
+      }
     }
     const byId = new Map(accounts.list().map((account) => [account.providerId, account]));
     function slotStatus(client, {slot, providerId}) {
       if (!providerId) return 'empty';
       if (!providers.has(providerId)) return 'missing';
       if (AUX_SLOT.test(String(slot || ''))) return 'ready';
+      if (noAuthProviders.has(providerId)) return 'ready';
       const account = byId.get(providerId);
       if (!account?.signedIn) return 'login';
       const {libraryProfileIds, playbackProfileId} = slotAccounts.get(client, slot);
       const ids = playbackProfileId ? [...libraryProfileIds, playbackProfileId] : libraryProfileIds;
       return ids.every((id) => account.profiles.some((p) => p.id === id && p.signedIn)) ? 'ready' : 'profile';
     }
-    return {providers, byId, slotStatus};
+    return {providers, byId, slotStatus, noAuthProviders};
   }
 
   function plan() {
     const chosen = discovered.filter((c) => selected.includes(c.clientId));
-    const nativeOnly = chosen.length > 0 && chosen.every((c) => c.clientId === 'virtualdj');
+    const hasStandaloneVHost = activeStandaloneIds().length > 0;
     const certTrusted = lastCert?.systemTrusted === true;
     const network = networkPlan();
+    const {byId, slotStatus} = libraries();
+    const saved = new Map(bindings.snapshot().clients.map((c) => [c.client, c.slots]));
+    const vdjSlots = (saved.get('virtualdj') || []).filter((slot) => slot.providerId);
+    const vdjHasAux = vdjSlots.some((slot) => AUX_SLOT.test(String(slot.slot || '')));
+    const vdjOnlyAux = vdjSlots.length > 0 && vdjSlots.every((slot) => AUX_SLOT.test(String(slot.slot || '')));
+    const nativeOnly = !hasStandaloneVHost && chosen.length > 0 && chosen.every((c) => c.clientId === 'virtualdj') && !vdjHasAux;
     const skipReason = nativeOnly ? 'VirtualDJ Pro 原生插件无需安装证书' : '所选曲库无需安装证书或修改 hosts。';
     const certStatus = nativeOnly ? 'skipped' : certTrusted ? 'pass'
       : !network.needsCert ? 'skipped'
@@ -237,19 +262,19 @@ function createPanelServer(options = {}) {
     const healthFails = healthChecks.filter((i) => i?.status === 'fail' &&
       !(nativeOnly && ['entry', 'certificate'].includes(i.id)));
     const healthStatus = !healthChecks.length ? 'pending' : healthFails.length ? 'fail' : 'pass';
-    const {byId, slotStatus} = libraries();
-    const saved = new Map(bindings.snapshot().clients.map((c) => [c.client, c.slots]));
     const statuses = chosen.map(({clientId}) => (saved.get(clientId) || [])
       .filter((slot) => slot.providerId).map((slot) => slotStatus(clientId, slot)));
     const pending = bindings.unloaded?.().some(({client}) => selected.includes(client));
-    const linked = !pending && statuses.length > 0 && statuses.every((slots) => slots.length && !slots.includes('missing'));
-    const signedIn = linked && statuses.every((slots) => slots.every((status) => status === 'ready'));
+    const linked = (!pending && statuses.length > 0 && statuses.every((slots) => slots.length && !slots.includes('missing')))
+      || (!chosen.length && hasStandaloneVHost);
+    const signedIn = (linked && statuses.every((slots) => slots.every((status) => status === 'ready')))
+      || (!chosen.length && hasStandaloneVHost);
     const signedInCount = [...byId.values()].filter((i) => i.signedIn).length;
     const pluginState = lastPlugin?.state || discovered.find((c) => c.clientId === 'virtualdj')?.pluginState;
-    const plugin = !chosen.some((c) => c.clientId === 'virtualdj') ? 'skipped'
+    const plugin = (!chosen.some((c) => c.clientId === 'virtualdj') || vdjOnlyAux) ? 'skipped'
       : pluginState === 'installed' ? 'pass' : pluginState === 'protected' ? 'protected' : 'required';
     const steps = [
-      {id: 'discover', title: '选择 DJ 软件', status: chosen.length ? 'pass' : 'pending'},
+      {id: 'discover', title: '选择 DJ 软件', status: chosen.length || hasStandaloneVHost ? 'pass' : 'pending'},
       {id: 'library', title: '选择曲库', status: linked ? 'pass' : 'pending'},
       {id: 'login', title: '登录所选曲库', status: signedIn ? 'pass' : 'pending'},
       {id: 'plugin', title: '安装 VirtualDJ 插件', status: plugin === 'required' ? 'pending' : plugin === 'protected' ? 'skipped' : plugin},
@@ -295,6 +320,7 @@ function createPanelServer(options = {}) {
 
   // A saved account for an unrelated or removed plugin cannot complete setup.
   function configuredSlot() {
+    if (activeStandaloneIds().length > 0) return true;
     const {slotStatus} = libraries();
     return bindings.snapshot().clients.some(({client, slots}) =>
       selected.includes(client) && discovered.some((c) => c.clientId === client) &&
@@ -425,7 +451,7 @@ function createPanelServer(options = {}) {
 
   function bindingsView() {
     const base = bindings.snapshot() || {revision: 0, clients: []};
-    const {providers, byId, slotStatus} = libraries();
+    const {providers, byId, slotStatus, noAuthProviders} = libraries();
     const byClient = new Map((base.clients || []).map((i) => [i.client, {...i, slots: Array.isArray(i.slots) ? i.slots.map((s) => ({...s})) : []}]));
     for (const {client, slot, provider} of bindings.unloaded?.() || []) {
       const entry = byClient.get(client) || {client, slots: []};
@@ -442,8 +468,9 @@ function createPanelServer(options = {}) {
       if (!providerMap.has(acc.providerId)) providerMap.set(acc.providerId, acc.displayName || acc.providerId);
     }
     const installed = options.pluginsDir
-      ? installedPluginsInDir(options.pluginsDir).map(({id, displayName, version, releaseDate, virtualHostDomains, virtualHostOnly, fileName, size, updatedAt}) => ({
+      ? installedPluginsInDir(options.pluginsDir).map(({id, displayName, version, releaseDate, authKind, virtualHostDomains, virtualHostOnly, fileName, size, updatedAt}) => ({
         id, displayName, version: version || null, releaseDate: releaseDate || null,
+        authKind: authKind || 'cookie',
         virtualHostDomains: Array.isArray(virtualHostDomains) ? virtualHostDomains : [],
         virtualHostOnly: Boolean(virtualHostOnly),
         fileName, size, updatedAt,
@@ -460,7 +487,7 @@ function createPanelServer(options = {}) {
       const catalogSlots = [];
       for (const s of entry.slots) {
         if (s.providerId) {
-          const info = boundSummary.get(s.providerId) || {clients: new Set(), aux: false, catalog: false};
+          const info = boundSummary.get(s.providerId) || {clients: new Set(), aux: false, catalog: false, standalone: false};
           info.clients.add(entry.client);
           if (AUX_SLOT.test(String(s.slot || ''))) info.aux = true;
           else info.catalog = true;
@@ -492,6 +519,24 @@ function createPanelServer(options = {}) {
         s.status ??= slotStatus(entry.client, s);
       }
     }
+    for (const id of standalonePlugins?.list?.() || []) {
+      const info = boundSummary.get(id) || {clients: new Set(), aux: false, catalog: false, standalone: false};
+      info.aux = true;
+      info.standalone = true;
+      boundSummary.set(id, info);
+      if (!virtualHostBindings.some((v) => v.providerId === id && v.client === null)) {
+        const meta = installedById.get(id);
+        virtualHostBindings.push({
+          client: null,
+          slot: 'vhost-' + id,
+          providerId: id,
+          displayName: meta?.displayName || providerMap.get(id) || id,
+          domains: meta?.virtualHostDomains || [],
+          status: meta ? 'ready' : 'missing',
+          standalone: true,
+        });
+      }
+    }
     const installedAnnotated = installed.map((item) => {
       const b = boundSummary.get(item.id);
       return {
@@ -499,6 +544,7 @@ function createPanelServer(options = {}) {
         bound: Boolean(b),
         auxBound: Boolean(b?.aux),
         catalogBound: Boolean(b?.catalog),
+        standalone: Boolean(b?.standalone),
         boundClients: b ? [...b.clients] : [],
       };
     });
@@ -509,6 +555,7 @@ function createPanelServer(options = {}) {
         id, displayName, installed: providers.has(id),
         version: installedById.get(id)?.version || null,
         releaseDate: installedById.get(id)?.releaseDate || null,
+        authKind: installedById.get(id)?.authKind || (noAuthProviders.has(id) ? 'none' : 'cookie'),
         virtualHostDomains: installedById.get(id)?.virtualHostDomains || [],
         virtualHostOnly: Boolean(installedById.get(id)?.virtualHostOnly),
       })),

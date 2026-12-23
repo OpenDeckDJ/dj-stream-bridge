@@ -12,6 +12,7 @@ const {createLoginFlowCoordinator} = require('./accounts/login-flows');
 const {createCatalogCache} = require('./catalog/cache');
 const {createCatalogWriter} = require('./catalog/write');
 const {createAudioSettingsStore} = require('./catalog/audio-settings');
+const {createStandalonePluginsStore} = require('./standalone-plugins');
 
 const closeServer = (server) => (typeof server?.close === 'function' ? new Promise((r) => { server.close(r); server.closeAllConnections?.(); }) : Promise.resolve());
 
@@ -27,7 +28,7 @@ async function ensureCatalogApi(base) {
   catch (e) { throw new Error('曲库 API 不可达：' + base + '（' + (e.cause?.code || e.name || '连接失败') + '）。已中止启动，未开始监听。'); }
 }
 
-function createPluginLoader({dir, catalogBase, transport, pluginOptions, services, plugins = {current: new Map()}, allowEmpty = false} = {}) {
+function createPluginLoader({dir, catalogBase, transport, pluginOptions, services, plugins = {current: new Map()}, allowEmpty = false, hasStandalone = null} = {}) {
   const adopted = new Set(), managed = new Map();
   let anonymous = null;
   const apiFor = (name) => (typeof transport === 'function' ? transport(name) : transport || (anonymous ||= createTransport({base: catalogBase})));
@@ -49,9 +50,16 @@ function createPluginLoader({dir, catalogBase, transport, pluginOptions, service
     return {entry: {name, provider, chartId: loaded.chartPlaylistId, localApi: loaded.localApi === true}, resource};
   }
 
-  async function reloadPlugin(name) {
-    if (!plugins.current.has(name)) return false;
-    const p = openPlugin(name, null, {fresh: true});
+  async function ensureLoaded(name, {fresh = false} = {}) {
+    if (!fresh && plugins.current.has(name)) {
+      const entry = plugins.current.get(name);
+      if (typeof services?.adoptProvider === 'function' && !adopted.has(name)) {
+        services.adoptProvider(name, entry.provider);
+        adopted.add(name);
+      }
+      return true;
+    }
+    const p = openPlugin(name, null, {fresh});
     const prevResource = managed.get(name);
     const next = new Map(plugins.current);
     next.set(name, p.entry);
@@ -61,9 +69,14 @@ function createPluginLoader({dir, catalogBase, transport, pluginOptions, service
       services.adoptProvider(name, p.entry.provider);
       adopted.add(name);
     }
-    services?.catalogCache?.invalidateProvider?.(name, {reason: 'plugin_updated'});
+    if (fresh) services?.catalogCache?.invalidateProvider?.(name, {reason: 'plugin_updated'});
     try { await prevResource?.close?.(); } catch {}
     return true;
+  }
+
+  async function reloadPlugin(name) {
+    if (!plugins.current.has(name)) return false;
+    return ensureLoaded(name, {fresh: true});
   }
 
   async function prepare({rows, paths, phase, track}) {
@@ -98,7 +111,8 @@ function createPluginLoader({dir, catalogBase, transport, pluginOptions, service
       if (phase === 'start' && requested > 0 && bound === 0) continue;
       accepted.push(row.executable !== undefined ? {client: row.client, executable: row.executable, slots} : {client: row.client, slots});
     }
-    if (phase === 'start' && !allowEmpty && !accepted.some((r) => Object.values(r.slots).some((n) => n !== null))) {
+    if (phase === 'start' && !allowEmpty && !accepted.some((r) => Object.values(r.slots).some((n) => n !== null))
+      && !(typeof hasStandalone === 'function' && hasStandalone(installed))) {
       throw new Error('没有可用的绑定，曲库路由未启动');
     }
     if (probe) await ensureCatalogApi(catalogBase);
@@ -146,7 +160,7 @@ function createPluginLoader({dir, catalogBase, transport, pluginOptions, service
     }
   }
 
-  return {plugins, prepare, closePlugins, materialize, reloadPlugin};
+  return {plugins, prepare, closePlugins, materialize, reloadPlugin, ensureLoaded};
 }
 
 async function startPluginHost({
@@ -155,13 +169,20 @@ async function startPluginHost({
 } = {}) {
   const stateRoot = path.resolve(root || process.env.BRIDGE_STATE_DIR || path.join(__dirname, '..'));
   const dir = path.join(stateRoot, 'plugins'), file = path.join(stateRoot, 'bindings.json');
-  const loader = createPluginLoader({dir, catalogBase, transport, pluginOptions, services, plugins: pluginsOption || {current: new Map()}, allowEmpty});
+  const standalone = services?.standalonePlugins
+    || createStandalonePluginsStore(path.join(stateRoot, 'shared', 'standalone-plugins.json'));
+  const loader = createPluginLoader({
+    dir, catalogBase, transport, pluginOptions, services,
+    plugins: pluginsOption || {current: new Map()}, allowEmpty,
+    hasStandalone: (installed) => standalone.list().some((n) => installed.has(n)),
+  });
 
   if (!bindings && !allowEmpty) {
     const names = installedNames(dir);
     if (!names.size) { console.log('未安装插件。请将可信的本地插件放入 ' + dir); return; }
     const rows = fs.existsSync(file) ? readBindings(file) : [];
-    if (!rows.some((r) => Object.values(r.slots).some((n) => n !== null))) {
+    if (!rows.some((r) => Object.values(r.slots).some((n) => n !== null))
+      && !standalone.list().some((n) => names.has(n))) {
       console.log('已安装 ' + [...names].join('、') + '，尚未绑定插槽。请配置 bindings.json。');
       return;
     }
@@ -212,6 +233,10 @@ async function startPluginHost({
   try {
     if (ownsStore || store.current().revision === 0) await store.reload();
     if (!ownsStore) await loader.materialize(store.current());
+    for (const name of standalone.list()) {
+      try { await loader.ensureLoaded(name); }
+      catch (e) { console.error('独立插件 ' + name + ' 启动失败 [' + (e.code || 'PLUGIN_INVALID') + ']：' + e.message); }
+    }
     server = await listenCatalogRouter(new Map(), (client) => {
       const h = slotHandler(
         client, null, loader.plugins, path.join(stateRoot, '.state', client, 'idmap.json'),
@@ -223,7 +248,7 @@ async function startPluginHost({
     store.watch();
   } catch (e) { await close(); throw e; }
   if (!quiet) console.log('曲库路由 http://127.0.0.1:' + server.address().port + '/v1/slots');
-  return {server, services, bindings: store, close, reloadPlugin: loader.reloadPlugin};
+  return {server, services, bindings: store, close, reloadPlugin: loader.reloadPlugin, ensurePlugin: loader.ensureLoaded};
 }
 
 module.exports = {startPluginHost, createPluginLoader};

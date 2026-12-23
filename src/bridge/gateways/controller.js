@@ -86,7 +86,7 @@ function createGatewayController({root, stateDir, sharedDir, cliPath, host, serv
       activeDomains,
       needsRefresh,
       needsGateway: domains.length > 0,
-      reason: !domains.length ? '请先在首页选择 DJ 软件并连接曲库。' : null,
+      reason: !domains.length ? '请先在首页选择 DJ 软件并连接曲库，或启用自定义虚拟主机插件。' : null,
     };
   }
 

@@ -180,12 +180,19 @@ const button = (label, onclick, cls = '', symbol) => el('button', {type: 'button
 const more = (label, children, open = false) => el('details', {open}, [el('summary', {}, [label]), ...children]);
 const post = (path, body = {}) => api('/panel/v1/' + path, {method: 'POST', body});
 const activeSlots = (client) => client.slots.filter((slot) => slot.providerId);
+const allVHostBindings = () => (Array.isArray(state.data?.virtualHostBindings) ? state.data.virtualHostBindings : []);
+const clientVHostBindings = (client) => (client ? allVHostBindings().filter((b) => b.client === client.client) : []);
+const standaloneVHostBindings = () => allVHostBindings().filter((b) => !b.client);
+const hasAnyConfigured = () => state.clients.some((c) => activeSlots(c).length || clientVHostBindings(c).length)
+  || standaloneVHostBindings().length > 0;
 const currentClient = () => state.clients.find((c) => c.client === state.focus);
-const providerName = (id) => state.data.providerOptions.find((p) => p.id === id)?.displayName || id;
+const providerOption = (id) => state.data?.providerOptions?.find((p) => p.id === id);
+const providerName = (id) => providerOption(id)?.displayName || id;
+const isNoAuth = (id) => providerOption(id)?.authKind === 'none';
 const accountFor = (id) => state.accounts.find((account) => account.providerId === id);
 const profileName = (profile) => profile.label || profile.nick || '默认账号';
-const clientName = (id) => state.clients.find((c) => c.client === id)?.displayName || id;
-const isNative = (client) => client.client === 'virtualdj';
+const clientName = (id) => (!id ? '独立虚拟主机模式' : (state.clients.find((c) => c.client === id)?.displayName || id));
+const isNative = (client) => Boolean(client && client.client === 'virtualdj');
 const gatewayOn = () => state.gateway.running && state.gateway.managedByPanel && state.gateway.hostsManaged;
 function pluginVersionLabel(p) {
   if (p?.version && p?.releaseDate) return 'v' + p.version + ' · ' + p.releaseDate;
@@ -498,9 +505,10 @@ async function sync({scan = false, start = false, retry = false} = {}) {
   state.clients = data.clients.map((c) => {
     const found = state.scan.clients.find((item) => item.clientId === c.client);
     return {...c, ...found, detected: Boolean(found), displayName: found?.displayName || c.displayName || c.client};
-  }).filter((c) => c.detected || activeSlots(c).length);
+  }).filter((c) => c.detected || activeSlots(c).length || clientVHostBindings(c).length);
   state.clients.sort((a, b) => Number(b.running || false) - Number(a.running || false)
-    || Number(b.detected) - Number(a.detected) || activeSlots(b).length - activeSlots(a).length);
+    || Number(b.detected) - Number(a.detected)
+    || (activeSlots(b).length + clientVHostBindings(b).length) - (activeSlots(a).length + clientVHostBindings(a).length));
   if (!currentClient()) state.focus = state.clients[0]?.client;
   if (scan) state.checkedAt = new Date();
 }
@@ -530,7 +538,7 @@ function paint(move = false) {
   const editing = state.tab === 'edit';
   document.body.classList.toggle('guiding', wizard);
   nav.replaceChildren(...(wizard
-    ? [button(state.clients.some((c) => activeSlots(c).length) ? '返回首页' : '稍后设置', () => go('home'), 'quiet')]
+    ? [button(hasAnyConfigured() ? '返回首页' : '稍后设置', () => go('home'), 'quiet')]
     : tabs.map(([id, label]) => {
       const item = button(label, () => go(id), '', id);
       if (id === (editing ? 'home' : state.tab)) item.setAttribute('aria-current', 'page');
@@ -579,13 +587,126 @@ function missingApps() {
     muted(state.platform === 'win32'
       ? '请确认 DJ 软件装在 Program Files 文件夹里。打开一次 DJ 软件，再点「重新扫描」。'
       : '请把 DJ 软件放进「应用程序」文件夹。打开一次 DJ 软件，再点「重新扫描」。'),
-    button('重新扫描', scanAgain, 'primary', 'rescan'),
+    actions(button('重新扫描', scanAgain, 'primary', 'rescan')),
+    more('仅使用自定义代理插件（无需 DJ 软件）', [
+      muted('如果你只需要通过自定义虚拟主机插件接管特定域名，可以直接在下方拖入 .js 插件，确认后将进入独立代理模式。'),
+      pluginManager(),
+    ]),
+  ]);
+}
+
+function vhostRouteRows(list) {
+  return list.map((item) => {
+    const domains = Array.isArray(item.domains) && item.domains.length ? item.domains.join('、') : '未声明域名';
+    const note = item.status === 'missing' ? '缺少插件' : domains;
+    return el('div', {class: 'route'}, [
+      el('span', {class: 'source'}, ['虚拟主机']), icon('arrow'),
+      el('strong', {}, [item.displayName || providerName(item.providerId)]),
+      el('small', {class: item.status === 'missing' ? 'warn' : 'muted'}, [note]),
+    ]);
+  });
+}
+
+function standaloneTask(list) {
+  if (state.scan.catalogRunning === false) return {
+    kind: 'rescan', label: '服务未启动', heading: '本机服务未启动',
+    text: '请重启串流桥。如果同时开了多个串流桥，请先全部退出。仍有问题时，点右上角的「导出日志到桌面」。', cta: '重新检查',
+  };
+  const missing = list.filter((item) => item.status === 'missing');
+  if (missing.length) return {
+    kind: 'missing', label: '缺少插件',
+    heading: '找不到 ' + missing.map((item) => item.displayName || providerName(item.providerId)).join('、') + ' 的插件文件',
+    text: '请重新拖入插件，或在「设置与帮助 → 曲库插件」中停用该绑定。', cta: '重新添加插件',
+  };
+  if (!state.gateway.supported || !state.gateway.needsGateway) return {
+    kind: 'unsupported', label: '未声明域名', heading: '插件尚未声明需要接管的虚拟主机域名',
+    text: '请在插件中导出 virtualHosts 域名映射，或前往「设置与帮助」查看插件状态。', cta: '查看设置',
+  };
+  if (!state.plan.certTrusted) return {
+    kind: 'cert', label: '需要授权', heading: '安装并信任本机根证书',
+    text: '让系统信任本机 443 网关的 HTTPS 连接，才能由自定义插件接管目标域名。系统可能会要求管理员授权，以后可随时移除证书。',
+    cta: '安装并验证证书',
+  };
+  if (state.gateway.external) return {
+    kind: 'rescan', label: '端口被占用', heading: '另一个程序正在使用端口 ' + state.gateway.port,
+    text: '请先关闭占用端口的程序，再重新检查连接。', cta: '重新检查',
+  };
+  if (!gatewayOn() || state.refreshNeeded || state.gateway.needsRefresh) {
+    const refresh = state.refreshNeeded || state.gateway.needsRefresh;
+    return {
+      kind: state.startError ? 'retry' : 'start',
+      label: state.startError ? '连接失败' : refresh ? '需要刷新' : '等待启动',
+      heading: state.startError ? '网关启动失败' : refresh ? '域名列表已变更，请刷新连接' : '启动自定义插件网关',
+      text: state.startError || '串流桥会临时修改目标域名在本机的 hosts 记录，并监听 443 端口。停止网关或退出串流桥后，hosts 会恢复原状。',
+      cta: state.startError ? '重新连接' : refresh ? '刷新连接' : '启动网关',
+    };
+  }
+  return {
+    kind: 'ready', label: '生效中',
+    heading: '自定义虚拟主机插件已生效',
+    text: '目标域名的本机流量已接入自定义插件处理，保持串流桥在后台运行即可持续生效。',
+  };
+}
+
+function renderStandaloneCard(list, {wizard = false} = {}) {
+  const task = standaloneTask(list);
+  const ready = task.kind === 'ready';
+  let ctaNode = null;
+  if (task.kind === 'cert') {
+    ctaNode = action(task.cta, installCertificate, 'primary', 'check', '正在验证证书，请留意系统授权提示…');
+  } else if (task.kind === 'start') {
+    const startBtn = action(task.cta, startManually, 'primary', 'play',
+      state.helper?.ready ? '正在通过免密助手启动网关…' : '正在启动网关，请留意系统授权提示…');
+    ctaNode = state.helper?.supported && state.helper?.available && !state.helper?.ready
+      ? actions(action('安装免密助手（以后免密）', installMacHelper, 'quiet', 'settings', '正在安装 macOS 免密助手，请留意系统授权提示…'), startBtn)
+      : actions(startBtn);
+  } else if (task.kind === 'retry') {
+    ctaNode = actions(retryButton());
+  } else if (task.kind === 'rescan') {
+    ctaNode = actions(button(task.cta, scanAgain, 'primary', 'rescan'));
+  } else if (task.kind === 'unsupported') {
+    ctaNode = actions(button(task.cta, () => go('settings'), 'primary', 'settings'));
+  }
+  const domains = [...new Set(list.flatMap((item) => item.domains || []))];
+  return el('section', {class: 'card focus-card', 'aria-label': '自定义插件独立网关'}, [
+    el('div', {class: 'card-head'}, [
+      el('div', {class: 'app-name'}, [
+        el('span', {class: 'mark', 'aria-hidden': 'true'}, [icon('settings')]),
+        el('div', {}, [
+          el('h3', {}, ['自定义插件网关（独立模式）']),
+          muted('无需 DJ 软件即可通过 443 网关运行自定义虚拟主机插件'),
+        ]),
+      ]),
+      pill(ready ? 'pass' : 'warn', task.label),
+    ]),
+    el('div', {class: 'routes'}, vhostRouteRows(list)),
+    el('div', {class: 'next ' + (ready ? 'ready' : '')}, [
+      el('h3', {}, [icon(ready ? 'play' : 'info'), task.heading]),
+      ready
+        ? el('div', {class: 'quick-guide'}, [
+          el('strong', {}, [domains.length ? '当前接管域名：' + domains.join('、') : '443 网关运行中']),
+          muted(backgroundTip),
+        ])
+        : muted(task.text),
+      task.kind === 'missing' ? pluginManager() : null,
+      ctaNode,
+    ]),
+    more('添加或更新插件', [pluginManager()]),
+    el('div', {class: 'card-foot'}, [
+      button('扫描 DJ 软件', scanAgain, 'quiet', 'rescan'),
+      wizard && ready
+        ? button('进入首页', () => go('home'), 'primary', 'check')
+        : button('管理插件与网关', () => go('settings'), 'quiet', 'settings'),
+    ]),
   ]);
 }
 
 
 function nextTask(client) {
   const slots = activeSlots(client);
+  const vhosts = clientVHostBindings(client);
+  const hasVHost = vhosts.length > 0;
+  const needsGw = !isNative(client) || hasVHost;
   if (!client.detected) return {
     kind: 'rescan', label: '未检测到软件', heading: '找不到 ' + client.displayName,
     text: '曲库设置已保留。请确认软件还在原来的位置，再点「重新扫描」。', cta: '重新扫描',
@@ -594,21 +715,21 @@ function nextTask(client) {
     kind: 'rescan', label: '服务未启动', heading: '曲库服务未启动',
     text: '请重启串流桥。如果同时开了多个串流桥，请先全部退出。仍有问题时，点右上角的「导出日志到桌面」。', cta: '重新检查',
   };
-  if (!slots.length) return {
+  if (!slots.length && !hasVHost) return {
     kind: 'library', label: '未连接曲库', heading: '为 ' + client.displayName + ' 选择曲库',
     text: isNative(client) && ['installed', 'protected'].includes(state.plan.pluginState)
       ? '已找到 DJMusicBridge 插件。选好曲库并登录后，就可以在 VirtualDJ 里搜歌了。'
-      : '先选一个常用的音乐平台。以后可以换平台，也可以再加一个曲库。', cta: '选择曲库',
+      : '先选一个常用的音乐平台，或拖入自定义插件。以后可以随时更换或追加。', cta: '选择曲库',
   };
-  const missing = slots.filter((s) => s.status === 'missing');
+  const missing = [...slots.filter((s) => s.status === 'missing'), ...vhosts.filter((v) => v.status === 'missing')];
   if (missing.length) return {
-    kind: 'missing', label: '缺少曲库插件',
-    heading: '找不到 ' + missing.map((s) => providerName(s.providerId)).join('、') + ' 的曲库插件',
-    text: '曲库设置已保留。请重新添加插件，或换一个曲库。', cta: '添加曲库插件',
+    kind: 'missing', label: '缺少插件',
+    heading: '找不到 ' + missing.map((s) => providerName(s.providerId)).join('、') + ' 的插件',
+    text: '原有设置已保留。请重新添加插件，或在设置中停用绑定。', cta: '添加插件',
   };
-  if (slots.some((s) => s.status === 'inactive')) return {
-    kind: 'reload', label: '曲库未加载', heading: '已找到曲库插件',
-    text: '重新加载曲库后，就可以继续使用原来的账号和设置。', cta: '重新加载曲库',
+  if (slots.some((s) => s.status === 'inactive') || vhosts.some((v) => v.status === 'inactive')) return {
+    kind: 'reload', label: '插件未加载', heading: '已找到插件文件',
+    text: '重新加载后，就可以继续使用原来的设置。', cta: '重新加载',
   };
   for (const slot of slots) {
     const name = providerName(slot.providerId);
@@ -621,40 +742,53 @@ function nextTask(client) {
       text: '请换一个已登录的账号，或选择「跟随当前账号」。', cta: '更换账号',
     };
   }
-  if (isNative(client)) {
-    if (!['installed', 'protected'].includes(state.plan.pluginState)) return {
+  if (isNative(client) && slots.length > 0 && !['installed', 'protected'].includes(state.plan.pluginState)) {
+    return {
       kind: 'plugin', label: '需要安装插件', heading: '安装 VirtualDJ 插件',
       text: '安装后，请' + (client.running ? '重启' : '打开') + ' VirtualDJ，在左侧的「网络曲库」里选择 DJMusicBridge。',
       cta: '安装 VirtualDJ 插件',
     };
-  } else if (!state.gateway.supported || !state.gateway.needsGateway) {
+  }
+  if (needsGw) {
+    if (!state.gateway.supported || !state.gateway.needsGateway) {
+      return {
+        kind: 'unsupported', label: '入口不可用', heading: '当前版本不支持这个曲库入口',
+        text: '设置已保存。请到「设置与帮助 → 自检与日志」里点「开始自检」。', cta: '查看设置',
+      };
+    }
+    if (!state.plan.certTrusted) {
+      return {
+        kind: 'cert', label: '需要授权', heading: slots.length ? '允许 ' + client.displayName + ' 连接本机曲库' : '安装并信任本机根证书',
+        text: '使用这个入口需要在本机安装并信任串流桥的根证书。系统可能会要求管理员授权。以后可以在「设置与帮助 → 异常重置与卸载」中移除证书。',
+        cta: '安装并验证证书',
+      };
+    }
+    if (state.gateway.external) {
+      return {
+        kind: 'rescan', label: '端口被占用', heading: '另一个程序正在使用端口 ' + state.gateway.port,
+        text: '请先关闭占用端口的程序，再重新检查连接。', cta: '重新检查',
+      };
+    }
+    if (!gatewayOn() || state.refreshNeeded || state.gateway.needsRefresh) {
+      const refresh = state.refreshNeeded || state.gateway.needsRefresh;
+      return {
+        kind: state.startError ? 'retry' : 'start',
+        label: state.startError ? '连接失败' : refresh ? '需要刷新' : '等待连接',
+        heading: state.startError ? '网关连接失败' : refresh ? '配置已更改，请刷新连接' : (slots.length ? '连接在线曲库' : '启动自定义插件网关'),
+        text: state.startError || '串流桥会临时修改本机的 hosts 文件，并监听 443 端口。停止网关或退出串流桥后，hosts 会恢复原状。',
+        cta: state.startError ? '重新连接' : refresh ? '刷新连接' : (slots.length ? '连接曲库' : '启动网关'),
+      };
+    }
+  }
+  const protectedPlugin = isNative(client) && slots.length > 0 && state.plan.pluginState === 'protected';
+  const pending = slots.find((slot) => slotProfiles(slot).some((p) => p.status === 'unknown'));
+  if (!slots.length && hasVHost) {
     return {
-      kind: 'unsupported', label: '入口不可用', heading: '当前版本不支持这个曲库入口',
-      text: '曲库设置已保存。请到「设置与帮助 → 自检与日志」里点「开始自检」。', cta: '查看设置',
-    };
-  } else if (!state.plan.certTrusted) {
-    return {
-      kind: 'cert', label: '需要授权', heading: '允许 ' + client.displayName + ' 连接本机曲库',
-      text: '使用这个入口需要在本机安装并信任串流桥的根证书。系统可能会要求管理员授权。以后可以在「设置与帮助 → 还原与卸载」中移除证书。',
-      cta: '安装并验证证书',
-    };
-  } else if (state.gateway.external) {
-    return {
-      kind: 'rescan', label: '端口被占用', heading: '另一个程序正在使用端口 ' + state.gateway.port,
-      text: '请先关闭占用端口的程序，再重新检查连接。', cta: '重新检查',
-    };
-  } else if (!gatewayOn() || state.refreshNeeded || state.gateway.needsRefresh) {
-    const refresh = state.refreshNeeded || state.gateway.needsRefresh;
-    return {
-      kind: state.startError ? 'retry' : 'start',
-      label: state.startError ? '连接失败' : refresh ? '需要刷新' : '等待连接',
-      heading: state.startError ? '曲库连接失败' : refresh ? '曲库已更改，请刷新连接' : '连接在线曲库',
-      text: state.startError || '串流桥会临时修改本机的 hosts 文件，并监听 443 端口。停止网关或退出串流桥后，hosts 会恢复原状。',
-      cta: state.startError ? '重新连接' : refresh ? '刷新连接' : '连接曲库',
+      kind: 'ready', label: '生效中', protectedPlugin: false, pending: null,
+      heading: '自定义虚拟主机插件已生效',
+      text: '自定义插件已接入本机 443 网关，保持串流桥在后台运行即可持续生效。',
     };
   }
-  const protectedPlugin = isNative(client) && state.plan.pluginState === 'protected';
-  const pending = slots.find((slot) => slotProfiles(slot).some((p) => p.status === 'unknown'));
   return {
     kind: 'ready', label: pending ? '账号待验证' : protectedPlugin ? '请检查插件' : '生效中',
     protectedPlugin, pending,
@@ -664,18 +798,22 @@ function nextTask(client) {
 }
 
 function slotProfiles(slot) {
+  const account = accountFor(slot.providerId);
+  if (!account) return [];
   const {libraryProfileIds, playbackProfileId} = slot.accountConfig;
-  return accountFor(slot.providerId).profiles.filter((p) => p.id === playbackProfileId ||
+  return account.profiles.filter((p) => p.id === playbackProfileId ||
     (libraryProfileIds.length ? libraryProfileIds.includes(p.id) : p.active));
 }
 
 function slotSummary(slot) {
-  const account = accountFor(slot.providerId);
-  const {libraryProfileIds, playbackProfileId} = slot.accountConfig;
   if (slot.status === 'missing') return '缺少插件';
   if (slot.status === 'inactive') return '未加载';
   if (slot.status === 'login') return '未登录';
   if (slot.status === 'profile') return '指定账号已失效';
+  if (isNoAuth(slot.providerId)) return '免登录';
+  const account = accountFor(slot.providerId);
+  if (!account) return '已就绪';
+  const {libraryProfileIds, playbackProfileId} = slot.accountConfig;
   const profiles = account.profiles;
   const names = libraryProfileIds.length
     ? profiles.filter((p) => libraryProfileIds.includes(p.id)) : profiles.filter((p) => p.active);
@@ -683,20 +821,30 @@ function slotSummary(slot) {
   const labels = [names.map(profileName).join('、') || '已登录'];
   if (play) labels.push('播放账号 ' + profileName(play));
   if (play?.status === 'unknown' || names.some((p) => p.status === 'unknown')) labels.push('待验证');
-  return labels.join(' · ');
+  return labels.join(' / ');
 }
 
 function connections(client) {
-  return el('div', {class: 'routes'}, activeSlots(client).map((slot) =>
+  const rows = activeSlots(client).map((slot) =>
     el('div', {class: 'route'}, [
       el('span', {class: 'source'}, [slot.label]), icon('arrow'),
       el('strong', {}, [providerName(slot.providerId)]),
       el('small', {class: slot.status === 'ready' ? 'muted' : 'warn'}, [slotSummary(slot)]),
-    ])));
+    ]));
+  rows.push(...vhostRouteRows(clientVHostBindings(client)));
+  return el('div', {class: 'routes'}, rows);
 }
 
 function instructions(client) {
   const slots = activeSlots(client);
+  const vhosts = clientVHostBindings(client);
+  if (!slots.length && vhosts.length) {
+    const domains = [...new Set(vhosts.flatMap((v) => v.domains || []))];
+    return el('ol', {class: 'instructions'}, [
+      el('li', {}, [el('strong', {}, ['保持串流桥在后台运行']), muted('当前通过本机 443 网关接管：' + (domains.join('、') || '自定义虚拟主机') + '。')]),
+      el('li', {}, [el('strong', {}, ['如需管理或停用']), muted('前往「设置与帮助 → 曲库插件」可随时更新、停用或新增自定义插件。')]),
+    ]);
+  }
   const native = isNative(client);
   const names = slots.map((s) => '「' + s.label + '」').join('或');
   const lines = native ? [
@@ -713,6 +861,15 @@ function instructions(client) {
 }
 
 function quickGuide(client) {
+  const slots = activeSlots(client);
+  const vhosts = clientVHostBindings(client);
+  if (!slots.length && vhosts.length) {
+    const domains = [...new Set(vhosts.flatMap((v) => v.domains || []))];
+    return [
+      el('strong', {}, ['自定义虚拟主机：' + (domains.join('、') || '已接入 443 网关')]),
+      muted(backgroundTip),
+    ];
+  }
   if (isNative(client)) return [
     el('strong', {}, ['网络曲库 → DJMusicBridge']),
     muted('即使显示「0 Songs」，也可以在歌曲列表右上角输入歌名或歌手名。'),
@@ -721,7 +878,7 @@ function quickGuide(client) {
     ? ' 如果 rekordbox 是在绑定曲库或刷新连接前就已经打开的，请先重启一次 rekordbox 再点登录。'
     : '';
   return [
-    el('strong', {}, [activeSlots(client).map((s) => s.label).join(' 或 ') + ' → 登录']),
+    el('strong', {}, [slots.map((s) => s.label).join(' 或 ') + ' → 登录']),
     muted('第一次使用时，请在 DJ 软件里点「登录」。如果已经登录，可以直接搜歌。' + rbRestart),
   ];
 }
@@ -773,9 +930,13 @@ function buildSlotEditRow(draft, {native, onChange}) {
     const {libraryProfileIds, playbackProfileId} = draft.config;
     options.replaceChildren();
     if (!draft.providerId) return;
+    if (isNoAuth(draft.providerId)) {
+      options.append(el('small', {class: 'pass'}, ['免登录插件，无需配置账号']));
+      return;
+    }
     const current = account?.profiles.find((p) => p.active);
     const custom = libraryProfileIds.length || playbackProfileId;
-    const status = !account?.signedIn ? '未登录' : custom ? '已指定账号' : current ? '当前账号 · ' + profileName(current) : '已登录';
+    const status = !account?.signedIn ? '未登录' : custom ? '已指定账号' : current ? '当前账号：' + profileName(current) : '已登录';
     if (account?.signedIn || custom) {
       options.append(el('small', {class: 'muted'}, [status]));
       const details = accountOptions(slot, account, draft.config, () => {
@@ -855,14 +1016,19 @@ function renderInlineEditor(client) {
 
 function renderHome() {
   const client = currentClient();
+  const standalone = standaloneVHostBindings();
   const header = el('div', {class: 'page-head'}, [
-    title('我的 DJ 软件'),
-    client ? actions(el('small', {class: 'muted'}, ['上次检查 ' + formatTime(state.checkedAt)]),
+    title(client ? '我的 DJ 软件' : standalone.length ? '自定义插件网关' : '我的 DJ 软件'),
+    (client || standalone.length) ? actions(el('small', {class: 'muted'}, ['上次检查 ' + formatTime(state.checkedAt)]),
       state.providers.length ? syncCatalogButton('quiet') : null,
       button('刷新状态', scanAgain, 'quiet', 'rescan')) : null,
   ]);
   const banner = upgradeBanner();
   if (!client) {
+    if (standalone.length) {
+      view.replaceChildren(...[banner, header, renderStandaloneCard(standalone)].filter(Boolean));
+      return;
+    }
     view.replaceChildren(...[banner, header, el('section', {class: 'card'}, [missingApps()])].filter(Boolean));
     return;
   }
@@ -889,10 +1055,17 @@ function renderHome() {
     ]);
   }));
   const task = nextTask(client);
-  const linked = activeSlots(client).length > 0;
+  const slots = activeSlots(client);
+  const vhosts = clientVHostBindings(client);
+  const linked = slots.length > 0 || vhosts.length > 0;
   const ready = task.kind === 'ready';
   const editingHere = state.editingClient === client.client;
   const inline = editingHere ? renderInlineEditor(client) : null;
+  const footButtons = [
+    state.accounts.length ? button('管理音乐账号', () => go('accounts'), 'quiet', 'accounts') : null,
+    vhosts.length ? button('管理自定义插件', () => go('settings'), 'quiet', 'settings') : null,
+    slots.length ? disconnectButton(client) : null,
+  ].filter(Boolean);
   const detail = el('section', {class: 'card focus-card', 'aria-label': client.displayName}, [
     el('div', {class: 'card-head'}, [
       el('div', {class: 'app-name'}, [
@@ -901,7 +1074,7 @@ function renderHome() {
         ]),
       ]),
       editingHere ? inline.headActions
-        : (linked || state.providers.length ? button('编辑曲库', () => {
+        : (slots.length || state.providers.length ? button('编辑曲库', () => {
           state.editingClient = client.client;
           state.dirty = false;
           paint();
@@ -909,19 +1082,17 @@ function renderHome() {
     ]),
     editingHere ? inline.body : (linked ? connections(client) : null),
     editingHere ? null : el('div', {class: 'next ' + (ready ? 'ready' : '')}, [
-      el('h3', {}, [icon(ready ? 'play' : 'info'), ready
-        ? (client.running ? '回到 ' : '打开 ') + client.displayName + ' 搜歌' : task.heading]),
+      el('h3', {}, [icon(ready ? 'play' : 'info'), ready ? task.heading : task.heading]),
       ready ? el('div', {class: 'quick-guide'}, quickGuide(client)) : muted(task.text),
       task.protectedPlugin ? muted(task.text) : null,
       task.pending ? actions(verifyButton(task.pending.providerId)) : null,
-      ready ? more('查看试播步骤', [instructions(client), muted(backgroundTip)])
+      ready ? more(slots.length ? '查看试播步骤' : '查看运行说明', [instructions(client), muted(backgroundTip)])
         : actions(homeAction(task)),
     ]),
-    linked && !editingHere ? el('div', {class: 'card-foot'}, [
-      button('管理音乐账号', () => go('accounts'), 'quiet', 'accounts'), disconnectButton(client),
-    ]) : null,
+    linked && !editingHere && footButtons.length ? el('div', {class: 'card-foot'}, footButtons) : null,
   ]);
-  view.replaceChildren(...[banner, header, el('div', {class: 'dashboard'}, [choices, detail])].filter(Boolean));
+  view.replaceChildren(...[banner, header, el('div', {class: 'dashboard'}, [choices, detail]),
+    standalone.length ? renderStandaloneCard(standalone) : null].filter(Boolean));
 }
 
 function progress(index) {
@@ -941,7 +1112,11 @@ function footer(left, right) {
 
 function chooseClient() {
   const available = state.clients.filter((c) => c.detected);
-  if (!available.length) return [missingApps()];
+  if (!available.length) {
+    const standalone = standaloneVHostBindings();
+    if (standalone.length) return [renderStandaloneCard(standalone, {wizard: true})];
+    return [missingApps()];
+  }
   const next = button('下一步', () => go('wizard', 1), 'primary', 'arrow');
   const options = available.map((client) => {
     const checked = client.client === state.focus;
@@ -1058,16 +1233,19 @@ function firstLibrary(client, drafts, update, editBoth) {
     update();
   }
   const cards = state.providers.map(({id, displayName}) => {
+    const noAuth = isNoAuth(id);
     const account = accountFor(id);
     const current = account?.profiles.find((p) => p.active);
-    const status = account?.signedIn ? (current ? profileName(current) + ' · ' : '') +
-      (current?.status === 'unknown' ? '待验证' : '已登录') : '未登录';
+    const status = noAuth
+      ? '免登录'
+      : account?.signedIn ? (current ? profileName(current) + ' / ' : '') +
+        (current?.status === 'unknown' ? '待验证' : '已登录') : '未登录';
     return el('label', {class: 'choice'}, [
       el('input', {type: 'radio', name: 'library', value: id, checked: id === selected,
         onchange: () => { selected = id; assign(); }}),
       el('span', {class: 'music-mark'}, [icon('music')]),
       el('span', {class: 'client-name'}, [
-        el('strong', {}, [displayName]), el('small', {class: account?.signedIn && current?.status !== 'unknown' ? 'pass' : 'muted'}, [status]),
+        el('strong', {}, [displayName]), el('small', {class: (noAuth || (account?.signedIn && current?.status !== 'unknown')) ? 'pass' : 'muted'}, [status]),
       ]),
     ]);
   });
@@ -1094,10 +1272,22 @@ function chooseLibraries(client) {
   const editing = state.tab === 'edit';
   const back = editing ? button('返回首页', () => go('home'), 'quiet', 'back')
     : button('上一步', () => go('wizard'), 'quiet', 'back');
-  if (!state.providers.length) return [
-    wizardTitle('添加曲库插件', '把音乐平台的 .js 插件拖到下方，就可以为 ' + client.displayName + ' 选择曲库。'),
-    pluginManager(), actions(back),
-  ];
+  if (!state.providers.length) {
+    const vhosts = clientVHostBindings(client);
+    const anyVHosts = vhosts.length ? vhosts : allVHostBindings();
+    if (anyVHosts.length) {
+      return [
+        wizardTitle('自定义插件已就绪', '已加载并绑定以下虚拟主机插件，无需额外曲库插件即可直接安装证书并启动 443 网关。'),
+        el('div', {class: 'routes'}, vhostRouteRows(anyVHosts)),
+        more('继续添加曲库或自定义插件', [pluginManager()]),
+        footer(back, button('继续连接网关', () => go('wizard', 2), 'primary', 'arrow')),
+      ];
+    }
+    return [
+      wizardTitle('添加曲库或自定义插件', '把音乐平台曲库插件或自定义虚拟主机 .js 插件拖到下方，确认加载后即可为 ' + client.displayName + ' 继续配置。'),
+      pluginManager(), actions(back),
+    ];
+  }
   const drafts = client.slots.map((slot) => ({
     slot, providerId: slot.providerId, config: structuredClone(slot.accountConfig),
   }));
@@ -1354,7 +1544,10 @@ function pluginManager() {
         await sync();
         state.dirty = false;
         paint();
-        notice('good', '找到 ' + state.providers.length + ' 个可用曲库。');
+        const total = state.data?.installedPlugins?.length || 0;
+        notice('good', total
+          ? '找到 ' + total + ' 个已安装插件（其中 ' + state.providers.length + ' 个曲库插件）。'
+          : '暂未检测到已安装的插件。');
       }, 'quiet', 'rescan'),
     ),
   ]);
@@ -2023,26 +2216,37 @@ function renderAccounts() {
 function audioOptions() {
   const cfg = state.audio;
   const quality = el('select', {'aria-label': '音质'}, [
-    el('option', {value: 'lossless'}, ['无损优先 · FLAC']),
-    el('option', {value: 'exhigh'}, ['极高 · 320 kbps']),
-    el('option', {value: 'standard'}, ['标准 · 128–192 kbps']),
+    el('option', {value: 'lossless'}, ['无损优先（FLAC）']),
+    el('option', {value: 'exhigh'}, ['极高（320 kbps）']),
+    el('option', {value: 'standard'}, ['低（128 kbps）']),
   ]);
   quality.value = cfg.quality;
-  const follow = el('input', {type: 'checkbox', checked: !cfg.ignoreClientQuality});
-  const allow = el('input', {type: 'checkbox', checked: cfg.allowLowBitrate});
+  const blockLow = el('input', {type: 'checkbox', checked: !cfg.allowLowBitrate});
+  const blockLowRow = el('label', {class: 'check'}, [blockLow, '拦截低音质音源（防止演出误播）']);
+  const blockLowHint = muted('仅放行无损、320 kbps MP3 及 256 kbps 以上 AAC；如曲目只有 128 / 192 kbps 版本将拒绝加载。日常练盘不想被拦可取消勾选。');
+  const syncBlockLowVisibility = () => {
+    const hide = quality.value === 'standard';
+    blockLowRow.hidden = hide;
+    blockLowHint.hidden = hide;
+  };
+  syncBlockLowVisibility();
   const save = action('保存', async () => {
     state.audio = await api('/panel/v1/audio', {method: 'PUT', body: {
-      quality: quality.value, ignoreClientQuality: !follow.checked, allowLowBitrate: allow.checked,
+      quality: quality.value, ignoreClientQuality: true, allowLowBitrate: !blockLow.checked,
     }});
     save.disabled = true;
     notice('good', '已保存。下一首歌将使用新的音质设置。');
   }, 'primary');
   save.disabled = true;
-  for (const input of [quality, follow, allow]) input.onchange = () => { save.disabled = false; };
+  quality.onchange = () => {
+    syncBlockLowVisibility();
+    save.disabled = false;
+  };
+  blockLow.onchange = () => { save.disabled = false; };
   return [
     el('label', {class: 'split'}, ['首选音质', quality]),
-    el('label', {class: 'check'}, [follow, '优先使用 DJ 软件里的音质设置']),
-    el('label', {class: 'check'}, [allow, '允许播放低于 320 kbps 的音源（包括 256 kbps AAC）']),
+    blockLowRow,
+    blockLowHint,
     actions(save),
   ];
 }
@@ -2129,7 +2333,7 @@ function gatewayOptions() {
         el('strong', {}, ['本机曲库服务（17650）']),
         pill(state.scan.catalogRunning ? 'pass' : 'warn', state.scan.catalogRunning ? '运行中' : '待检查'),
       ]),
-      muted('负责对接网易云 / QQ 音乐插件、拉取歌单与搜歌，直接供 VirtualDJ 原生插件连接，并向系统提供本机证书吊销校验。'),
+      muted('负责对接已安装的曲库与自定义插件、拉取歌单与搜歌，直接供 VirtualDJ 原生插件连接，并向系统提供本机证书吊销校验。'),
     ]),
     el('div', {class: 'service-item'}, [
       el('div', {class: 'split'}, [
@@ -2288,7 +2492,9 @@ function renderSettings() {
           bindAction,
         ]),
       ]),
-      boundNames ? el('small', {class: 'muted'}, ['绑定软件：' + boundNames]) : null,
+      boundNames
+        ? el('small', {class: 'muted'}, ['绑定软件：' + boundNames])
+        : (p.standalone ? el('small', {class: 'muted'}, ['运行模式：独立虚拟主机模式']) : null),
       vhosts.length ? el('div', {class: 'vhost-domains'}, ['虚拟主机：' + vhosts.join('、')]) : null,
     ]);
   });
@@ -2365,7 +2571,7 @@ async function main() {
     state.audio = await api('/panel/v1/audio');
     state.unavailable = await api('/panel/v1/unavailable').catch(() => ({mode: 'mark', autoMatch: false}));
     await sync({scan: true, start: true});
-    state.tab = state.clients.some((c) => activeSlots(c).length) ? 'home' : 'wizard';
+    state.tab = hasAnyConfigured() ? 'home' : 'wizard';
     paint(true);
     keepSplashForExit = true;
     await closeWelcomeSplash({minDurationMs: 1800});

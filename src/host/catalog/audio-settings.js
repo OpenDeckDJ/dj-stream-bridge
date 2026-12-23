@@ -65,12 +65,27 @@ function effectiveAllowLow(settings) {
   return s.allowLowBitrate || s.quality === 'standard' || process.env.BRIDGE_ALLOW_LOW_BITRATE === '1';
 }
 
+function isAacSource(source) {
+  const codec = String(source?.codec || '').toLowerCase();
+  const format = String(source?.format || '').toLowerCase();
+  const mime = String(source?.mimeType || '').toLowerCase();
+  return codec === 'aac'
+    || format === 'aac'
+    || (format === 'm4a' && (!codec || codec === 'aac'))
+    || mime === 'audio/aac'
+    || (mime === 'audio/mp4' && codec === 'aac');
+}
+
 function assertBitrate(source, {minBitrate, allowLow} = {}) {
-  const min = Number(minBitrate ?? process.env.BRIDGE_MIN_BITRATE ?? 320000);
+  const explicitMin = minBitrate ?? process.env.BRIDGE_MIN_BITRATE;
+  const aac = explicitMin == null && isAacSource(source);
+  // 256 kbps AAC 与 320 kbps MP3 听感同级；VBR 256k AAC 实测均码率常在 245-256 kbps，默认按 240 kbps 容差放行，拦截 192/128 kbps 低码率。
+  const min = explicitMin != null ? Number(explicitMin) : (aac ? 240000 : 320000);
+  const labelKbps = explicitMin != null ? Math.round(min / 1000) : (aac ? 256 : 320);
   const relaxed = allowLow ?? process.env.BRIDGE_ALLOW_LOW_BITRATE === '1';
   const bitrate = Number(source.bitrate || 0);
   if (relaxed || source.lossless || (bitrate > 0 && bitrate >= min)) return;
-  throw Object.assign(new Error('音源只有 ' + Math.round(bitrate / 1000) + ' kbps，低于 ' + Math.round(min / 1000)
+  throw Object.assign(new Error('音源只有 ' + Math.round(bitrate / 1000) + ' kbps，低于 ' + labelKbps
     + ' kbps 下限'), {status: 403, code: 'PLAYBACK_LOW_BITRATE'});
 }
 

@@ -9,7 +9,7 @@ const os = require('node:os');
 const nodePath = require('node:path');
 const {withAudioFile, inspectAudio, isLc} = require('../../host/catalog/audio-file');
 const {createEncoder} = require('./audio-source');
-const {inspectMp3} = require('../../host/catalog/mp3');
+const {inspectMp3, stripMp3TagsBuffer} = require('../../host/catalog/mp3');
 const {commitCatalogWrite, providerStatus} = require('../../host/catalog/write');
 const {createAudioSettingsStore} = require('../../host/catalog/audio-settings');
 const {createUnavailablePolicyStore, createUnavailableMatcher, applyUnavailablePolicy} = require('../../host/catalog/unavailable-policy');
@@ -470,16 +470,25 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     const direct = audio.format === 'mp3' && !hasTags;
     const temp = file + '.part';
     try {
+      let strippedAudio = null;
       if (!hit && !direct) {
         if (audio.format === 'mp3') {
-          if (encoderAvailable) await encode(audio, 'mp3-copy', temp);
-          else stripMp3TagsRaw(audio.file, temp);
+          // 优先纯 JS 原地剥离 ID3v2/ID3v1 并校验帧完整性，零重编码且免拉起 FFmpeg 子进程；仅异常帧再回退 mp3-copy。
+          const stripped = stripMp3TagsBuffer(fs.readFileSync(audio.file));
+          if (stripped) {
+            fs.writeFileSync(temp, stripped.buffer, {mode: 0o600});
+            strippedAudio = stripped.audio;
+          } else if (encoderAvailable) {
+            await encode(audio, 'mp3-copy', temp);
+          } else {
+            stripMp3TagsRaw(audio.file, temp);
+          }
         } else {
           await encode(audio, 'mp3', temp);
         }
       }
       const input = hit ? file : direct ? audio.file : temp;
-      const output = direct ? audio : await inspectAudio(input);
+      const output = direct ? audio : (strippedAudio || await inspectAudio(input));
       if (output.format !== 'mp3') {
         throw Object.assign(new Error('MP3 缓存格式无效'), {code: 'INCOMPLETE_AUDIO'});
       }
@@ -508,7 +517,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
 
   // 同一次装载依次经过 play、media、清单/流，客户端也可能跳过其中一步。
   // 再次从同一入口装载时重新取源，保留并发读取共享同一份媒体的行为。
-  async function prepareMedia(id, opts, kind, stage = 'playlist') {
+  async function prepareMedia(id, opts, kind, stage = 'playlist', prechecked = null) {
     const key = mediaKey(id, opts, kind);
     if (jobs.has(key)) {
       const result = await jobs.get(key);
@@ -551,12 +560,12 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     const job = (async () => {
       let result;
       try {
-        result = await withScSource(id, preferAac ? {...opts, preferAac: true} : opts, dir, prepare);
+        result = await withScSource(id, preferAac ? {...opts, preferAac: true} : opts, dir, prepare, prechecked);
       } catch (error) {
         if (!preferAac || !['PLAYBACK_LOW_BITRATE', 'UNSUPPORTED_TYPE'].includes(error.code)
           || !fs.existsSync(nodePath.join(dir, 'stream.m4s.json'))) throw error;
         // 常规音源也须通过本次授权、实测码率及内容匹配，才可复用旧转码。
-        result = await withScSource(id, opts, dir, prepare);
+        result = await withScSource(id, opts, dir, prepare, prechecked);
         record('cache_fallback', 'hit', {format: 'hls'});
       }
       if (scope !== gw.playbackCacheScope(opts.level, opts.allowLow)) {
@@ -616,7 +625,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       for (const kind of ['djay', 'hls', 'progressive']) published.delete(mediaKey(raw, opts, kind));
       record('source', 'failed', {code: 'PLAYBACK_UNAVAILABLE', httpStatus: 403});
     }
-    return withTrack ? {blocked, track: checked.track} : blocked;
+    return withTrack ? {blocked, track: checked.track, state: checked.state} : blocked;
   }
 
   // SoundCloud 协议最高输出 256k AAC (HLS fMP4) 或 320k MP3，无 FLAC 档位；
@@ -625,11 +634,13 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     const q = audioSettings.get().quality;
     return {authenticated: Boolean(gw.playbackAccount() || gw.accountUid()), level: q === 'lossless' ? 'exhigh' : q, allowLow: audioSettings.allowLow()};
   };
-  async function withScSource(raw, opts, dir, use) {
+  async function withScSource(raw, opts, dir, use, prechecked = null) {
     const policy = unavailablePolicy.get();
-    const checked = policy.autoMatch
-      ? await inspectTrackAvailability(catalog, raw, (fn) => gw.runWithPlaybackAccount(fn))
-      : {state: 'ok', track: null};
+    const checked = prechecked && prechecked.state
+      ? prechecked
+      : (policy.autoMatch
+        ? await inspectTrackAvailability(catalog, raw, (fn) => gw.runWithPlaybackAccount(fn))
+        : {state: 'ok', track: null});
     async function resolve(options, allowAutoMatch = false) {
       const started = Date.now();
       let source;
@@ -1002,7 +1013,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
         // 在 /play 内预先下载并落盘缓存（最多等待 8500ms），避免冷源 >4s 时客户端直接报 StatusCode=-1，且复用缓存消除重复下载。
         const opts = playbackOpts();
         const waitMs = Number(process.env.BRIDGE_RB_SC_PREWARM_MS || 8500);
-        const prep = prepareMedia(raw, opts, 'progressive', 'play');
+        const prep = prepareMedia(raw, opts, 'progressive', 'play', checked);
         prep.catch(() => {});
         try {
           let timer = null;
@@ -1023,7 +1034,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       }
       const opts = playbackOpts();
       try {
-        const prepared = isDjay ? await prepareMedia(raw, opts, 'djay', 'play') : null;
+        const prepared = isDjay ? await prepareMedia(raw, opts, 'djay', 'play', checked) : null;
         const hlsUrl = prefix + (prepared ? djayPath(prepared) : '/hls.m3u8');
         const progressive = prepared && prepared.mediaName !== 'stream.mp3' ? '' : streamUrl;
         const sessionId = crypto.randomUUID();
@@ -1041,7 +1052,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
             variant.format.mime_type = mp3 ? 'audio/mpeg' : 'audio/mp4';
             variant.preset = (mp3 ? 'mp3_' : 'aac_') + Math.round(prepared.bitrate / 1000) + 'k';
           }
-        } else prepareMedia(raw, opts, 'hls', 'play').catch(error => record('stream', 'failed', {error, format: 'hls'}));
+        } else prepareMedia(raw, opts, 'hls', 'play', checked).catch(error => record('stream', 'failed', {error, format: 'hls'}));
         return json(res, 200, {
           track: trackObj,
           media: {http: progressive, hls: hlsUrl, rtmp: '', http_hq: progressive, preview_mp3_128_url: progressive, hls_hq: hlsUrl, hls_sq: hlsUrl},

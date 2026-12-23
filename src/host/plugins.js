@@ -235,14 +235,20 @@ function loadPlugin(file, {slot = 1, fresh = false} = {}) {
   const createProvider = hasCreateProvider
     ? mod.createProvider
     : () => ({searchTracks: () => ({items: [], total: 0})});
-  const authKind = mod.authKind === 'session' ? 'session' : 'cookie';
+  const createAuth = typeof mod.createAuth === 'function' ? mod.createAuth : null;
+  const verifyCookie = typeof mod.verifyCookie === 'function' ? mod.verifyCookie : null;
+  const refreshCookie = typeof mod.refreshCookie === 'function' ? mod.refreshCookie : null;
+  const authKind = mod.authKind === 'none'
+    ? 'none'
+    : mod.authKind === 'session'
+      ? 'session'
+      : mod.authKind === 'cookie'
+        ? 'cookie'
+        : (mod.anonymousBrowse === true && !createAuth && !verifyCookie ? 'none' : 'cookie');
   const chartPlaylistId = typeof mod.chartPlaylistId === 'string' ? mod.chartPlaylistId : null;
   const curatedPlaylistIds = Array.isArray(mod.curatedPlaylistIds)
     ? [...new Set(mod.curatedPlaylistIds.map((id) => (typeof id === 'string' ? id.trim() : '')).filter(Boolean))].slice(0, 20)
     : [];
-  const createAuth = typeof mod.createAuth === 'function' ? mod.createAuth : null;
-  const verifyCookie = typeof mod.verifyCookie === 'function' ? mod.verifyCookie : null;
-  const refreshCookie = typeof mod.refreshCookie === 'function' ? mod.refreshCookie : null;
   const displayName = typeof mod.displayName === 'string' && mod.displayName.trim() ? mod.displayName.trim() : name;
   const version = sanitizeVersion(mod.version);
   const releaseDate = sanitizeReleaseDate(mod.releaseDate);
@@ -319,6 +325,17 @@ function parseStaticLoginMethods(source) {
   return [];
 }
 
+function detectStaticAuthKind(source, loginMethods = []) {
+  const explicit = extractStaticField(source, 'authKind', /^(?:none|session|cookie)$/);
+  if (explicit) return explicit;
+  if (/\banonymousBrowse\s*:\s*true\b/.test(source)
+    && !(Array.isArray(loginMethods) && loginMethods.length)
+    && !/\b(?:createAuth|verifyCookie)\b/.test(source)) {
+    return 'none';
+  }
+  return 'cookie';
+}
+
 function installedPluginsInDir(dir) {
   let files = [];
   try { files = fs.readdirSync(dir, {withFileTypes: true}); } catch { return []; }
@@ -342,11 +359,12 @@ function installedPluginsInDir(dir) {
     const version = sanitizeVersion(extractStaticField(src, 'version', /^v?[0-9A-Za-z._-]{1,24}$/));
     const releaseDate = sanitizeReleaseDate(extractStaticField(src, 'releaseDate', PLUGIN_DATE));
     const loginMethods = parseStaticLoginMethods(src);
+    const authKind = detectStaticAuthKind(src, loginMethods);
     const virtualHostDomains = extractStaticVirtualHosts(src);
     const virtualHostOnly = detectStaticVirtualHostOnly(src, virtualHostDomains);
     const exact = e.name === id + '.js';
     const candidate = {
-      id, displayName, version, releaseDate, loginMethods, virtualHostDomains, virtualHostOnly, file: full, fileName: e.name,
+      id, displayName, version, releaseDate, authKind, loginMethods, virtualHostDomains, virtualHostOnly, file: full, fileName: e.name,
       size: stat.size, updatedAt: new Date(stat.mtimeMs).toISOString(), mtimeMs: stat.mtimeMs, exact,
     };
     const prev = byId.get(id);
@@ -418,6 +436,7 @@ async function savePlugin(pluginsDir, validated, bytes) {
   const result = {
     id: validated.name, displayName: validated.displayName,
     version: validated.version || null, releaseDate: validated.releaseDate || null,
+    authKind: validated.authKind || 'cookie',
     virtualHostDomains: Array.isArray(validated.virtualHostDomains) ? [...validated.virtualHostDomains] : [],
     virtualHostOnly: Boolean(validated.virtualHostOnly),
     size: bytes.length, previousFileName: previous?.fileName || null,

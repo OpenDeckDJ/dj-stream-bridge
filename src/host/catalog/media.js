@@ -279,4 +279,80 @@ async function sendAudio(source, req, res, options = {}) {
   }
 }
 
-module.exports = {sendAudio, serveLocalFile, byteRange, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS};
+async function serveLiveStream(req, res, live, onError) {
+  const fail = (err) => {
+    if (typeof onError === 'function') return onError(err);
+    throw err;
+  };
+  if (live.done) {
+    if (live.error) return fail(live.error);
+    if (live.readyFile) return serveLocalFile(req, res, live.readyFile, live.mimeType);
+  }
+  const chunks = live.chunks;
+  if (!chunks) {
+    if (live.readyFile) return serveLocalFile(req, res, live.readyFile, live.mimeType);
+    return fail(live.error || Object.assign(new Error('音源暂时不可用'), {status: 502}));
+  }
+  const range = byteRange(req.headers.range, live.expectedBytes);
+  if (!range) {
+    res.writeHead(416, {'Content-Range': 'bytes */' + live.expectedBytes, 'Cache-Control': 'no-store'});
+    return res.end();
+  }
+  const partial = req.headers.range !== undefined;
+  const headers = {
+    'Content-Type': live.mimeType, 'Accept-Ranges': 'bytes',
+    'Content-Length': range.end - range.start + 1, 'Cache-Control': 'no-store',
+  };
+  if (partial) headers['Content-Range'] = 'bytes ' + range.start + '-' + range.end + '/' + live.expectedBytes;
+  res.writeHead(partial ? 206 : 200, headers);
+  if (req.method === 'HEAD') return res.end();
+
+  live.activeReaders += 1;
+  try {
+    let pos = range.start;
+    const targetEnd = range.end + 1;
+    let chunkIdx = 0;
+    let chunkBase = 0;
+    while (pos < targetEnd) {
+      if (req.aborted || res.destroyed || res.closed) return;
+      if (live.error) { res.destroy(live.error); return; }
+      while (chunkIdx < chunks.length && pos < targetEnd) {
+        const buf = chunks[chunkIdx];
+        const chunkEnd = chunkBase + buf.length;
+        if (chunkEnd <= pos) { chunkBase = chunkEnd; chunkIdx += 1; continue; }
+        const sliceStart = Math.max(0, pos - chunkBase);
+        const sliceEnd = Math.min(buf.length, targetEnd - chunkBase);
+        const slice = (sliceStart === 0 && sliceEnd === buf.length) ? buf : buf.subarray(sliceStart, sliceEnd);
+        pos += slice.length;
+        if (sliceEnd === buf.length) { chunkBase = chunkEnd; chunkIdx += 1; }
+        if (!res.write(slice)) {
+          await new Promise((resolve) => {
+            if (res.destroyed || res.closed) return resolve();
+            const done = () => {
+              res.removeListener('drain', done);
+              res.removeListener('close', done);
+              res.removeListener('error', done);
+              resolve();
+            };
+            res.once('drain', done);
+            res.once('close', done);
+            res.once('error', done);
+          });
+          if (req.aborted || res.destroyed || res.closed) return;
+        }
+      }
+      if (pos >= targetEnd) break;
+      if (live.done) {
+        if (live.error || pos < targetEnd) { res.destroy(live.error || new Error('incomplete live stream')); return; }
+        break;
+      }
+      await live.waitForUpdate(res);
+    }
+    if (!res.destroyed && !res.writableEnded) res.end();
+  } finally {
+    live.activeReaders = Math.max(0, live.activeReaders - 1);
+    live.maybeReleaseBuffers();
+  }
+}
+
+module.exports = {sendAudio, serveLocalFile, serveLiveStream, byteRange, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS};

@@ -18,6 +18,7 @@ function createPlaybackTable({idleMs = IDLE_MS, now = Date.now} = {}) {
       if (!items.has(record.id) || record.activeReaders > 0) return;
       if (now() - record.lastAccessAt >= idleMs) {
         items.delete(record.id);
+        try { record.live?.abort?.(); } catch {}
         if (record.audioFile) fs.rmSync(record.audioFile, {force: true});
         return;
       }
@@ -26,7 +27,7 @@ function createPlaybackTable({idleMs = IDLE_MS, now = Date.now} = {}) {
     if (typeof record.timer.unref === 'function') record.timer.unref();
   }
 
-  function create({client, slot, bindingId, rawTrackId, source, audioFile, providerName = null, accountRevision = null}) {
+  function create({client, slot, bindingId, rawTrackId, source, audioFile, live = null, providerName = null, accountRevision = null}) {
     let id;
     do { id = randomBytes(18).toString('base64url'); }
     while (items.has(id));
@@ -40,6 +41,7 @@ function createPlaybackTable({idleMs = IDLE_MS, now = Date.now} = {}) {
       accountRevision,
       revoked: false,
       source,
+      live,
       createdAt: now(),
       lastAccessAt: now(),
       activeReaders: 0,
@@ -49,6 +51,15 @@ function createPlaybackTable({idleMs = IDLE_MS, now = Date.now} = {}) {
     if (audioFile) {
       record.audioFile = audioFile.replace(/\.part$/, '');
       fs.renameSync(audioFile, record.audioFile);
+    } else if (live) {
+      live.onCommit = (finalFile) => {
+        if (!items.has(id) || record.revoked) {
+          fs.rmSync(finalFile, {force: true});
+          return;
+        }
+        record.audioFile = finalFile;
+        record.live = null;
+      };
     }
     items.set(id, record);
     arm(record);
@@ -91,12 +102,14 @@ function createPlaybackTable({idleMs = IDLE_MS, now = Date.now} = {}) {
       if (accountRevision != null && record.accountRevision !== accountRevision) continue;
       if (issuedBefore != null && record.createdAt > issuedBefore) continue;
       record.revoked = true;
+      try { record.live?.abort?.(); } catch {}
     }
   }
 
   function close() {
     for (const record of items.values()) {
       if (record.timer) clearTimeout(record.timer);
+      try { record.live?.abort?.(); } catch {}
       if (record.audioFile) fs.rmSync(record.audioFile, {force: true});
     }
     items.clear();
