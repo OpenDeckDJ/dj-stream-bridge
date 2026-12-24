@@ -98,7 +98,7 @@ function collectWindowsPathCandidates(paths, requested = discoverable) {
       out.push(['rekordbox', cleaned]);
     } else if (requested.includes('serato') && /^serato\s*dj(?:\s*(?:pro|lite))?\.exe$/i.test(base)) {
       out.push(['serato', cleaned]);
-    } else if (requested.includes('djay') && /^djay(?:\s*pro)?\.exe$/i.test(base)) {
+    } else if (requested.includes('djay') && /^djay(?:app|\s*pro)?\.exe$/i.test(base)) {
       out.push(['djay', cleaned]);
     }
   }

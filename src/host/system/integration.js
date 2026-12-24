@@ -90,8 +90,9 @@ function resolveVirtualDjPluginDir({
   const personalShell = readReg('HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders', 'Personal');
   if (personalShell) pushBase(p.join(personalShell, 'VirtualDJ'));
 
-  // 3. Common OneDrive Documents locations when running under the real user profile.
+  // 3. Common VirtualDJ / OneDrive locations when running under the real user profile.
   if (canQueryLiveReg) {
+    if (env.LOCALAPPDATA) pushBase(p.join(env.LOCALAPPDATA, 'VirtualDJ'));
     for (const odVar of [env.OneDrive, env.OneDriveConsumer, env.OneDriveCommercial]) {
       if (!odVar) continue;
       pushBase(p.join(odVar, 'Documents', 'VirtualDJ'));

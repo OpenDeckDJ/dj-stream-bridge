@@ -215,29 +215,53 @@ test('resolveManualClientExecutable 支持去引号、目录自动找 exe、macO
   assert.throws(() => resolveManualClientExecutable('virtualdj', 'D:\\Downloads\\setup_virtualdj.exe', winDeps), {code: 'INSTALLER_EXE'});
   assert.throws(() => resolveManualClientExecutable('virtualdj', 'relative\\virtualdj.exe', winDeps), {code: 'BAD_CLIENT_PATH'});
 
-  // macOS: 传入 .app 目录自动解析 Contents/MacOS/<CFBundleExecutable>
-  const dir = tempDir('dj-mac-manual-');
+  // macOS: 传入 .app 目录自动解析 Contents/MacOS/<CFBundleExecutable>（使用纯 POSIX 虚拟夹具，Windows/macOS 均可运行）
+  const macAppDir = '/Applications/VirtualDJ.app';
+  const macPlist = '/Applications/VirtualDJ.app/Contents/Info.plist';
+  const macBin = '/Applications/VirtualDJ.app/Contents/MacOS/VirtualDJ';
+  const macDeps = {
+    platform: 'darwin',
+    statSync: (p) => {
+      if (p === macAppDir) return {isFile: () => false, isDirectory: () => true};
+      if (p === macPlist || p === macBin) return {isFile: () => true, isDirectory: () => false};
+      return undefined;
+    },
+    readFileSync: (p) => (p === macPlist
+      ? '<plist><dict><key>CFBundleExecutable</key><string>VirtualDJ</string></dict></plist>'
+      : ''),
+    readdirSync: () => [],
+    realpathSync: (p) => p,
+  };
+  assert.equal(resolveManualClientExecutable('virtualdj', macAppDir, macDeps), macBin);
+
+  // 当前平台真实文件系统持久化存储 + installedClients 自动读取手动路径
+  const dir = tempDir('dj-manual-store-');
   t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
-  const appDir = path.join(dir, 'VirtualDJ.app');
-  const binPath = path.join(appDir, 'Contents', 'MacOS', 'VirtualDJ');
-  fs.mkdirSync(path.dirname(binPath), {recursive: true});
-  fs.writeFileSync(path.join(appDir, 'Contents', 'Info.plist'),
-    '<plist><dict><key>CFBundleExecutable</key><string>VirtualDJ</string></dict></plist>');
-  fs.writeFileSync(binPath, '#!/bin/sh\n', {mode: 0o755});
-
-  const resolved = resolveManualClientExecutable('virtualdj', appDir, {platform: 'darwin'});
-  assert.equal(resolved, fs.realpathSync.native(binPath));
-
-  // 持久化存储 + installedClients 自动读取手动路径
+  let inputTarget, expectedBin;
+  if (process.platform === 'win32') {
+    const vdjDir = path.join(dir, 'VirtualDJ');
+    expectedBin = path.join(vdjDir, 'virtualdj8.exe');
+    fs.mkdirSync(vdjDir, {recursive: true});
+    fs.writeFileSync(expectedBin, 'stub');
+    inputTarget = vdjDir;
+  } else {
+    inputTarget = path.join(dir, 'VirtualDJ.app');
+    expectedBin = path.join(inputTarget, 'Contents', 'MacOS', 'VirtualDJ');
+    fs.mkdirSync(path.dirname(expectedBin), {recursive: true});
+    fs.writeFileSync(path.join(inputTarget, 'Contents', 'Info.plist'),
+      '<plist><dict><key>CFBundleExecutable</key><string>VirtualDJ</string></dict></plist>');
+    fs.writeFileSync(expectedBin, '#!/bin/sh\n', {mode: 0o755});
+  }
+  const realExpected = fs.realpathSync.native(expectedBin);
   const storeFile = path.join(dir, 'client-paths.json');
   const store = createClientPathsStore(storeFile);
-  const saved = store.set('virtualdj', appDir, {platform: 'darwin'});
+  const saved = store.set('virtualdj', inputTarget);
   assert.equal(saved.clientId, 'virtualdj');
-  assert.equal(saved.path, fs.realpathSync.native(binPath));
-  assert.equal(createClientPathsStore(storeFile).getAll().virtualdj, fs.realpathSync.native(binPath));
+  assert.equal(saved.path, realExpected);
+  assert.equal(createClientPathsStore(storeFile).getAll().virtualdj, realExpected);
 
   const found = installedClients(['virtualdj'], {clientPathsFile: storeFile});
-  assert.equal(found.some((entry) => entry.profile === 'virtualdj' && entry.file === fs.realpathSync.native(binPath)), true);
+  assert.equal(found.some((entry) => entry.profile === 'virtualdj' && entry.file === realExpected), true);
 });
 
 test('面板手动路径接口可保存、扫描识别、调用文件选择器、移除并写入脱敏诊断包', async (t) => {

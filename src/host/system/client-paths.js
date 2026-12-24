@@ -12,14 +12,14 @@ const WIN_EXE_CANDIDATES = {
   virtualdj: ['virtualdj.exe', 'virtualdj8.exe', 'virtualdj_64.exe', 'virtualdj_32.exe'],
   rekordbox: ['rekordbox.exe'],
   serato: ['Serato DJ Pro.exe', 'Serato DJ Lite.exe', 'Serato DJ.exe'],
-  djay: ['djay.exe', 'djay Pro.exe'],
+  djay: ['djayApp.exe', 'djay.exe', 'djay Pro.exe'],
 };
 
 const WIN_EXE_PATTERNS = {
   virtualdj: /^virtual\s*dj.*\.exe$/i,
   rekordbox: /^rekordbox\.exe$/i,
   serato: /^serato\s*dj(?:\s*(?:pro|lite))?\.exe$/i,
-  djay: /^djay(?:\s*pro)?\.exe$/i,
+  djay: /^djay(?:app|\s*pro)?\.exe$/i,
 };
 
 const MAC_APP_PATTERNS = {
@@ -44,7 +44,7 @@ function normalizeWinPath(value) {
 function isWinInstallerExe(file) {
   const norm = normalizeWinPath(file);
   if (!norm || !norm.endsWith('.exe')) return true;
-  if (/\\package cache\\|\\windows\\installer\\|\\appdata\\local\\temp\\/i.test(norm)) return true;
+  if (/\\package cache\\|\\windows\\installer\\/i.test(norm)) return true;
   const base = norm.split('\\').pop() || '';
   return /^(?:unins\d*|uninstall|setup|install|bootstrapper|msiexec)/i.test(base)
     || /(?:unins\d*|uninstall|installer|setup)\.exe$/i.test(base);
