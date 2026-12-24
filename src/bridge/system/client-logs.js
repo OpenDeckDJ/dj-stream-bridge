@@ -120,6 +120,9 @@ function clientLogSources(clientId, {platform = os.platform(), home = os.homedir
     if (platform === 'win32') {
       return [
         {dir: path.join(localAppData, 'VirtualDJ', 'Logs'), maxFiles: 3},
+        ...(env.OneDrive ? [{dir: path.join(env.OneDrive, 'Documents', 'VirtualDJ', 'Logs'), maxFiles: 3}] : []),
+        ...(env.OneDriveConsumer ? [{dir: path.join(env.OneDriveConsumer, 'Documents', 'VirtualDJ', 'Logs'), maxFiles: 3}] : []),
+        {dir: path.join(home, 'OneDrive', 'Documents', 'VirtualDJ', 'Logs'), maxFiles: 3},
         {dir: path.join(home, 'Documents', 'VirtualDJ', 'Logs'), maxFiles: 3},
       ];
     }

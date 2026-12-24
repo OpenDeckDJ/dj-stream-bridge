@@ -10,9 +10,10 @@ const {createAudioSettingsStore} = require('../catalog/audio-settings');
 const {createUnavailablePolicyStore} = require('../catalog/unavailable-policy');
 const {createSlotAccountsStore} = require('../accounts/slot-accounts');
 const {createPlaylistOrderStore} = require('../catalog/playlist-order');
+const {createClientPathsStore} = require('../system/client-paths');
 const {recordDiagnostic, readDiagnostics} = require('../diagnostics');
 const {writeDesktopLog} = require('./desktop-log');
-const {version: APP_VERSION = '1.0.5'} = require('../../../package.json');
+const {version: APP_VERSION = '1.0.6'} = require('../../../package.json');
 
 const BODY_LIMIT = 64 * 1024;
 const PLUGIN_UPLOAD_LIMIT = 2 * 1024 * 1024;
@@ -113,6 +114,9 @@ function createPanelServer(options = {}) {
   );
   const playlistOrder = options.playlistOrder || createPlaylistOrderStore(
     options.playlistOrderFile || (options.stateDir ? path.join(options.stateDir, 'playlist-order.json') : null),
+  );
+  const clientPaths = options.clientPaths || createClientPathsStore(
+    options.clientPathsFile || (options.sharedDir ? path.join(options.sharedDir, 'client-paths.json') : (options.stateDir ? path.join(options.stateDir, 'client-paths.json') : null)),
   );
   const standalonePlugins = options.standalonePlugins || null;
   const gateway = options.gateway || {
@@ -606,12 +610,10 @@ function createPanelServer(options = {}) {
       return ok(res, {showProxyNotice: false});
     }
     if (m === 'GET' && r === '/panel/v1/overview') return ok(res, {clients: discovered.map(publicClient), health: lastHealth, playback: {active: options.activeReaders?.() || 0}, pending: plan().steps.filter((s) => s.status === 'pending').map((s) => s.id)});
-    if (m === 'POST' && r === '/panel/v1/discovery/scan') {
-      res.panelAction = 'scan';
-      const body = await jsonBody(req);
-      if (Array.isArray(body.select)) {
+    async function performScan({select} = {}) {
+      if (Array.isArray(select)) {
         selectionExplicit = true;
-        selected = body.select.filter((i) => typeof i === 'string' && CLIENT_NAME.test(i));
+        selected = select.filter((i) => typeof i === 'string' && CLIENT_NAME.test(i));
       }
       const snap = typeof integration.inspect === 'function' ? await integration.inspect() : {clients: []};
       discovered = (snap.clients || []).map(publicClient);
@@ -622,12 +624,58 @@ function createPanelServer(options = {}) {
       if (snap.certificate) lastCert = snap.certificate;
       if (snap.plugin) lastPlugin = snap.plugin;
       await refreshDeployment();
-      note(res, {kind: 'scan', count: discovered.length});
-      return ok(res, {
+      return {
         clients: discovered, selected, environment: snap.externalProxy || null, wizard: plan(), upgradeNotice: upgradeNotice(),
+        manualPaths: clientPaths.getAll(),
         catalogRunning: snap.ports ? snap.ports[17650] === 'listen' && Boolean(options.bindings) : null,
         scanFailed: Boolean(snap.discoveryError),
-      });
+      };
+    }
+
+    if (m === 'POST' && r === '/panel/v1/discovery/scan') {
+      res.panelAction = 'scan';
+      const body = await jsonBody(req);
+      const scanRes = await performScan({select: body.select});
+      note(res, {kind: 'scan', count: discovered.length});
+      return ok(res, scanRes);
+    }
+    if (m === 'GET' && r === '/panel/v1/clients/manual-paths') {
+      return ok(res, {paths: clientPaths.getAll()});
+    }
+    if (m === 'POST' && r === '/panel/v1/clients/manual-paths') {
+      res.panelAction = 'client_path_set';
+      const body = await jsonBody(req);
+      const clientId = typeof body.clientId === 'string' ? body.clientId.trim().toLowerCase() : '';
+      const rawPath = typeof body.path === 'string' ? body.path : '';
+      const saved = clientPaths.set(clientId, rawPath);
+      const scanRes = await performScan();
+      if (discovered.some((c) => c.clientId === saved.clientId) && !selected.includes(saved.clientId)) {
+        selected.push(saved.clientId);
+      }
+      note(res, {kind: 'client_path', action: 'set', client: saved.clientId, count: discovered.length});
+      return ok(res, {clientId: saved.clientId, path: saved.path, paths: saved.paths, scan: scanRes});
+    }
+    const manualDeleteMatch = m === 'DELETE'
+      ? r.match(/^\/panel\/v1\/clients\/manual-paths\/([a-z0-9][a-z0-9-]{0,31})$/)
+      : null;
+    if (manualDeleteMatch) {
+      res.panelAction = 'client_path_remove';
+      const removed = clientPaths.remove(manualDeleteMatch[1]);
+      const scanRes = await performScan();
+      note(res, {kind: 'client_path', action: 'remove', client: removed.clientId, count: discovered.length});
+      return ok(res, {clientId: removed.clientId, removed: removed.removed, paths: removed.paths, scan: scanRes});
+    }
+    if (m === 'POST' && r === '/panel/v1/clients/pick-path') {
+      res.panelAction = 'client_path_pick';
+      const picker = typeof options.onPickClientPath === 'function'
+        ? options.onPickClientPath
+        : (typeof integration.pickClientExecutable === 'function' ? integration.pickClientExecutable : null);
+      if (!picker) return fail(res, 501, 'UNSUPPORTED', '当前运行模式不支持打开文件选择器，请直接粘贴路径');
+      const body = await jsonBody(req);
+      const clientId = typeof body.clientId === 'string' && CLIENT_NAME.test(body.clientId) ? body.clientId : 'virtualdj';
+      const picked = await picker(clientId);
+      recordPanel(res, {status: picked?.cancelled ? 'skipped' : 'pass'});
+      return ok(res, {cancelled: Boolean(picked?.cancelled), path: picked?.path || null});
     }
     if (m === 'GET' && r === '/panel/v1/integration/plan') return ok(res, plan());
     if (m === 'POST' && r === '/panel/v1/integration/install-cert') {
@@ -1036,6 +1084,7 @@ function createPanelServer(options = {}) {
         const result = await writeDesktopLog({
           audio: audioSettings.get(), unavailable: unavailablePolicy.get(), clients: discovered, selected, health: lastHealth,
           certificate: lastCert, plugin: lastPlugin, gateway: currentGateway, installedPlugins,
+          manualPaths: clientPaths.getAll(),
           bindings: bindings.snapshot(),
           stateDir: options.stateDir, rootDir: options.rootDir, sharedDir: options.sharedDir,
           collectClientLogs: options.collectClientLogs,

@@ -16,6 +16,7 @@ const {createStandalonePluginsStore} = require('../standalone-plugins');
 const {collectPlaylistSnapshot} = require('../catalog/cache');
 const {createRecoveryEngine} = require('../system/recovery');
 const {createPlatformIntegration} = require('../system/integration');
+const {createClientPathsStore} = require('../system/client-paths');
 const {createMacHelperClient} = require('../system/macos-helper');
 const {createPanelServer} = require('./server');
 const {recordDiagnostic} = require('../diagnostics');
@@ -456,11 +457,13 @@ async function runMaintenance(argv) {
   const command = argv[0];
   const options = command === 'panel' ? flags(argv) : {purge: argv.includes('--purge-data')};
   const root = path.resolve(process.env.BRIDGE_STATE_DIR || REPO_ROOT);
+  const sharedDir = resolveSharedDir(root);
   const stateDir = path.join(root, '.state', 'recovery');
   const recovery = createRecoveryEngine({stateDir, mode: 'managed'});
   let host = null;
   const registry = discoverEntryModules();
-  const standalonePluginsFallback = createStandalonePluginsStore(path.join(resolveSharedDir(root), 'standalone-plugins.json'));
+  const clientPaths = createClientPathsStore(path.join(sharedDir, 'client-paths.json'));
+  const standalonePluginsFallback = createStandalonePluginsStore(path.join(sharedDir, 'standalone-plugins.json'));
   const activeBoundProviders = () => {
     const names = new Set((services?.standalonePlugins || standalonePluginsFallback).list());
     const live = host?.bindings?.current?.();
@@ -480,7 +483,7 @@ async function runMaintenance(argv) {
     ? createMacHelperClient({stateDir, version: pkgVersion})
     : null;
   const integration = createPlatformIntegration({
-    stateDir, rootDir: root, installDir: REPO_ROOT, recovery, networkPlan, certDomains: allowedDomains, hostsDomains: allowedDomains, macHelper,
+    stateDir, rootDir: root, sharedDir, installDir: REPO_ROOT, recovery, networkPlan, certDomains: allowedDomains, hostsDomains: allowedDomains, macHelper,
   });
 
   if (command === '--restore') {
@@ -508,7 +511,7 @@ async function runMaintenance(argv) {
   let services, credentialTransport = {};
   const serviceMod = tryRequire('../../bridge/service');
   if (serviceMod) {
-    services = serviceMod.createServices('generic', {stateDir: path.join(root, '.state', 'host'), sharedDir: resolveSharedDir(root)});
+    services = serviceMod.createServices('generic', {stateDir: path.join(root, '.state', 'host'), sharedDir});
     const catalogBase = process.env.BRIDGE_CATALOG_API || 'http://127.0.0.1:3000';
     if (typeof services.credentialsFor === 'function') {
       credentialTransport = {
@@ -517,19 +520,19 @@ async function runMaintenance(argv) {
       };
     }
   }
-  try { host = await startPluginHost({root, services, port: 17650, quiet: true, allowEmpty: true, ...credentialTransport}); }
+  try { host = await startPluginHost({root, sharedDir, services, port: 17650, quiet: true, allowEmpty: true, ...credentialTransport}); }
   catch (e) { console.error('曲库宿主未启动：' + e.message); }
 
   const accountsManager = accountApi(root, host?.bindings, services);
-  const audioSettings = services?.audioSettings || createAudioSettingsStore(path.join(resolveSharedDir(root), 'audio-settings.json'));
-  const unavailablePolicy = services?.unavailablePolicy || createUnavailablePolicyStore(path.join(resolveSharedDir(root), 'unavailable-policy.json'));
-  const slotAccounts = services?.slotAccounts || createSlotAccountsStore(path.join(resolveSharedDir(root), 'slot-accounts.json'));
-  const playlistOrder = services?.playlistOrder || createPlaylistOrderStore(path.join(resolveSharedDir(root), 'playlist-order.json'));
+  const audioSettings = services?.audioSettings || createAudioSettingsStore(path.join(sharedDir, 'audio-settings.json'));
+  const unavailablePolicy = services?.unavailablePolicy || createUnavailablePolicyStore(path.join(sharedDir, 'unavailable-policy.json'));
+  const slotAccounts = services?.slotAccounts || createSlotAccountsStore(path.join(sharedDir, 'slot-accounts.json'));
+  const playlistOrder = services?.playlistOrder || createPlaylistOrderStore(path.join(sharedDir, 'playlist-order.json'));
   const standalonePlugins = services?.standalonePlugins || standalonePluginsFallback;
   const gwCtrlMod = tryRequire('../../bridge/gateways/controller');
   const gateway = gwCtrlMod?.createGatewayController
     ? gwCtrlMod.createGatewayController({
-      root, stateDir, sharedDir: resolveSharedDir(root), cliPath: path.join(REPO_ROOT, 'cli.js'),
+      root, stateDir, sharedDir, cliPath: path.join(REPO_ROOT, 'cli.js'),
       host, services, integration, networkPlan, macHelper,
     })
     : {
@@ -545,7 +548,7 @@ async function runMaintenance(argv) {
     if (Array.isArray(hint) && hint.length) return hint.filter((c) => CLIENTS.includes(c));
     try {
       const {installedClients} = require('../system/installed-clients');
-      return [...new Set(installedClients().map((e) => e.profile).filter((c) => CLIENTS.includes(c)))];
+      return [...new Set(installedClients(undefined, {sharedDir}).map((e) => e.profile).filter((c) => CLIENTS.includes(c)))];
     } catch { return []; }
   }
 
@@ -717,10 +720,11 @@ async function runMaintenance(argv) {
   let closing;
   const panel = await createPanelServer({
     startupVerification,
-    port: options.port, stateDir, rootDir: root, sharedDir: resolveSharedDir(root), collectClientLogs,
-    recovery, integration, registry, networkPlan, extraDomains, gateway, macHelper, slotAccounts, playlistOrder, standalonePlugins,
+    port: options.port, stateDir, rootDir: root, sharedDir, collectClientLogs,
+    recovery, integration, registry, networkPlan, extraDomains, gateway, macHelper, slotAccounts, playlistOrder, standalonePlugins, clientPaths,
     bindings: bindingApi(host?.bindings, root), accounts: accountsManager, audioSettings, unavailablePolicy, cacheRoot: path.join(root, '.state', 'cache'),
     pluginsDir, onOpenPluginsDir: () => openFolder(pluginsDir),
+    onPickClientPath: (clientId) => integration.pickClientExecutable(clientId),
     onInstallPlugin: installPlugin,
     onSetPluginBinding: setPluginBinding,
     onSyncCatalog: syncCatalog,

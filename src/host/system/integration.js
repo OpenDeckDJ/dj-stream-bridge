@@ -10,6 +10,7 @@ const crypto = require('node:crypto');
 const {execFile, execFileSync} = require('node:child_process');
 const {promisify} = require('node:util');
 const {generateLocalCA, generateServerCert, generateCRL, certHasCrlUrl} = require('./certificates');
+const {parseRegValues} = require('./installed-clients');
 
 const execFileAsync = promisify(execFile);
 const LISTEN_PORTS = [17650, 443, 3000];
@@ -21,9 +22,136 @@ const DISPLAY_NAMES = {djay: 'djay Pro', serato: 'Serato DJ', rekordbox: 'Rekord
 
 const winPs = () => path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 const pluginFileName = () => (process.platform === 'win32' ? 'DJMusicBridge.dll' : 'DJMusicBridge.bundle');
-const pluginDir = () => (process.platform === 'win32'
-  ? path.join(os.homedir(), 'Documents', 'VirtualDJ', 'Plugins64', 'OnlineSources')
-  : path.join(os.homedir(), 'Library', 'Application Support', 'VirtualDJ', process.arch === 'arm64' ? 'PluginsMacArm' : 'PluginsMac', 'OnlineSources'));
+
+function expandWinEnvVars(raw, env = process.env) {
+  return String(raw || '').replace(/%([^%]+)%/g, (match, name) => {
+    if (env[name] !== undefined) return env[name];
+    const key = Object.keys(env).find((k) => k.toLowerCase() === name.toLowerCase());
+    return key ? env[key] : match;
+  });
+}
+
+function queryWinRegValue(key, valueName, env = process.env) {
+  try {
+    const regExe = path.win32.join(env.SystemRoot || 'C:\\Windows', 'System32', 'reg.exe');
+    const out = execFileSync(regExe, ['query', key, '/v', valueName], {
+      windowsHide: true, timeout: 2000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const parsed = parseRegValues(out);
+    const hit = parsed.find((item) => item.name.toLowerCase() === String(valueName).toLowerCase()) || parsed[0];
+    return hit ? hit.value : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveVirtualDjPluginDir({
+  platform = process.platform,
+  arch = process.arch,
+  homeDir = os.homedir(),
+  env = process.env,
+  existsSync = fs.existsSync,
+  queryReg = null,
+} = {}) {
+  if (platform !== 'win32') {
+    return path.join(homeDir, 'Library', 'Application Support', 'VirtualDJ', arch === 'arm64' ? 'PluginsMacArm' : 'PluginsMac', 'OnlineSources');
+  }
+  const p = path.win32;
+  const realProfile = env.USERPROFILE ? p.resolve(env.USERPROFILE).toLowerCase() : null;
+  const currentHome = p.resolve(homeDir).toLowerCase();
+  const canQueryLiveReg = typeof queryReg === 'function' || !realProfile || currentHome === realProfile;
+  const readReg = (key, valueName) => {
+    if (!canQueryLiveReg) return null;
+    try {
+      const raw = typeof queryReg === 'function' ? queryReg(key, valueName) : queryWinRegValue(key, valueName, env);
+      const expanded = expandWinEnvVars(raw, env).replace(/^"|"$/g, '').trim();
+      return expanded && p.isAbsolute(expanded) ? expanded : null;
+    } catch { return null; }
+  };
+
+  const candidates = [];
+  const seen = new Set();
+  const pushBase = (base) => {
+    if (!base) return;
+    const norm = p.normalize(base);
+    const key = norm.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidates.push(norm);
+  };
+
+  // 1. VirtualDJ custom HomeFolder (highest priority if configured by user).
+  const vdjHome = readReg('HKCU\\Software\\VirtualDJ', 'HomeFolder');
+  if (vdjHome) pushBase(vdjHome);
+
+  // 2. Real Windows Documents folder (handles OneDrive backup & moved D:\Documents).
+  const personalUser = readReg('HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders', 'Personal');
+  if (personalUser) pushBase(p.join(personalUser, 'VirtualDJ'));
+  const personalShell = readReg('HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders', 'Personal');
+  if (personalShell) pushBase(p.join(personalShell, 'VirtualDJ'));
+
+  // 3. Common OneDrive Documents locations when running under the real user profile.
+  if (canQueryLiveReg) {
+    for (const odVar of [env.OneDrive, env.OneDriveConsumer, env.OneDriveCommercial]) {
+      if (!odVar) continue;
+      pushBase(p.join(odVar, 'Documents', 'VirtualDJ'));
+      pushBase(p.join(odVar, '文档', 'VirtualDJ'));
+    }
+  }
+  pushBase(p.join(homeDir, 'OneDrive', 'Documents', 'VirtualDJ'));
+  pushBase(p.join(homeDir, 'Documents', 'VirtualDJ'));
+
+  const pick = (fn) => candidates.find((base) => { try { return Boolean(fn(base)); } catch { return false; } });
+  const chosen = pick((base) => existsSync(p.join(base, 'Plugins64', 'OnlineSources')))
+    || pick((base) => existsSync(p.join(base, 'Plugins64')))
+    || pick((base) => existsSync(base))
+    || pick((base) => existsSync(p.dirname(base)))
+    || p.join(homeDir, 'Documents', 'VirtualDJ');
+  return p.join(chosen, 'Plugins64', 'OnlineSources');
+}
+
+async function pickClientExecutable(clientId = 'virtualdj') {
+  const label = DISPLAY_NAMES[clientId] || 'DJ 软件';
+  if (process.platform === 'win32') {
+    const title = ('选择 ' + label + ' 主程序（.exe）').replace(/'/g, "''");
+    const psCmd = [
+      "$ErrorActionPreference='Stop'",
+      '[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)',
+      'Add-Type -AssemblyName System.Windows.Forms',
+      '$dlg = New-Object System.Windows.Forms.OpenFileDialog',
+      `$dlg.Title = '${title}'`,
+      "$dlg.Filter = '应用程序 (*.exe)|*.exe|所有文件 (*.*)|*.*'",
+      '$dlg.CheckFileExists = $true',
+      '$dlg.DereferenceLinks = $true',
+      '$dlg.RestoreDirectory = $true',
+      '$owner = New-Object System.Windows.Forms.Form',
+      '$owner.TopMost = $true',
+      '$res = $dlg.ShowDialog($owner)',
+      '$owner.Dispose()',
+      "if ($res -eq [System.Windows.Forms.DialogResult]::OK -and $dlg.FileName) { [Console]::Write($dlg.FileName) }",
+    ].join('; ');
+    const {stdout} = await execFileAsync(winPs(), ['-STA', '-NoProfile', '-NonInteractive', '-Command', psCmd], {
+      windowsHide: true, timeout: 120000, encoding: 'utf8',
+    });
+    const picked = String(stdout || '').trim();
+    return picked ? {cancelled: false, path: picked} : {cancelled: true, path: null};
+  }
+  if (process.platform === 'darwin') {
+    const prompt = ('选择 ' + label + ' 应用').replace(/"/g, '\\"');
+    try {
+      const {stdout} = await execFileAsync('/usr/bin/osascript', [
+        '-e', `POSIX path of (choose file of type {"com.apple.application-bundle"} with prompt "${prompt}" default location (POSIX file "/Applications"))`,
+      ], {timeout: 120000, encoding: 'utf8'});
+      const picked = String(stdout || '').trim().replace(/\/+$/, '');
+      return picked ? {cancelled: false, path: picked} : {cancelled: true, path: null};
+    } catch (e) {
+      const msg = String(e.stderr || e.message || '');
+      if (/canceled|cancelled|-128/i.test(msg)) return {cancelled: true, path: null};
+      throw e;
+    }
+  }
+  throw Object.assign(new Error('当前系统不支持文件选择器，请直接粘贴路径'), {status: 501, code: 'UNSUPPORTED'});
+}
 const inside = (file, root) => { const t = path.resolve(file), b = path.resolve(root); return t === b || t.startsWith(b + path.sep); };
 const fingerprintOf = (pem) => new crypto.X509Certificate(pem).fingerprint256;
 const bundleRootOf = (exe) => (/^(.+?\.app)\/Contents\/MacOS\//i.exec(String(exe || '')) || [])[1] || null;
@@ -147,7 +275,7 @@ async function inspectRuntimeApps(entries) {
         'ConvertTo-Json -InputObject @{versions=$versions;running=$running} -Compress',
       ].join('; ');
       const {stdout} = await execFileAsync(winPs(), ['-NoProfile', '-NonInteractive', '-Command', cmd],
-        {env: {...process.env, DJ_APP_PATHS: JSON.stringify(files)}, windowsHide: true, timeout: 5000});
+        {env: {...process.env, DJ_APP_PATHS: JSON.stringify(files)}, windowsHide: true, timeout: 12000});
       const parsed = JSON.parse(stdout || '{}');
       return {psOutput: '', versions: parsed.versions || {}, runningSet: new Set((parsed.running || []).map((i) => String(i).toLowerCase()))};
     } catch { return {psOutput: '', versions: {}, runningSet: new Set()}; }
@@ -295,15 +423,17 @@ const runAdminFile = (scriptFile) => execFileAsync('/usr/bin/osascript', ['-e',
 
 const shellQuote = (value) => "'" + String(value).replace(/'/g, "'\\''") + "'";
 
-function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve(__dirname, '..', '..', '..'), recovery, homeDir = os.homedir(), certDir, certDomains, hostsDomains, networkPlan, crlUrl = DEFAULT_CRL_URL, macHelper = null} = {}) {
+function createPlatformIntegration({stateDir, rootDir, sharedDir, installDir = path.resolve(__dirname, '..', '..', '..'), recovery, homeDir = os.homedir(), certDir, certDomains, hostsDomains, networkPlan, crlUrl = DEFAULT_CRL_URL, macHelper = null} = {}) {
   if (!stateDir || !rootDir || !recovery) throw new Error('平台集成缺少状态目录或恢复引擎');
   const certificates = certDir || path.join(rootDir, 'certs');
+  const clientSharedDir = sharedDir || path.join(rootDir, 'shared');
+  const vdjPluginDir = resolveVirtualDjPluginDir({homeDir});
   const pickFile = (...candidates) => candidates.find((p) => fs.existsSync(p)) || candidates[0];
   const paths = {
     caCert: path.join(certificates, 'ca.pem'), caKey: path.join(certificates, 'ca.key'),
     caCrl: path.join(certificates, 'ca.crl'),
     serverCert: path.join(certificates, 'server.pem'), serverKey: path.join(certificates, 'server.key'),
-    pluginDir: pluginDir(), pluginDest: path.join(pluginDir(), pluginFileName()),
+    pluginDir: vdjPluginDir, pluginDest: path.join(vdjPluginDir, pluginFileName()),
     pluginSource: pickFile(
       path.join(rootDir, 'native', 'virtualdj', 'build', pluginFileName()),
       path.join(installDir, 'native', 'virtualdj', 'build', pluginFileName()),
@@ -607,7 +737,7 @@ function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve
   async function inspect() {
     let clients = [], discoveryError = null;
     try {
-      const raw = require('./installed-clients').installedClients();
+      const raw = require('./installed-clients').installedClients(undefined, {sharedDir: clientSharedDir});
       clients = summarizeClients(raw, await inspectRuntimeApps(raw));
     } catch (e) { discoveryError = e.message; }
     const ports = {};
@@ -819,11 +949,12 @@ function createPlatformIntegration({stateDir, rootDir, installDir = path.resolve
   const isPortListening = async (port) => (await listenState(port)) === 'listen';
   return {
     inspect, ensureMaterials, verifyCert, installCert, checkDeployment, resetDeployment,
-    installVirtualDJPlugin, uninstallVirtualDJPlugin,
+    installVirtualDJPlugin, uninstallVirtualDJPlugin, pickClientExecutable,
     startManagedHosts, stopManagedHosts, readHosts, readManagedDomains, isPortListening, health,
     deploymentVersion: DEPLOYMENT_VERSION,
     paths: {
       caCert: paths.caCert, caCrl: paths.caCrl, serverCert: paths.serverCert, serverKey: paths.serverKey,
+      pluginDir: paths.pluginDir, pluginDest: paths.pluginDest,
       hostsScript: paths.hostsScript, hostsFile: paths.hostsFile, hostsMarker: paths.hostsMarker,
     },
   };
@@ -834,6 +965,8 @@ module.exports = {
   DEPLOYMENT_VERSION,
   normalizeAppVersion,
   summarizeClientEntries,
+  resolveVirtualDjPluginDir,
+  pickClientExecutable,
   isIpv6LoopbackUsable,
   applyWindowsHosts,
   extractManagedDomains,

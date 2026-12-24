@@ -99,7 +99,7 @@ function readTailSafe(file, maxBytes) {
   }
 }
 
-function formatLog(at, {audio, unavailable, clients, selected, health, certificate, plugin, gateway, installedPlugins, bindings, events}) {
+function formatLog(at, {audio, unavailable, clients, selected, health, certificate, plugin, gateway, installedPlugins, manualPaths, bindings, events}) {
   const lines = [
     'DJ Streaming Bridge 程序日志  v' + version,
     '导出时间（UTC）  ' + at,
@@ -115,6 +115,12 @@ function formatLog(at, {audio, unavailable, clients, selected, health, certifica
       version: safeVersion(c.version), installCount: c.installCount, running: c.running, selected: (selected || []).includes(c.clientId),
       pluginState: PLUGIN_STATES.has(c.pluginState) ? c.pluginState : 'unknown',
     }));
+  }
+  if (manualPaths && typeof manualPaths === 'object') {
+    const configuredManual = Object.keys(manualPaths).filter((id) => profiles.has(id) && typeof manualPaths[id] === 'string' && manualPaths[id].trim());
+    if (configuredManual.length) {
+      lines.push('手动指定路径  ' + configuredManual.join('  '));
+    }
   }
   if (bindings && Array.isArray(bindings.clients) && bindings.clients.length) {
     lines.push('', '【槽位绑定】');
@@ -218,6 +224,7 @@ async function buildDiagnosticZip(at, snapshot) {
       {name: 'bridge/playlist-order.json', file: path.join(sharedDir, 'playlist-order.json')},
       {name: 'bridge/audio-settings.json', file: path.join(sharedDir, 'audio-settings.json')},
       {name: 'bridge/unavailable-policy.json', file: path.join(sharedDir, 'unavailable-policy.json')},
+      {name: 'bridge/client-paths.json', file: path.join(sharedDir, 'client-paths.json')},
     ] : []),
   ];
   for (const cfg of safeConfigs) {

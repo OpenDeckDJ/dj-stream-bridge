@@ -13,11 +13,17 @@ const PLAYLIST_MODES = [
   ['updated_desc', '按最近更新（最新在前）'],
   ['tracks_desc', '按曲目数量（最多在前）'],
 ];
+const MANUAL_CLIENT_OPTIONS = [
+  ['virtualdj', 'VirtualDJ'],
+  ['rekordbox', 'Rekordbox'],
+  ['serato', 'Serato DJ'],
+  ['djay', 'djay Pro'],
+];
 const PL_COLLATOR = new Intl.Collator('zh-Hans-CN', {numeric: true, sensitivity: 'base'});
 const state = {
   tab: 'home', step: 0, focus: null, editingClient: null, csrf: '', platform: '', log: '', qrCleanup: null,
   autoDeclined: false, startError: '', refreshNeeded: false, dirty: false, busy: false,
-  exited: false, eventSource: null, upgradeNotice: null,
+  exited: false, eventSource: null, upgradeNotice: null, manualPaths: {},
   helper: {supported: false, available: false, installed: false, running: false, ready: false, needsUpdate: false},
   pl: {provider: null, providers: [], rule: {mode: 'original', pinnedIds: [], moves: []}, rawItems: [], items: [], query: '', limit: 80, signedIn: false, error: null, loaded: false},
 };
@@ -191,7 +197,11 @@ const providerName = (id) => providerOption(id)?.displayName || id;
 const isNoAuth = (id) => providerOption(id)?.authKind === 'none';
 const accountFor = (id) => state.accounts.find((account) => account.providerId === id);
 const profileName = (profile) => profile.label || profile.nick || '默认账号';
-const clientName = (id) => (!id ? '独立虚拟主机模式' : (state.clients.find((c) => c.client === id)?.displayName || id));
+const clientName = (id) => (!id
+  ? '独立虚拟主机模式'
+  : (state.clients?.find((c) => c.client === id)?.displayName
+    || MANUAL_CLIENT_OPTIONS.find(([key]) => key === id)?.[1]
+    || id));
 const isNative = (client) => Boolean(client && client.client === 'virtualdj');
 const gatewayOn = () => state.gateway.running && state.gateway.managedByPanel && state.gateway.hostsManaged;
 function pluginVersionLabel(p) {
@@ -478,6 +488,7 @@ async function sync({scan = false, start = false, retry = false} = {}) {
   if (scan) {
     const [scanRes, helperPre] = await Promise.all([post('discovery/scan'), fetchHelper()]);
     state.scan = scanRes;
+    state.manualPaths = scanRes.manualPaths || {};
     state.helper = helperPre || state.helper;
     if (state.scan.upgradeNotice) state.upgradeNotice = state.scan.upgradeNotice;
   } else if (start) {
@@ -581,13 +592,93 @@ function scanAgain() {
   });
 }
 
+function manualClientPathBox({defaultClient = null, compact = false} = {}) {
+  const manual = state.manualPaths || {};
+  const detectedIds = new Set((state.scan?.clients || []).map((c) => c.clientId));
+  const initialClient = defaultClient
+    || MANUAL_CLIENT_OPTIONS.find(([id]) => !detectedIds.has(id))?.[0]
+    || 'virtualdj';
+
+  const select = el('select', {'aria-label': '选择 DJ 软件'}, MANUAL_CLIENT_OPTIONS.map(([id, label]) =>
+    el('option', {value: id}, [label])));
+  select.value = initialClient;
+
+  const placeholder = state.platform === 'win32'
+    ? '粘贴安装目录或主程序路径，如 D:\\VirtualDJ\\virtualdj.exe'
+    : '粘贴应用路径，如 /Applications/VirtualDJ.app';
+  const input = el('input', {
+    type: 'text',
+    class: 'manual-path-input',
+    placeholder,
+    value: manual[initialClient] || '',
+    'aria-label': 'DJ 软件安装路径或主程序路径',
+  });
+  select.onchange = () => { input.value = (state.manualPaths || {})[select.value] || ''; };
+
+  async function savePath(targetPath) {
+    const cleanPath = String(targetPath || '').trim();
+    if (!cleanPath) {
+      notice('bad', '请先选择文件或粘贴 DJ 软件的安装路径。');
+      return;
+    }
+    const result = await post('clients/manual-paths', {clientId: select.value, path: cleanPath});
+    state.manualPaths = result.paths || {};
+    await sync({scan: true});
+    state.focus = result.clientId;
+    paint();
+    notice('good', '已保存 ' + clientName(result.clientId) + ' 的路径并完成扫描。');
+  }
+
+  const pickBtn = action('浏览选择', async () => {
+    const picked = await post('clients/pick-path', {clientId: select.value});
+    if (picked.cancelled || !picked.path) return;
+    input.value = picked.path;
+    await savePath(picked.path);
+  }, '', 'search', '请在弹出的系统窗口中选择 DJ 软件主程序…');
+
+  const saveBtn = action('保存并扫描', () => savePath(input.value), 'primary', 'check', '正在校验路径并重新扫描…');
+  input.onkeydown = (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      saveBtn.click();
+    }
+  };
+
+  const savedRows = Object.entries(manual)
+    .filter(([, file]) => typeof file === 'string' && file.trim())
+    .map(([id, file]) => el('div', {class: 'manual-path-saved'}, [
+      el('div', {class: 'manual-path-meta'}, [
+        el('strong', {}, [clientName(id)]),
+        el('code', {class: 'manual-path-code'}, [file]),
+      ]),
+      action('移除', async () => {
+        const res = await api('/panel/v1/clients/manual-paths/' + id, {method: 'DELETE'});
+        state.manualPaths = res.paths || {};
+        await sync({scan: true});
+        paint();
+        notice('good', '已移除 ' + clientName(id) + ' 的手动路径设置。');
+      }, 'quiet', 'close', '正在移除手动路径并重新扫描…'),
+    ]));
+
+  return el('div', {class: 'manual-path-box'}, [
+    compact ? null : el('strong', {}, ['手动指定 DJ 软件路径']),
+    muted(state.platform === 'win32'
+      ? '支持直接选择 .exe 主程序文件，或粘贴安装目录（例如 D:\\VirtualDJ）。'
+      : '支持直接选择 .app 应用，或粘贴完整应用路径（例如 /Applications/VirtualDJ.app）。'),
+    el('div', {class: 'manual-path-row'}, [select, input]),
+    actions(pickBtn, saveBtn),
+    savedRows.length ? el('div', {class: 'manual-path-list'}, savedRows) : null,
+  ]);
+}
+
 function missingApps() {
   return el('div', {class: 'empty'}, [
     icon('search'), el('h3', {}, [state.scan.scanFailed ? '软件扫描失败' : '没有找到 DJ 软件']),
     muted(state.platform === 'win32'
-      ? '请确认 DJ 软件装在 Program Files 文件夹里。打开一次 DJ 软件，再点「重新扫描」。'
-      : '请把 DJ 软件放进「应用程序」文件夹。打开一次 DJ 软件，再点「重新扫描」。'),
+      ? '如果你把 DJ 软件装在自定义盘符或绿色目录，可以在下方手动选择主程序文件或粘贴安装路径；也可以先打开一次 DJ 软件再点「重新扫描」。'
+      : '请把 DJ 软件放进「应用程序」文件夹，或在下方手动选择应用位置，也可以打开一次 DJ 软件后再点「重新扫描」。'),
     actions(button('重新扫描', scanAgain, 'primary', 'rescan')),
+    manualClientPathBox(),
     more('仅使用自定义代理插件（无需 DJ 软件）', [
       muted('如果你只需要通过自定义虚拟主机插件接管特定域名，可以直接在下方拖入 .js 插件，确认后将进入独立代理模式。'),
       pluginManager(),
@@ -1088,6 +1179,7 @@ function renderHome() {
       task.pending ? actions(verifyButton(task.pending.providerId)) : null,
       ready ? more(slots.length ? '查看试播步骤' : '查看运行说明', [instructions(client), muted(backgroundTip)])
         : actions(homeAction(task)),
+      !client.detected ? more('软件安装在新位置？手动指定路径', [manualClientPathBox({defaultClient: client.client, compact: true})], true) : null,
     ]),
     linked && !editingHere && footButtons.length ? el('div', {class: 'card-foot'}, footButtons) : null,
   ]);
@@ -1133,6 +1225,7 @@ function chooseClient() {
   return [
     wizardTitle('你用哪款 DJ 软件？', '先选一款。以后可以在首页为其他软件单独设置曲库。'),
     el('div', {class: 'choices', role: 'radiogroup', 'aria-label': 'DJ 软件'}, options),
+    more('没找到你想用的 DJ 软件？手动指定安装路径', [manualClientPathBox({compact: true})]),
     footer(button('重新扫描', scanAgain, 'quiet', 'rescan'), next),
   ];
 }
@@ -2504,6 +2597,7 @@ function renderSettings() {
     settingsGroup('曲库插件', '添加或更新插件，查看插件目录', 'upload', [
       ...plugins, state.data.pluginsDir ? muted(state.data.pluginsDir) : null, pluginManager(),
     ]),
+    settingsGroup('DJ 软件安装路径', '自动扫描未找到时，手动指定软件主程序或安装目录', 'search', [manualClientPathBox({compact: true})]),
     settingsGroup('本机连接', '查看连接状态，管理网关和证书', 'settings', gatewayOptions()),
     settingsGroup('自检与日志', '排查连接问题，下载诊断包', 'search', healthOptions()),
     cacheOptions(),

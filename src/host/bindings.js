@@ -80,12 +80,12 @@ function publishSnapshot(rows, executables, revision, slotRevisions = new Map())
   });
 }
 
-function resolveBindingPaths(rows) {
+function resolveBindingPaths(rows, options = {}) {
   const {resolveRegistrations} = require('./system/installed-clients');
   const {registerClients} = require('./router');
   const args = [];
   for (const row of rows) { args.push(row.client); if (row.executable !== undefined) args.push(row.executable); }
-  return args.length ? registerClients(resolveRegistrations(args)) : new Map();
+  return args.length ? registerClients(resolveRegistrations(args, options)) : new Map();
 }
 
 function createBindingStore({file, prepare, resolvePaths = resolveBindingPaths, debounceMs = 150, watch = false} = {}) {

@@ -470,7 +470,50 @@ dialog.plugin-dialog h2 { margin: 0; font-size: 20px; }
 .client-name small { font-weight: 450; }
 .empty { display: grid; justify-items: center; gap: 12px; text-align: center; padding: 22px 0; }
 .empty > .icon { width: 42px; height: 42px; color: var(--amber); }
-.empty button { margin-top: 12px; }
+.empty > .actions button { margin-top: 8px; }
+.empty > details, .empty > .manual-path-box { width: 100%; max-width: 640px; text-align: left; }
+.manual-path-box {
+  display: grid;
+  gap: 12px;
+  padding: 16px 18px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--inset);
+  margin-top: 8px;
+}
+.manual-path-box p { font-size: 13px; }
+.manual-path-row { display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 10px; align-items: center; }
+.manual-path-input {
+  width: 100%;
+  min-width: 0;
+  min-height: 40px;
+  padding: 9px 13px;
+  border-radius: 10px;
+  border: 1px solid var(--edge);
+  background: var(--surface);
+  font: inherit;
+  font-size: 13px;
+  color: inherit;
+}
+.manual-path-input:focus { border-color: var(--amber); outline: none; }
+.manual-path-list { display: grid; gap: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+.manual-path-saved {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+}
+.manual-path-meta { display: grid; gap: 3px; min-width: 0; }
+.manual-path-meta strong { font-size: 13px; }
+.manual-path-code {
+  font-size: 12px;
+  color: var(--muted);
+  word-break: break-all;
+}
 .editor, .slots { display: grid; gap: 14px; }
 .music-mark {
   display: grid;
@@ -694,6 +737,8 @@ details[open] > summary::after { transform: rotate(225deg); margin-top: 4px; }
   .slot { padding: 14px; }
   .split { flex-direction: column; align-items: stretch; gap: 9px; }
   .split select { width: 100%; }
+  .manual-path-row { grid-template-columns: minmax(0, 1fr); }
+  .manual-path-saved { flex-direction: column; align-items: flex-start; }
   .focus-card .mark { display: none; }
   .focus-card .card-head h3 { font-size: 20px; }
   .client-option { gap: 6px; padding: 10px 11px; }

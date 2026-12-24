@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const {listenCatalogRouter, profiles} = require('./router');
-const {createBindingStore, readBindings} = require('./bindings');
+const {createBindingStore, readBindings, resolveBindingPaths} = require('./bindings');
 const {loadPlugin, buildRegistry, installedPluginsInDir, resolvePluginFile} = require('./plugins');
 const {createTransport} = require('./transport');
 const {slotHandler} = require('./slots');
@@ -164,13 +164,14 @@ function createPluginLoader({dir, catalogBase, transport, pluginOptions, service
 }
 
 async function startPluginHost({
-  root, services, bindings, plugins: pluginsOption, transport, pluginOptions, port,
+  root, sharedDir, services, bindings, plugins: pluginsOption, transport, pluginOptions, port,
   catalogBase = process.env.BRIDGE_CATALOG_API || 'http://127.0.0.1:3000', quiet = false, allowEmpty = false,
 } = {}) {
   const stateRoot = path.resolve(root || process.env.BRIDGE_STATE_DIR || path.join(__dirname, '..'));
+  const resolvedSharedDir = sharedDir || path.join(stateRoot, 'shared');
   const dir = path.join(stateRoot, 'plugins'), file = path.join(stateRoot, 'bindings.json');
   const standalone = services?.standalonePlugins
-    || createStandalonePluginsStore(path.join(stateRoot, 'shared', 'standalone-plugins.json'));
+    || createStandalonePluginsStore(path.join(resolvedSharedDir, 'standalone-plugins.json'));
   const loader = createPluginLoader({
     dir, catalogBase, transport, pluginOptions, services,
     plugins: pluginsOption || {current: new Map()}, allowEmpty,
@@ -189,7 +190,10 @@ async function startPluginHost({
   }
 
   const ownsStore = !bindings;
-  const store = bindings || createBindingStore({file, prepare: loader.prepare, watch: false});
+  const store = bindings || createBindingStore({
+    file, prepare: loader.prepare, watch: false,
+    resolvePaths: (rows) => resolveBindingPaths(rows, {sharedDir: resolvedSharedDir}),
+  });
   const playback = createPlaybackTable();
   const catalogCache = services?.catalogCache || createCatalogCache();
   const loginFlows = createLoginFlowCoordinator({onAccountReplaced: (name) => catalogCache.invalidateProvider(name, {reason: 'account'})});
