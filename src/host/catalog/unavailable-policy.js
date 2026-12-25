@@ -54,8 +54,8 @@ function createUnavailablePolicyStore(file) {
   function get() {
     if (!file) return {...cachedValue};
     try {
-      const stat = fs.statSync(file);
-      const stamp = stat.mtimeMs + ':' + stat.size;
+      const stat = fs.statSync(file, {bigint: true});
+      const stamp = `${stat.ino}:${stat.mtimeNs}:${stat.size}`;
       if (stamp !== cachedStamp) {
         cachedValue = normalizeUnavailablePolicy(JSON.parse(fs.readFileSync(file, 'utf8')));
         cachedStamp = stamp;
@@ -84,8 +84,8 @@ function createUnavailablePolicyStore(file) {
         }
       } finally { fs.rmSync(tmp, {force: true}); }
       try {
-        const stat = fs.statSync(file);
-        cachedStamp = stat.mtimeMs + ':' + stat.size;
+        const stat = fs.statSync(file, {bigint: true});
+        cachedStamp = `${stat.ino}:${stat.mtimeNs}:${stat.size}`;
       } catch { cachedStamp = null; }
     }
     cachedValue = merged;
