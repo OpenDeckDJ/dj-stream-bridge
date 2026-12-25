@@ -13,6 +13,7 @@ const {createAudioSettingsStore} = require('../catalog/audio-settings');
 const {createUnavailablePolicyStore} = require('../catalog/unavailable-policy');
 const {createSlotAccountsStore} = require('../accounts/slot-accounts');
 const {createPlaylistOrderStore} = require('../catalog/playlist-order');
+const {createSectionRoutesStore} = require('../section-routes');
 const {createStandalonePluginsStore} = require('../standalone-plugins');
 const {collectPlaylistSnapshot} = require('../catalog/cache');
 const {createRecoveryEngine} = require('../system/recovery');
@@ -536,6 +537,9 @@ async function runMaintenance(argv) {
   const unavailablePolicy = services?.unavailablePolicy || createUnavailablePolicyStore(path.join(sharedDir, 'unavailable-policy.json'));
   const slotAccounts = services?.slotAccounts || createSlotAccountsStore(path.join(sharedDir, 'slot-accounts.json'));
   const playlistOrder = services?.playlistOrder || createPlaylistOrderStore(path.join(sharedDir, 'playlist-order.json'));
+  const sectionRoutes = services?.sectionRoutes || createSectionRoutesStore(path.join(sharedDir, 'section-routes.json'));
+  const feedEngine = services?.feedEngine || null;
+  const feedMatcher = services?.feedMatcher || null;
   const standalonePlugins = services?.standalonePlugins || standalonePluginsFallback;
   const gwCtrlMod = tryRequire('../../bridge/gateways/controller');
   const gateway = gwCtrlMod?.createGatewayController
@@ -727,16 +731,47 @@ async function runMaintenance(argv) {
     ? (ctx) => clientLogsMod.collectDjClientLogs(ctx)
     : null;
 
+  async function ensurePluginLoaded(providerId) {
+    if (!providerId) return false;
+    if (typeof host?.ensurePlugin === 'function') {
+      try { return await host.ensurePlugin(providerId); } catch {}
+    }
+    if (services) {
+      try { if (services.servicesFor(providerId, true)?.provider) return true; } catch {}
+      const file = resolvePluginFile(pluginsDir, providerId);
+      if (file) {
+        const loaded = loadPlugin(file);
+        const reg = buildRegistry([loaded], services.api, {cookieProvider: () => services.credentialsFor(providerId)});
+        if (reg[loaded.name] && typeof services.adoptProvider === 'function') {
+          services.adoptProvider(providerId, reg[loaded.name]);
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  async function listAllFeeds({refresh = false} = {}) {
+    if (!feedEngine) return {};
+    for (const p of installedPlugins(root)) {
+      if (p.virtualHostOnly) continue;
+      try { await ensurePluginLoaded(p.id); } catch {}
+    }
+    return feedEngine.listAllFeeds({refresh});
+  }
+
   let closing;
   const panel = await createPanelServer({
     startupVerification,
     port: options.port, stateDir, rootDir: root, sharedDir, collectClientLogs,
-    recovery, integration, registry, networkPlan, extraDomains, gateway, macHelper, slotAccounts, playlistOrder, standalonePlugins, clientPaths,
+    recovery, integration, registry, networkPlan, extraDomains, gateway, macHelper, slotAccounts, playlistOrder, sectionRoutes, feedEngine, feedMatcher, standalonePlugins, clientPaths,
     bindings: bindingApi(host?.bindings, root), accounts: accountsManager, audioSettings, unavailablePolicy, cacheRoot: path.join(root, '.state', 'cache'),
     pluginsDir, onOpenPluginsDir: () => openFolder(pluginsDir),
     onPickClientPath: (clientId) => integration.pickClientExecutable(clientId),
     onInstallPlugin: installPlugin,
     onSetPluginBinding: setPluginBinding,
+    onEnsurePlugin: ensurePluginLoaded,
+    onListFeeds: listAllFeeds,
     onSyncCatalog: syncCatalog,
     onListPlaylists: listProviderPlaylists,
     onGatewayState: reportGatewayState,

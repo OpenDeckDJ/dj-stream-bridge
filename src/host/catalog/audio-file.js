@@ -8,6 +8,7 @@ const {execFile} = require('node:child_process');
 const {promisify} = require('node:util');
 const {pipeline} = require('node:stream/promises');
 const {Readable} = require('node:stream');
+const {fileURLToPath} = require('node:url');
 const {bundledMediaTool} = require('./media-tools');
 const {assertBitrate} = require('./audio-settings');
 const {inspectMp3, parseMp3Header} = require('./mp3');
@@ -130,17 +131,56 @@ async function inspectAudio(file, inspectAac) {
     priming: clock ? timing.priming / clock : 0};
 }
 
+function resolveLocalAudioPath(source) {
+  if (!source || typeof source !== 'object' || source.trial) return null;
+  let candidate = null;
+  if (typeof source.localFile === 'string' && source.localFile.trim()) {
+    candidate = source.localFile.trim();
+  } else if (typeof source.url === 'string' && /^file:\/\//i.test(source.url.trim())) {
+    try { candidate = fileURLToPath(source.url.trim()); } catch { return null; }
+  }
+  if (!candidate || !path.isAbsolute(candidate) || candidate.includes('\0')) return null;
+  try {
+    const stat = fs.statSync(candidate);
+    if (!stat.isFile() || stat.size <= 0) return null;
+    return {file: candidate, size: stat.size};
+  } catch {
+    return null;
+  }
+}
+
+async function hashFileSha256(file) {
+  const hash = createHash('sha256');
+  const stream = fs.createReadStream(file);
+  for await (const chunk of stream) hash.update(chunk);
+  return hash.digest('hex');
+}
+
 // 下载、检查和交付使用同一份字节。签名地址、文件名及插件声明的档位均不参与媒体判定。
 async function withAudioFile(source, {dir, level, allowLow, record, inspectAac}, use) {
-  if (!/^https?:\/\//i.test(source?.url || '') || source.trial) {
+  const local = resolveLocalAudioPath(source);
+  if (!local && (!/^https?:\/\//i.test(source?.url || '') || source.trial)) {
     const error = Object.assign(new Error('没有可播放的完整音源'), {status: 403, code: 'PLAYBACK_UNAVAILABLE'});
     record?.('source', 'failed', {quality: level, allowLow, error});
     throw error;
   }
   const file = path.join(dir, randomUUID() + '.source.part');
   const started = Date.now();
-  let response, audio, action = 'download';
+  let response, audio, action = local ? 'source' : 'download';
   try {
+    if (local) {
+      // 复制到临时缓存文件（APFS 上 COPYFILE_FICLONE 零拷贝），绝不改动或删除用户原始本地文件。
+      await fs.promises.copyFile(local.file, file, fs.constants.COPYFILE_FICLONE);
+      const bytes = fs.statSync(file).size;
+      if (!bytes) throw incomplete();
+      const fingerprint = await hashFileSha256(file);
+      audio = await inspectAudio(file, inspectAac);
+      action = 'bitrate';
+      assertBitrate(audio, {allowLow});
+      record?.('source', 'ok', {started, quality: level, allowLow, audio, bytes});
+      action = null;
+      return await use({...audio, file, bytes, fingerprint});
+    }
     response = await fetch(source.url, {
       headers: {'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15', 'Accept-Encoding': 'identity'},
       signal: AbortSignal.timeout(120_000),
@@ -380,8 +420,15 @@ async function withLiveAudioFile(source, {dir, allowLow}, use) {
   }
 }
 
-// 曲库的文件音源带有 bitrate 字段，可为 null。持续流和授权试听沿用原来的传输与限时校验。
+// 曲库的文件音源带有 bitrate 字段，可为 null。本地文件音源同样经过完整性与码率校验后通过临时克隆交付。
 async function verifiedPlayback(source, settings, use, {allowLive = false} = {}) {
+  const local = resolveLocalAudioPath(source);
+  if (local) {
+    return withAudioFile(source, {dir: os.tmpdir(), allowLow: settings.allowLow()}, (audio) => use({
+      ...source, url: source.url || ('http://127.0.0.1/local/' + encodeURIComponent(path.basename(local.file))),
+      format: audio.format, mimeType: audio.mimeType, sampleRate: audio.sampleRate, bitrate: audio.bitrate, size: audio.bytes,
+    }, audio.file, null));
+  }
   if (!source?.url || source.trial || !Object.hasOwn(source, 'bitrate')) return use(source);
   if (allowLive) return withLiveAudioFile(source, {dir: os.tmpdir(), allowLow: settings.allowLow()}, use);
   return withAudioFile(source, {dir: os.tmpdir(), allowLow: settings.allowLow()}, audio => use({
@@ -389,4 +436,7 @@ async function verifiedPlayback(source, settings, use, {allowLive = false} = {})
   }, audio.file));
 }
 
-module.exports = {withAudioFile, inspectAudio, parseFlacHeader, parseMp3Header, fileInput, isLc, gaplessTiming, verifiedPlayback};
+module.exports = {
+  withAudioFile, inspectAudio, parseFlacHeader, parseMp3Header,
+  fileInput, isLc, gaplessTiming, verifiedPlayback, resolveLocalAudioPath, hashFileSha256,
+};

@@ -10,10 +10,11 @@ const {createAudioSettingsStore} = require('../catalog/audio-settings');
 const {createUnavailablePolicyStore} = require('../catalog/unavailable-policy');
 const {createSlotAccountsStore} = require('../accounts/slot-accounts');
 const {createPlaylistOrderStore} = require('../catalog/playlist-order');
+const {createSectionRoutesStore, normalizeRoute} = require('../section-routes');
 const {createClientPathsStore} = require('../system/client-paths');
 const {recordDiagnostic, readDiagnostics} = require('../diagnostics');
 const {writeDesktopLog} = require('./desktop-log');
-const {version: APP_VERSION = '1.0.8'} = require('../../../package.json');
+const {version: APP_VERSION = '1.2.0'} = require('../../../package.json');
 
 const BODY_LIMIT = 64 * 1024;
 const PLUGIN_UPLOAD_LIMIT = 2 * 1024 * 1024;
@@ -115,6 +116,11 @@ function createPanelServer(options = {}) {
   const playlistOrder = options.playlistOrder || createPlaylistOrderStore(
     options.playlistOrderFile || (options.stateDir ? path.join(options.stateDir, 'playlist-order.json') : null),
   );
+  const sectionRoutes = options.sectionRoutes || createSectionRoutesStore(
+    options.sectionRoutesFile || (options.sharedDir ? path.join(options.sharedDir, 'section-routes.json') : (options.stateDir ? path.join(options.stateDir, 'section-routes.json') : null)),
+  );
+  const feedEngine = options.feedEngine || null;
+  const feedMatcher = options.feedMatcher || null;
   const clientPaths = options.clientPaths || createClientPathsStore(
     options.clientPathsFile || (options.sharedDir ? path.join(options.sharedDir, 'client-paths.json') : (options.stateDir ? path.join(options.stateDir, 'client-paths.json') : null)),
   );
@@ -982,6 +988,153 @@ function createPanelServer(options = {}) {
       const result = await accounts.logout(match[1]);
       note(res, {kind: 'logout', affected: (result.affected || []).length}, {count: (result.affected || []).length});
       return ok(res, {...result, bindings: bindings.snapshot()});
+    }
+    if (m === 'GET' && r === '/panel/v1/sections') {
+      const refresh = url.searchParams.get('refresh') === '1';
+      const view = bindingsView();
+      const providers = view.providerOptions.filter((p) => p.installed && !p.virtualHostOnly).map(({id, displayName, authKind}) => ({id, displayName, authKind}));
+      let feeds = {};
+      if (typeof options.onListFeeds === 'function') {
+        try { feeds = await options.onListFeeds({refresh}); } catch {}
+      } else if (feedEngine) {
+        try { feeds = await feedEngine.listAllFeeds({refresh}); } catch {}
+      }
+      const targetClients = ['*', ...new Set([
+        ...discovered.map((c) => c.clientId),
+        ...view.clients.map((c) => c.client),
+      ])].filter((c) => !(process.platform === 'win32' && c === 'crossdj'));
+      const targets = [];
+      for (const client of targetClients) {
+        const slots = client === '*'
+          ? ['one', 'two']
+          : (registry.slotsForClient?.(client) || ['one', 'two']);
+        const slotMeta = client === '*'
+          ? {one: {label: '入口 1'}, two: {label: '入口 2'}}
+          : (bindings.slotMeta?.(client) || registry.slotMetaFor(client));
+        const sections = typeof registry.sectionsForClient === 'function' ? registry.sectionsForClient(client) : [];
+        const boundRow = view.clients.find((c) => c.client === client);
+        const boundSlots = {};
+        for (const s of boundRow?.slots || []) if (s.providerId) boundSlots[s.slot] = s.providerId;
+        targets.push({
+          client,
+          displayName: client === '*' ? '全部软件通用' : (discovered.find((c) => c.clientId === client)?.displayName || client),
+          slots: slots.map((slot) => ({
+            slot,
+            label: slotMeta?.[slot]?.label || slot,
+            providerId: boundSlots[slot] || null,
+            sections: sections.filter((sec) => sec.slot === slot),
+          })).filter((s) => s.sections.length > 0),
+        });
+      }
+      const snap = sectionRoutes.snapshot();
+      return ok(res, {
+        revision: snap.revision,
+        routes: snap.routes,
+        providers,
+        feeds,
+        targets: targets.filter((t) => t.slots.length > 0),
+        matchStats: feedMatcher?.stats?.() || {matched: 0, unmatched: 0, pairs: []},
+      });
+    }
+    if (m === 'PUT' && r === '/panel/v1/sections/route') {
+      res.panelAction = 'section_route';
+      const body = await jsonBody(req);
+      const client = typeof body.client === 'string' ? body.client.trim().toLowerCase() : '';
+      const slot = typeof body.slot === 'string' ? body.slot.trim().toLowerCase() : '';
+      const section = typeof body.section === 'string' ? body.section.trim().toLowerCase() : '';
+      const routeInput = body.route === undefined ? null : body.route;
+      const saved = sectionRoutes.set(client, slot, section, routeInput);
+      if (saved.route && typeof options.onEnsurePlugin === 'function') {
+        const toLoad = new Set(saved.route.sources.map((s) => s.provider));
+        if (saved.route.matchProvider) toLoad.add(saved.route.matchProvider);
+        for (const pid of toLoad) {
+          try { await options.onEnsurePlugin(pid); } catch {}
+        }
+      }
+      feedEngine?.clearCache?.();
+      if (typeof options.onSyncCatalog === 'function') {
+        try { await options.onSyncCatalog(); } catch {}
+      }
+      note(res, {kind: 'section_route', key: saved.key, active: Boolean(saved.route)});
+      const snap = sectionRoutes.snapshot();
+      return ok(res, {saved, revision: snap.revision, routes: snap.routes, matchStats: feedMatcher?.stats?.() || {matched: 0, unmatched: 0, pairs: []}});
+    }
+    if (m === 'POST' && r === '/panel/v1/sections/preview') {
+      res.panelAction = 'section_preview';
+      if (!feedEngine) return fail(res, 501, 'UNSUPPORTED', '当前运行模式不支持板块试读预览');
+      const body = await jsonBody(req);
+      const client = typeof body.client === 'string' ? body.client.trim().toLowerCase() : '*';
+      const slot = typeof body.slot === 'string' ? body.slot.trim().toLowerCase() : 'two';
+      const section = typeof body.section === 'string' ? body.section.trim().toLowerCase() : 'preview';
+      const route = normalizeRoute(body.route);
+      const limit = Math.min(Math.max(Number(body.limit) || 5, 1), 10);
+      const forceRematch = body.forceRematch === true;
+      if (typeof options.onEnsurePlugin === 'function') {
+        const toLoad = new Set(route.sources.map((s) => s.provider));
+        if (route.matchProvider) toLoad.add(route.matchProvider);
+        for (const pid of toLoad) {
+          try { await options.onEnsurePlugin(pid); } catch {}
+        }
+      }
+      const started = Date.now();
+      const result = await feedEngine.executeSectionRoute({
+        client: client === '*' ? null : client,
+        slot,
+        section,
+        route,
+        routeRevision: Date.now(),
+        primaryProvider: typeof body.primaryProvider === 'string' && body.primaryProvider ? body.primaryProvider : null,
+        limit,
+        offset: 0,
+        forceRematch,
+      });
+      const items = (result?.items || []).slice(0, limit).map((item) => {
+        if (result.kind === 'collections') {
+          return {
+            kind: 'collection',
+            id: item.id,
+            title: item.title || '',
+            provider: item.provider || '',
+            feed: item.feed || '',
+            trackCount: item.trackCount || 0,
+          };
+        }
+        const artist = Array.isArray(item.artists) ? item.artists.map((a) => a?.name || '').filter(Boolean).join(', ') : '';
+        return {
+          kind: 'track',
+          id: item.id,
+          title: item.title || '',
+          artist,
+          album: item.album?.title || '',
+          provider: item.provider || '',
+          durationMs: item.durationMs || 0,
+          availability: item.availability || 'full',
+          matchedFrom: item._matchedFrom || null,
+        };
+      });
+      return ok(res, {
+        kind: result?.kind || 'tracks',
+        mode: result?.mode || route.mode,
+        total: result?.total ?? items.length,
+        activeSource: result?.activeSource || null,
+        activeSources: result?.activeSources || null,
+        items,
+        elapsedMs: Date.now() - started,
+        matchStats: feedMatcher?.stats?.() || {matched: 0, unmatched: 0, pairs: []},
+      });
+    }
+    if (m === 'POST' && r === '/panel/v1/sections/rematch') {
+      res.panelAction = 'section_rematch';
+      if (!feedMatcher) return ok(res, {deleted: 0, matchStats: {matched: 0, unmatched: 0, pairs: []}});
+      const body = await jsonBody(req);
+      const cleared = feedMatcher.clear({
+        sourceProvider: typeof body.sourceProvider === 'string' && body.sourceProvider ? body.sourceProvider : null,
+        targetProvider: typeof body.targetProvider === 'string' && body.targetProvider ? body.targetProvider : null,
+        sourceRawId: typeof body.sourceRawId === 'string' && body.sourceRawId ? body.sourceRawId : null,
+      });
+      feedEngine?.clearCache?.();
+      note(res, {kind: 'section_rematch', deleted: cleared.deleted});
+      return ok(res, {deleted: cleared.deleted, matchStats: feedMatcher.stats()});
     }
     if (m === 'GET' && r === '/panel/v1/playlists/order') {
       const view = bindingsView();

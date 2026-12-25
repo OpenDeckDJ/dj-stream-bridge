@@ -55,7 +55,14 @@ function createSeratoIds(idMapPath) {
     throw Object.assign(new Error('Unknown Serato track ID'), {code: 'NOT_FOUND'});
   }
 
-  return {clientId, realId, close: () => db.close()};
+  function lookup(value) {
+    const id = String(value);
+    if (!/^-?\d+$/.test(id)) return null;
+    const match = byNumber.get(Number(id));
+    return match ? {provider: match.provider, raw: match.raw} : null;
+  }
+
+  return {clientId, realId, lookup, close: () => db.close()};
 }
 
 module.exports = {createSeratoIds};

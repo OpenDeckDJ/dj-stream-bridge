@@ -23,8 +23,9 @@ dj-stream-bridge/
 │   │   ├── bindings.js       # Client & slot binding snapshots
 │   │   ├── router.js         # Loopback socket-owner router (via routepeer)
 │   │   ├── slots.js          # /v1/slots HTTP routing
-│   │   ├── entries.js        # Declarative entry registry & on-demand network plan
-│   │   ├── catalog/          # formats, serato-ids, read/write/cache, online-source, source-ids, playback, media, audio-settings
+│   │   ├── entries.js        # Declarative entry registry, verified client sections & on-demand network plan
+│   │   ├── section-routes.js # shared/section-routes.json store with hot-reload
+│   │   ├── catalog/          # formats, serato-ids, feeds, feed-matcher, audio-file, read/write/cache, online-source, source-ids, playback, media, audio-settings
 │   │   ├── accounts/         # login-flows, slot-accounts (B2B multi-account & VIP delegation)
 │   │   ├── panel/            # server.js, controller.js, public/{index.html,app.js,style.css}
 │   │   └── system/           # integration, certificates (pure-Node CA), recovery, installed-clients
@@ -39,6 +40,7 @@ dj-stream-bridge/
 │   ├── virtualdj/            # C++ VirtualDJ OnlineSource plugin (with build.js)
 │   ├── macos-netext/         # Reserved scaffold: macOS Network Extension transparent proxy
 │   └── windows-network/      # Reserved scaffold: Windows WFP redirect headers & design notes
+├── examples/                 # Ready-to-run plugin templates: local-folder-plugin.js & custom-feed-plugin.js
 ├── plugins/                  # Gitignored: strictly one self-contained *.js file per music provider
 ├── scripts/                  # export-public.sh, package-release.js, validate-plugin.js
 └── test/                     # test/host/ (runs in public export too) & test/bridge/ (gateways, accounts, rollback)
@@ -84,6 +86,8 @@ sequenceDiagram
 4. **Shared Cross-Process Configs**:
    - `shared/audio-settings.json`: global quality (`lossless` / `exhigh` / `standard`) & client quality override, live-shared across panel, `:17650`, and `:443`.
    - `shared/slot-accounts.json`: per `<client>:<slot>` `{libraryProfileIds, playbackProfileId, mergeLabel}` for B2B merged playlists and VIP playback delegation with isolated audio cache buckets.
+   - `shared/section-routes.json`: per `<client>:<slot>:<section>` (with `*:<slot>:<section>` global default) routing config supporting `mode` (`single` / `fallback` / `merge` / `subfolders`), ordered `sources`, `dedupe`, `labelPrefix`, `limitPerSource`, and `matchProvider`.
+   - `shared/feed-matches.sqlite`: persistent metadata pre-resolution store keyed by `(source_provider, source_raw_id, target_provider)` so matched metadata-only tracks load with zero redundant search calls.
 
 ---
 
@@ -113,14 +117,37 @@ module.exports = {
       getUserPlaylists: async (uid, {limit, offset, signal}) => ({items: [], total: 0, limit, offset}),
       getPlaylistTracks: async (id, {limit, offset, signal}) => ({items: [], total: 0, limit, offset}),
       resolvePlayback: async (id, {authenticated, level, allowLow}) => ({url: '', format: 'flac', mimeType: 'audio/flac', bitrate: 999000}),
+      // Local audio files are also supported:
+      // return { localFile: '/abs/path/track.flac', format: 'flac', mimeType: 'audio/flac' }
+      // The host always CoW-clones local files into temp cache before inspection/remux and never moves or deletes originals.
+
+      // Optional (v1.2): expose custom section feeds (feed-only plugins may omit searchTracks & resolvePlayback)
+      listFeeds: async () => ([
+        {id: 'daily', title: 'Daily Picks', kind: 'tracks', group: 'Discovery', auth: 'none', metadataOnly: false},
+        {id: 'sets', title: 'Custom Sets', kind: 'collections', group: 'Playlists', auth: 'none'},
+      ]),
+      readFeed: async (feedId, {uid, limit, offset, cursor, childId, seedTrack, signal}) => ({
+        items: [],
+        total: 0,
+        nextCursor: null,
+      }),
       // Optional: searchPlaylists / getPlaylist / getLikedTracks / createPlaylist / updatePlaylist / deletePlaylist / addPlaylistTracks / removePlaylistTracks
     };
   },
 };
 ```
 
+> **v1.2 Extensibility Notes**:
+> 1. **Built-in Feeds**: Without editing existing plugins, the host automatically synthesizes `builtin:liked`, `builtin:chart`, `builtin:playlists`, and `builtin:curated` for any plugin implementing those methods.
+> 2. **Cross-Provider ID & Cache Isolation**: Primary provider track IDs and existing Hot Cues stay untouched. Tracks routed from secondary plugins receive isolated IDs and play under their owning provider's account and cache directory.
+> 3. **Read-Only Virtual Collections**: Collections emitted by `subfolders` or `collections` feeds are strictly read-only; mutation endpoints return `403 readonly_collection` without touching cloud playlists.
+> 4. **Persistent Metadata Matching**: Feeds declaring `metadataOnly: true` resolve against `matchProvider` with bounded concurrency (`score >= 0.95`) and persist locked matches in `shared/feed-matches.sqlite`.
+> 5. **Starter Templates**: See [examples/local-folder-plugin.js](../examples/local-folder-plugin.js) and [examples/custom-feed-plugin.js](../examples/custom-feed-plugin.js).
+
 ```bash
 npm run validate:plugin -- ./plugins/my-provider.js
+npm run validate:plugin -- ./examples/local-folder-plugin.js
+npm run validate:plugin -- ./examples/custom-feed-plugin.js
 ./scripts/export-public.sh /path/to/empty-dir --verify
 ```
 

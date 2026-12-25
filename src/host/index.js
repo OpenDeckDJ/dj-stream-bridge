@@ -13,6 +13,7 @@ const {createCatalogCache} = require('./catalog/cache');
 const {createCatalogWriter} = require('./catalog/write');
 const {createAudioSettingsStore} = require('./catalog/audio-settings');
 const {createStandalonePluginsStore} = require('./standalone-plugins');
+const {createSectionRoutesStore} = require('./section-routes');
 
 const closeServer = (server) => (typeof server?.close === 'function' ? new Promise((r) => { server.close(r); server.closeAllConnections?.(); }) : Promise.resolve());
 
@@ -45,9 +46,33 @@ function createPluginLoader({dir, catalogBase, transport, pluginOptions, service
       let closed = false;
       resource = {async close() { if (!closed) { closed = true; await provider?.close?.(); } }};
       track?.(resource);
-      if (typeof provider.searchTracks !== 'function') throw Object.assign(new Error('缺少 searchTracks'), {code: 'PLUGIN_INVALID'});
+      if (typeof provider.searchTracks !== 'function' && !(typeof provider.listFeeds === 'function' && typeof provider.readFeed === 'function')) {
+        throw Object.assign(new Error('缺少 searchTracks 或 listFeeds/readFeed'), {code: 'PLUGIN_INVALID'});
+      }
     } catch (e) { if (resource) e.resource = resource; throw e; }
     return {entry: {name, provider, chartId: loaded.chartPlaylistId, localApi: loaded.localApi === true}, resource};
+  }
+
+  function ensureLoadedSync(name) {
+    if (!name || plugins.current.has(name)) {
+      const entry = plugins.current.get(name);
+      if (entry && typeof services?.adoptProvider === 'function' && !adopted.has(name)) {
+        services.adoptProvider(name, entry.provider);
+        adopted.add(name);
+      }
+      return Boolean(entry);
+    }
+    if (!installedNames(dir).has(name)) return false;
+    const p = openPlugin(name, null, {fresh: false});
+    const next = new Map(plugins.current);
+    next.set(name, p.entry);
+    plugins.current = next;
+    managed.set(name, p.resource);
+    if (typeof services?.adoptProvider === 'function') {
+      services.adoptProvider(name, p.entry.provider);
+      adopted.add(name);
+    }
+    return true;
   }
 
   async function ensureLoaded(name, {fresh = false} = {}) {
@@ -160,7 +185,7 @@ function createPluginLoader({dir, catalogBase, transport, pluginOptions, service
     }
   }
 
-  return {plugins, prepare, closePlugins, materialize, reloadPlugin, ensureLoaded};
+  return {plugins, prepare, closePlugins, materialize, reloadPlugin, ensureLoaded, ensureLoadedSync};
 }
 
 async function startPluginHost({
@@ -240,6 +265,15 @@ async function startPluginHost({
     for (const name of standalone.list()) {
       try { await loader.ensureLoaded(name); }
       catch (e) { console.error('独立插件 ' + name + ' 启动失败 [' + (e.code || 'PLUGIN_INVALID') + ']：' + e.message); }
+    }
+    const sectionRoutes = services?.sectionRoutes
+      || createSectionRoutesStore(path.join(resolvedSharedDir, 'section-routes.json'));
+    const installedSet = installedNames(dir);
+    services?.setProviderLoader?.(loader.ensureLoadedSync);
+    for (const name of sectionRoutes.referencedProviders()) {
+      if (!installedSet.has(name)) continue;
+      try { await loader.ensureLoaded(name); }
+      catch (e) { console.error('板块编排插件 ' + name + ' 启动失败 [' + (e.code || 'PLUGIN_INVALID') + ']：' + e.message); }
     }
     server = await listenCatalogRouter(new Map(), (client) => {
       const h = slotHandler(

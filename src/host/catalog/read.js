@@ -22,6 +22,7 @@ function capabilitiesOf(name, provider) {
     userPlaylists: has('getUserPlaylists'),
     likedTracks: has('getLikedTracks'),
     playback: has('resolvePlayback'),
+    feeds: has('listFeeds') && has('readFeed'),
     writes: {
       createPlaylist: has('createPlaylist'),
       updatePlaylist: has('updatePlaylist'),

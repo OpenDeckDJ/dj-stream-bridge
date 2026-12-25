@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const https = require('node:https');
-const {inspectAudio, parseFlacHeader, parseMp3Header, isLc} = require('../../host/catalog/audio-file');
+const {inspectAudio, parseFlacHeader, parseMp3Header, isLc, resolveLocalAudioPath, hashFileSha256} = require('../../host/catalog/audio-file');
 const {serveLiveStream} = require('../../host/catalog/media');
 const {createEncoder} = require('./audio-source');
 const {inspectAac} = require('./aac-fmp4');
@@ -278,13 +278,81 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
     catch (error) { if (String(id).includes(':')) throw error; return catalog.playlist(primary + ':' + id); }
   }
 
+  const foreignHelpers = new Map();
+  function targetForProvider(ownerProvider) {
+    const name = ownerProvider && ownerProvider !== primary ? ownerProvider : primary;
+    if (name === primary) return {providerName: primary, provider, catalog, gw};
+    if (!foreignHelpers.has(name)) {
+      const svc = services.servicesFor(name);
+      const helper = createGatewayHelpers({services, primary: name, catalog: svc.catalog, libraryCache, logPath, cacheScope: 'tidal-' + name});
+      foreignHelpers.set(name, {providerName: name, provider: svc.provider, catalog: svc.catalog, gw: helper});
+    }
+    return foreignHelpers.get(name);
+  }
+
+  function resolveAnyTrackRef(id) {
+    if (typeof catalog.lookupTrackId === 'function') {
+      const hit = catalog.lookupTrackId(id);
+      if (hit && hit.provider && hit.raw) return {provider: hit.provider, rawId: hit.raw};
+    }
+    return {provider: primary, rawId: catalog.resolveTrackId(id)};
+  }
+
+  function projectFeedTrack(row) {
+    if (!row || typeof row !== 'object') return null;
+    const owner = typeof row.provider === 'string' && row.provider ? row.provider : primary;
+    const projected = typeof catalog.projectTrackFor === 'function'
+      ? catalog.projectTrackFor(owner, row)
+      : {...row, id: row.id};
+    const matchState = unavailableMatcher.getCachedMatch(owner, String(row.id));
+    const next = applyUnavailablePolicy(projected, unavailablePolicy.get(), matchState, {allowHide: true});
+    return next ? trackBody(next) : null;
+  }
+
+  const virtualPlaylists = new Map();
+  const virtualEntities = new Map();
+  function registerVirtualPlaylist(col, section = 'featured') {
+    const uuid = col.virtualUuid || services?.feedEngine?.deterministicUuid?.(`${primary}:${section}:${col.id}`) || col.id;
+    const entry = {...col, uuid, section};
+    if (virtualPlaylists.size >= 512) virtualPlaylists.delete(virtualPlaylists.keys().next().value);
+    virtualPlaylists.set(String(uuid).toLowerCase(), entry);
+    return playlistBody({
+      uuid,
+      title: col.title,
+      numberOfTracks: col.trackCount || 0,
+      description: col.description || '',
+      image: col.cover ? 'n2_' + Buffer.from(col.cover, 'utf8').toString('hex') : null,
+      type: section === 'featured' || section === 'genres' || section === 'moods' ? 'EDITORIAL' : 'USER',
+      readonly: true, owned: false, editable: false, deletable: false,
+      creator: {id: 2, name: col.provider || 'bridge'},
+    });
+  }
+  function registerVirtualEntity(col, kind) {
+    const numId = safeInt31('ve:' + kind + ':' + col.id, 1);
+    if (virtualEntities.size >= 512) virtualEntities.delete(virtualEntities.keys().next().value);
+    virtualEntities.set(String(numId), {...col, numId, kind});
+    const cover = col.cover ? 'n2_' + Buffer.from(col.cover, 'utf8').toString('hex') : null;
+    if (kind === 'artist') {
+      return {id: numId, name: col.title || '艺人', picture: cover, type: 'MAIN', url: 'https://listen.tidal.com/artist/' + numId};
+    }
+    return {
+      id: numId, title: col.title || '专辑', numberOfTracks: col.trackCount || 0, numberOfVolumes: 1,
+      duration: 0, cover: cover || 'none', videoCover: null, releaseDate: '2020-01-01',
+      artist: {id: 1, name: col.provider || 'bridge', type: 'MAIN'},
+      artists: [{id: 1, name: col.provider || 'bridge', type: 'MAIN'}],
+      audioQuality: 'LOSSLESS', allowStreaming: true, streamReady: true,
+    };
+  }
+
   async function playbackSource(id, level, {trackPromise} = {}) {
     const started = Date.now();
-    const account = gw.playbackAccount();
-    const run = (fn) => (typeof services.withAccount === 'function' ? services.withAccount(account ? {...account, provider: primary} : null, fn) : fn());
+    const ref = resolveAnyTrackRef(id);
+    const t = targetForProvider(ref.provider);
+    const account = t.gw.playbackAccount();
+    const run = (fn) => (typeof services.withAccount === 'function' ? services.withAccount(account ? {...account, provider: t.providerName} : null, fn) : fn());
     let source;
     try {
-      const rawId = catalog.resolveTrackId(id);
+      const rawId = ref.rawId;
       let checked;
       if (trackPromise) {
         try {
@@ -297,30 +365,30 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
             ? {state: 'unavailable', track: null} : {state: 'ok', track: null};
         }
       } else {
-        checked = await inspectTrackAvailability(catalog, id, run);
+        checked = await inspectTrackAvailability(t.catalog, id, run);
       }
       if (checked.state === 'preview') {
         throw Object.assign(new Error('曲目不可播放'), {status: 403, code: 'PLAYBACK_UNAVAILABLE'});
       }
       const policy = unavailablePolicy.get();
-      const cachedMatch = unavailableMatcher.getCachedMatch(primary, rawId);
+      const cachedMatch = unavailableMatcher.getCachedMatch(t.providerName, rawId);
       if (checked.state === 'unavailable' && (!policy.autoMatch || cachedMatch === null)) {
         throw Object.assign(new Error('曲目不可播放'), {status: 403, code: 'PLAYBACK_UNAVAILABLE'});
       }
       const allowLow = audioSettings.allowLow();
       const opts = {authenticated: Boolean(account), level, allowLow};
       source = await unavailableMatcher.resolveWithFallback({
-        provider, providerName: primary, rawId,
+        provider: t.provider, providerName: t.providerName, rawId,
         origTrack: checked.track ? {...checked.track, id: String(rawId)} : null,
         opts, run, skipOriginal: checked.state === 'unavailable',
-        resolveOriginal: () => run(() => provider.resolvePlayback(rawId, opts)),
+        resolveOriginal: () => run(() => t.provider.resolvePlayback(rawId, opts)),
       });
     } catch (error) {
       record(error?.code === 'PLAYBACK_LOW_BITRATE' ? 'bitrate' : 'source', 'failed', {started, quality: level, error});
-      if (account && ['UPSTREAM_RISK_CONTROL', 'ACCESS_DENIED', 'LOGIN_REQUIRED'].includes(error?.code)) markAccountInvalid();
+      if (t.providerName === primary && account && ['UPSTREAM_RISK_CONTROL', 'ACCESS_DENIED', 'LOGIN_REQUIRED'].includes(error?.code)) markAccountInvalid();
       throw error;
     }
-    return source;
+    return {source, owner: t.providerName, rawId: ref.rawId};
   }
 
   function manifestFor(id, container) {
@@ -364,7 +432,10 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
   }
 
   const encode = createEncoder(ffmpegBin, observeFfmpeg);
-  const streamKey = (id, level) => gw.playbackCacheScope(level, audioSettings.allowLow()) + ':' + id;
+  const streamKey = (id, level, owner = primary) => {
+    const t = targetForProvider(owner);
+    return t.providerName + ':' + t.gw.playbackCacheScope(level, audioSettings.allowLow()) + ':' + id;
+  };
 
   function commitCachedFile(temp, file, fingerprint, container, started) {
     const hit = readAudioCache(file, fingerprint);
@@ -423,8 +494,9 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
   // 对无损直通 FLAC 采用「先验头、边下边传并落盘缓存」：
   // 读完真实 fLaC STREAMINFO + 首帧同步头即立刻返回 playbackinfo（~200ms），
   // 同一条上游连接继续流式喂给 /stream/*.flac 并写入磁盘缓存，非直通或非 FLAC 回退到完整校验/转码。
-  async function downloadAndPrepare(req, id, quality, level, key, source, allowLow) {
-    if (!/^https?:\/\//i.test(source?.url || '') || source.trial) {
+  async function downloadAndPrepare(req, id, quality, level, key, source, allowLow, owner = primary) {
+    const local = resolveLocalAudioPath(source);
+    if (!local && (!/^https?:\/\//i.test(source?.url || '') || source.trial)) {
       const error = Object.assign(new Error('没有可播放的完整音源'), {status: 403, code: 'PLAYBACK_UNAVAILABLE'});
       record('source', 'failed', {quality: level, allowLow, error});
       throw error;
@@ -434,9 +506,40 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
     const abortCtrl = new AbortController();
     const timeoutTimer = setTimeout(() => abortCtrl.abort(), 120_000);
     timeoutTimer.unref?.();
-    let response, audio, action = 'download', sink = null, sinkError = null, handoffToLive = false;
+    let response, audio, action = local ? 'source' : 'download', sink = null, sinkError = null, handoffToLive = false;
     const getSinkErr = () => sinkError;
     try {
+      if (local) {
+        clearTimeout(timeoutTimer);
+        await fs.promises.copyFile(local.file, partFile, fs.constants.COPYFILE_FICLONE);
+        const bytesLoaded = fs.statSync(partFile).size;
+        if (!bytesLoaded) throw Object.assign(new Error('音源不完整'), {code: 'INCOMPLETE_AUDIO'});
+        audio = await inspectAudio(partFile, inspectAac);
+        action = 'bitrate';
+        assertBitrate(audio, {allowLow});
+        record('source', 'ok', {started, quality: level, allowLow, audio, bytes: bytesLoaded});
+        action = null;
+        const finishStarted = Date.now();
+        const {container, declared, direct} = planFor(req, audio, quality);
+        const file = path.join(resolvedAudioDir, owner + '-' + encodeURIComponent(key) + '.' + container);
+        const fingerprint = await hashFileSha256(partFile);
+        const hit = readAudioCache(file, fingerprint);
+        record('cache_read', hit ? 'hit' : 'miss', {started: finishStarted, format: container});
+        if (!hit) {
+          const temp = direct ? partFile : partFile + '.' + container + '.part';
+          try {
+            if (!direct) {
+              await encode({...audio, file: partFile, bytes: bytesLoaded, fingerprint}, container, temp);
+              const output = await inspectAudio(temp, inspectAac);
+              if (output.format !== container || (container === 'm4a' && !isLc(output))) {
+                throw Object.assign(new Error('转换后的音频格式无效'), {code: 'UNSUPPORTED_TYPE'});
+              }
+            }
+            commitCachedFile(temp, file, fingerprint, container, finishStarted);
+          } finally { if (!direct) fs.rmSync(temp, {force: true}); }
+        }
+        return {file, container, declared, fingerprint, at: Date.now()};
+      }
       response = await fetch(source.url, {
         headers: {'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15', 'Accept-Encoding': 'identity'},
         signal: abortCtrl.signal,
@@ -504,8 +607,8 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
 
       if (liveDirectAudio) {
         const {audio: directAudio, plan} = liveDirectAudio;
-        const file = path.join(resolvedAudioDir, primary + '-' + encodeURIComponent(key) + '.' + plan.container);
-        if (key !== streamKey(id, level)) {
+        const file = path.join(resolvedAudioDir, owner + '-' + encodeURIComponent(key) + '.' + plan.container);
+        if (key !== streamKey(id, level, owner)) {
           throw Object.assign(new Error('播放设置已变更'), {status: 403, code: 'PLAYBACK_UNAVAILABLE'});
         }
         record('source', 'ok', {started, quality: level, allowLow, audio: directAudio, bytes: knownExpected});
@@ -567,7 +670,7 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
             }
             record('download', 'ok', {started, httpStatus: response.status, bytes: bytesLoaded});
             const fingerprint = hash.digest('hex');
-            if (key === streamKey(id, level)) {
+            if (key === streamKey(id, level, owner)) {
               commitCachedFile(partFile, file, fingerprint, plan.container, started);
               live.readyFile = file;
               live.fingerprint = fingerprint;
@@ -610,7 +713,7 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
 
       const finishStarted = Date.now();
       const {container, declared, direct} = planFor(req, audio, quality);
-      const file = path.join(resolvedAudioDir, primary + '-' + encodeURIComponent(key) + '.' + container);
+      const file = path.join(resolvedAudioDir, owner + '-' + encodeURIComponent(key) + '.' + container);
       const fingerprint = hash.digest('hex');
       const hit = readAudioCache(file, fingerprint);
       record('cache_read', hit ? 'hit' : 'miss', {started: finishStarted, format: container});
@@ -635,7 +738,7 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
           record('cache_write', 'ok', {started: finishStarted, format: container, bytes: fs.statSync(file).size});
         } finally { if (!direct) fs.rmSync(temp, {force: true}); }
       }
-      if (key !== streamKey(id, level)) {
+      if (key !== streamKey(id, level, owner)) {
         throw Object.assign(new Error('播放设置已变更'), {status: 403, code: 'PLAYBACK_UNAVAILABLE'});
       }
       return {file, container, declared, fingerprint, at: Date.now()};
@@ -651,7 +754,9 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
   }
 
   async function preparePlayback(req, id, quality, level, {trackPromise} = {}) {
-    const key = streamKey(id, level);
+    const ref = resolveAnyTrackRef(id);
+    const owner = ref.provider;
+    const key = streamKey(id, level, owner);
     const jobKey = key + ':' + wantsFlac(req) + ':' + quality;
     if (jobs.has(jobKey)) return jobs.get(jobKey);
     const prev = streamSources.get(key);
@@ -659,10 +764,10 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
     streamSources.delete(key);
     const job = (async () => {
       const allowLow = audioSettings.allowLow();
-      const source = await playbackSource(id, level, {trackPromise});
+      const {source} = await playbackSource(id, level, {trackPromise});
       resolvedAudioDir = ensureWritableCacheDir(resolvedAudioDir, fallbackAudioDir);
       maybePrune();
-      return downloadAndPrepare(req, id, quality, level, key, source, allowLow);
+      return downloadAndPrepare(req, id, quality, level, key, source, allowLow, owner);
     })();
     jobs.set(jobKey, job);
     try { return await job; } finally { jobs.delete(jobKey); }
@@ -671,7 +776,8 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
   async function serveStream(req, res, id, quality, ext) {
     const effectiveQuality = quality || recallQuality(req, id);
     const level = sourceLevel(effectiveQuality, req);
-    const key = streamKey(id, level);
+    const ref = resolveAnyTrackRef(id);
+    const key = streamKey(id, level, ref.provider);
     let item = streamSources.get(key);
     const liveValid = Boolean(item?.live && !item.live.error && (!item.live.done || item.live.readyFile));
     if (!item || item.container !== ext || Date.now() - item.at > 1_800_000
@@ -761,7 +867,11 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
         return json(res, 201, pl), true;
       }
       if (playlistRoute) {
-        const id = stripPlaylistPrefix(decodeURIComponent(playlistRoute[1])), pid = rawPid(id);
+        const rawUuid = decodeURIComponent(playlistRoute[1]);
+        if (virtualPlaylists.has(rawUuid.toLowerCase()) || rawUuid.startsWith('vf:')) {
+          return json(res, 403, {error: '自定义虚拟歌单不支持修改', code: 'readonly_collection'}), true;
+        }
+        const id = stripPlaylistPrefix(rawUuid), pid = rawPid(id);
         if (['POST', 'PUT', 'PATCH'].includes(req.method)) {
           await run(() => commitCatalogWrite({...base, op: 'update', playlistId: pid, catalogPlaylistId: id, name: title}));
           gw.onLibraryMutated?.();
@@ -774,14 +884,22 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
         }
       }
       if (itemsRoute && req.method === 'POST') {
-        const id = stripPlaylistPrefix(decodeURIComponent(itemsRoute[1]));
+        const rawUuid = decodeURIComponent(itemsRoute[1]);
+        if (virtualPlaylists.has(rawUuid.toLowerCase()) || rawUuid.startsWith('vf:')) {
+          return json(res, 403, {error: '自定义虚拟歌单不支持添加曲目', code: 'readonly_collection'}), true;
+        }
+        const id = stripPlaylistPrefix(rawUuid);
         const trackIds = parseTrackIds(body.trackIds ?? body.trackId ?? q?.get('trackIds') ?? q?.get('trackId'));
         const r = await run(() => commitCatalogWrite({...base, op: 'add', playlistId: rawPid(id), catalogPlaylistId: id, trackIds}));
         gw.onLibraryMutated?.();
         return json(res, 200, {version: Date.now(), itemIds: [], totalNumberOfItems: Number.isFinite(r.count) ? r.count : null, changed: Number.isFinite(r.added) ? r.added : null}), true;
       }
       if (itemRoute && req.method === 'DELETE') {
-        const id = stripPlaylistPrefix(decodeURIComponent(itemRoute[1])), ref = decodeURIComponent(itemRoute[2]);
+        const rawUuid = decodeURIComponent(itemRoute[1]);
+        if (virtualPlaylists.has(rawUuid.toLowerCase()) || rawUuid.startsWith('vf:')) {
+          return json(res, 403, {error: '自定义虚拟歌单不支持移除曲目', code: 'readonly_collection'}), true;
+        }
+        const id = stripPlaylistPrefix(rawUuid), ref = decodeURIComponent(itemRoute[2]);
         const parts = ref.split(',').map((s) => s.trim()).filter(Boolean);
         const allPositions = parts.length > 0 && parts.every((s) => /^\d+$/.test(s));
         let last = null, totalRemoved = 0;
@@ -905,12 +1023,107 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
         : p.endsWith('/status') ? {databaseId: 'dj-music-bridge-db', status: 'READY', progress: 100} : {status: 'CANCELLED'});
     }
     if (p === '/me/storefront') return json(res, 200, {storefront: 'CN', countryCode: 'CN'});
-    if (['/moods', '/notifications', '/questionnaires', '/pages', '/genres', '/featured', '/filters'].includes(p)
+
+    const feedEngine = services?.feedEngine || null;
+    async function runSection(section, opts = {}) {
+      if (!feedEngine) return null;
+      const client = requestClient(req);
+      const hit = feedEngine.resolveRoute(client, 'one', section);
+      if (!hit) return null;
+      return feedEngine.executeSectionRoute({
+        client, slot: 'one', section, route: hit.route, routeRevision: hit.revision,
+        primaryProvider: primary, limit: opts.limit ?? limit, offset: opts.offset ?? offset,
+        seedTrack: opts.seedTrack || null, signal: requestSignal(req, res),
+      });
+    }
+    const projectFeedTrackList = (rows, wrapped = false) => {
+      const out = [];
+      for (const row of Array.isArray(rows) ? rows : []) {
+        const t = projectFeedTrack(row);
+        if (!t) continue;
+        out.push(wrapped ? {created: '2024-01-01T00:00:00.000+0000', type: 'track', cut: null, item: t} : t);
+      }
+      return out;
+    };
+
+    if (p === '/rising/new/tracks' || p === '/rising/tracks' || p === '/rising') {
+      try {
+        const sec = await runSection('rising');
+        if (sec) {
+          const items = projectFeedTrackList(sec.items, false);
+          return json(res, 200, page(items, sec.total, limit, offset));
+        }
+        return json(res, 200, emptyPage(limit, offset));
+      } catch (error) { return sendStrict(res, error); }
+    }
+
+    const featuredGroup = /^\/featured\/([^/]+)\/(tracks|playlists)$/.exec(p);
+    if (featuredGroup) {
+      try {
+        const sec = await runSection('featured');
+        if (sec) {
+          if (featuredGroup[2] === 'tracks') {
+            const items = sec.kind === 'tracks' ? projectFeedTrackList(sec.items, false) : [];
+            return json(res, 200, page(items, sec.kind === 'tracks' ? sec.total : 0, limit, offset));
+          }
+          const pls = sec.kind === 'collections' ? sec.items.map((col) => registerVirtualPlaylist(col, 'featured')) : [];
+          return json(res, 200, page(pls, sec.kind === 'collections' ? sec.total : 0, limit, offset));
+        }
+        return json(res, 200, emptyPage(limit, offset));
+      } catch (error) { return sendStrict(res, error); }
+    }
+
+    if (p === '/featured') {
+      try {
+        const sec = await runSection('featured');
+        if (sec && sec.kind === 'collections') {
+          const pls = sec.items.map((col) => registerVirtualPlaylist(col, 'featured'));
+          return json(res, 200, page(pls, sec.total, limit, offset));
+        }
+        return json(res, 200, emptyPage(limit, offset));
+      } catch (error) { return sendStrict(res, error); }
+    }
+
+    const catList = /^\/(genres|moods)$/.exec(p);
+    if (catList) {
+      try {
+        const sec = await runSection(catList[1]);
+        if (sec && sec.kind === 'collections' && sec.items.length) {
+          const cats = sec.items.map((col) => {
+            const pl = registerVirtualPlaylist(col, catList[1]);
+            return {name: col.title, path: pl.uuid, hasPlaylists: true, hasArtists: false, hasAlbums: false, hasTracks: false, hasVideos: false, image: pl.image};
+          });
+          return json(res, 200, cats);
+        }
+        return json(res, 200, emptyPage(limit, offset));
+      } catch (error) { return sendStrict(res, error); }
+    }
+    const catPlaylists = /^\/(genres|moods)\/([^/]+)\/playlists$/.exec(p);
+    if (catPlaylists) {
+      const key = decodeURIComponent(catPlaylists[2]).toLowerCase();
+      const vpl = virtualPlaylists.get(key);
+      if (vpl) return json(res, 200, page([registerVirtualPlaylist(vpl, catPlaylists[1])], 1, limit, offset));
+      try {
+        const sec = await runSection(catPlaylists[1]);
+        if (sec && sec.kind === 'collections') {
+          const pls = sec.items.map((col) => registerVirtualPlaylist(col, catPlaylists[1]));
+          return json(res, 200, page(pls, sec.total, limit, offset));
+        }
+        return json(res, 200, emptyPage(limit, offset));
+      } catch (error) { return sendStrict(res, error); }
+    }
+
+    if (['/notifications', '/questionnaires', '/pages', '/filters'].includes(p)
         || /^\/(featured|filters)\//.test(p)) return json(res, 200, emptyPage(limit, offset));
 
     if (p === '/me/tracks' || p === '/me/recent/played/tracks' || p === '/me/recommendations') {
       if (!readOnly) return json(res, 501, {error: '当前曲库不支持该功能', code: 'unsupported'});
       try {
+        const sec = await runSection('history');
+        if (sec) {
+          const items = projectFeedTrackList(sec.items, true).map((row) => ({...row, addedAt: row.created}));
+          return json(res, 200, {limit, offset, totalNumberOfItems: sec.total, items});
+        }
         const uid = gw.accountUid();
         if (!uid) throw Object.assign(new Error('未登录'), {code: 'LOGIN_REQUIRED'});
         const result = await gw.runWithAccount(() => catalog.likedTracks(uid, {limit, offset}), true);
@@ -919,15 +1132,54 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
       } catch (error) { return sendStrict(res, error); }
     }
 
+    const albumTracks = /^\/albums\/([^/]+)\/(?:tracks|items)$/.exec(p);
+    if (albumTracks) {
+      const key = decodeURIComponent(albumTracks[1]);
+      const ve = virtualEntities.get(key);
+      if (ve && feedEngine) {
+        try {
+          const resFeed = await feedEngine.readVirtualCollectionTracks(ve.id, {
+            client: requestClient(req), slot: 'one', primaryProvider: primary, limit, offset, signal: requestSignal(req, res),
+          });
+          const wrapped = albumTracks[0].endsWith('/items');
+          const items = projectFeedTrackList(resFeed?.items || [], wrapped);
+          return json(res, 200, page(items, resFeed?.total ?? items.length, limit, offset));
+        } catch (error) { return sendStrict(res, error); }
+      }
+      return json(res, 200, emptyPage(limit, offset));
+    }
     const albumOne = /^\/albums\/([^/]+)$/.exec(p);
     if (albumOne) {
       const key = decodeURIComponent(albumOne[1]);
+      const ve = virtualEntities.get(key);
+      if (ve) return json(res, 200, registerVirtualEntity(ve, 'album'));
       try { if (typeof catalog.album === 'function') return json(res, 200, await catalog.album(key)); } catch {}
       return json(res, 200, {id: key, title: '', numberOfTracks: 0, duration: 0, artists: [], items: []});
+    }
+    const artistTop = /^\/artists\/([^/]+)\/(?:toptracks|top-tracks)$/.exec(p);
+    if (artistTop) {
+      const key = decodeURIComponent(artistTop[1]);
+      const ve = virtualEntities.get(key);
+      if (ve && feedEngine) {
+        try {
+          const resFeed = await feedEngine.readVirtualCollectionTracks(ve.id, {
+            client: requestClient(req), slot: 'one', primaryProvider: primary, limit, offset, signal: requestSignal(req, res),
+          });
+          const items = projectFeedTrackList(resFeed?.items || [], false);
+          return json(res, 200, page(items, resFeed?.total ?? items.length, limit, offset));
+        } catch (error) { return sendStrict(res, error); }
+      }
+      return json(res, 200, emptyPage(limit, offset));
+    }
+    const artistAlbums = /^\/artists\/([^/]+)\/albums$/.exec(p);
+    if (artistAlbums) {
+      return json(res, 200, emptyPage(limit, offset));
     }
     const artistOne = /^\/artists\/([^/]+)$/.exec(p);
     if (artistOne) {
       const key = decodeURIComponent(artistOne[1]);
+      const ve = virtualEntities.get(key);
+      if (ve) return json(res, 200, registerVirtualEntity(ve, 'artist'));
       try { if (typeof catalog.artist === 'function') return json(res, 200, await catalog.artist(key)); } catch {}
       return json(res, 200, {id: key, name: '', picture: null});
     }
@@ -937,6 +1189,13 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
         if (await dispatchWrite(req, res, p, q)) return;
         return json(res, 501, {error: '当前曲库不支持该功能', code: 'unsupported'});
       }
+      try {
+        const sec = await runSection('liked');
+        if (sec) {
+          const items = projectFeedTrackList(sec.items, true);
+          return json(res, 200, {limit, offset, totalNumberOfItems: sec.total, items});
+        }
+      } catch (error) { return sendStrict(res, error); }
       const uid = gw.accountUid();
       if (!uid) return json(res, 401, {error: '未登录', code: 'login_required'});
       if (typeof catalog.likedTracks !== 'function') return json(res, 501, {error: '当前曲库不支持该功能', code: 'unsupported'});
@@ -950,6 +1209,13 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
     if (p === '/favorites/ids' || /^\/users\/[^/]+\/favorites\/ids$/.test(p)) {
       return json(res, 200, {TRACK: [], ALBUM: [], ARTIST: [], PLAYLIST: [], VIDEO: [], MIX: []});
     }
+    async function extraVirtualPlaylists() {
+      try {
+        const sec = await runSection('playlists_extra', {limit: 50, offset: 0});
+        if (!sec || sec.kind !== 'collections') return [];
+        return sec.items.map((col) => registerVirtualPlaylist(col, 'playlists_extra'));
+      } catch { return []; }
+    }
     if (/^\/my-collection\/playlists\/folders(?:\/|$)/.test(p)) {
       if (!readOnly) {
         if (await dispatchWrite(req, res, p, q)) return;
@@ -960,24 +1226,38 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
         if (!uid) throw Object.assign(new Error('未登录'), {code: 'LOGIN_REQUIRED'});
         const cursorRaw = q.get('cursor');
         const cursorOffset = cursorRaw != null && /^\d+$/.test(cursorRaw) ? Number(cursorRaw) : offset;
+        const extras = cursorOffset === 0 ? await extraVirtualPlaylists() : [];
         const rows = await gw.cachedUserPlaylists(uid, limit, cursorOffset, requestSignal(req, res), {client: requestClient(req)});
         const ts = '2024-01-01T00:00:00.000Z';
         let latest = ts;
-        const items = rows.items.map((row) => {
+        const extraItems = extras.map((data) => ({id: data.uuid, trn: 'trn:playlist:' + data.uuid, itemType: 'PLAYLIST', addedAt: ts, lastModifiedAt: ts, name: data.title || '歌单', parent: null, data}));
+        const items = [...extraItems, ...rows.items.map((row) => {
           const data = playlistBody(row, {ownedUserId: 1});
           const itemUpdated = row._orderedAt || latestIso(row.trackUpdatedAt, row.updatedAt) || ts;
           const itemAdded = row._orderedAt || row.createdAt || ts;
           if (itemUpdated > latest) latest = itemUpdated;
           return {id: data.uuid, trn: 'trn:playlist:' + data.uuid, itemType: 'PLAYLIST', addedAt: itemAdded, lastModifiedAt: itemUpdated, name: data.title || '歌单', parent: null, data};
-        });
-        const total = definedTotal(rows.totalNumberOfItems, rows.total, items.length);
-        const nextCursor = Number.isFinite(total) && cursorOffset + items.length < total ? String(cursorOffset + items.length) : null;
+        })];
+        const total = definedTotal(rows.totalNumberOfItems, rows.total, rows.items.length) + (cursorOffset === 0 ? extraItems.length : 0);
+        const nextCursor = Number.isFinite(total) && cursorOffset + rows.items.length < definedTotal(rows.totalNumberOfItems, rows.total, rows.items.length)
+          ? String(cursorOffset + rows.items.length) : null;
         return json(res, 200, {lastModifiedAt: latest, limit, offset: cursorOffset, totalNumberOfItems: total, cursor: nextCursor, items});
       } catch (error) { return sendStrict(res, error); }
     }
 
     const userFav = /^\/users\/[^/]+\/favorites\/(albums|artists|videos|mixes|playlists)$/.exec(p);
     if (userFav) {
+      if (userFav[1] === 'albums' || userFav[1] === 'artists') {
+        try {
+          const sec = await runSection(userFav[1]);
+          if (sec && sec.kind === 'collections') {
+            const kind = userFav[1] === 'albums' ? 'album' : 'artist';
+            const items = sec.items.map((col) => ({created: '2024-01-01T00:00:00.000+0000', item: registerVirtualEntity(col, kind)}));
+            return json(res, 200, page(items, sec.total, limit, offset));
+          }
+        } catch (error) { return sendStrict(res, error); }
+        return json(res, 200, emptyPage(limit, offset));
+      }
       if (userFav[1] !== 'playlists') return json(res, 200, emptyPage(limit, offset));
       // rekordbox 的 My Collection 会同时拉取 /users/:id/playlists 和 /users/:id/favorites/playlists 再在本地去重合并；
       // 已由 /users/:id/playlists 完整返回全部歌单（含置顶与顺序），此处返回空页可免去一倍重复分页与解析耗时。
@@ -996,7 +1276,20 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
         });
       } catch (error) { return sendStrict(res, error); }
     }
-    if (/^\/favorites\/(albums|playlists|artists|videos|mixes)$/.test(p)) return json(res, 200, emptyPage(limit, offset));
+    const bareFav = /^\/favorites\/(albums|playlists|artists|videos|mixes)$/.exec(p);
+    if (bareFav) {
+      if (bareFav[1] === 'albums' || bareFav[1] === 'artists') {
+        try {
+          const sec = await runSection(bareFav[1]);
+          if (sec && sec.kind === 'collections') {
+            const kind = bareFav[1] === 'albums' ? 'album' : 'artist';
+            const items = sec.items.map((col) => ({created: '2024-01-01T00:00:00.000+0000', item: registerVirtualEntity(col, kind)}));
+            return json(res, 200, page(items, sec.total, limit, offset));
+          }
+        } catch (error) { return sendStrict(res, error); }
+      }
+      return json(res, 200, emptyPage(limit, offset));
+    }
 
     if ((p === '/search' || /^\/search\//.test(p)) && !readOnly) return json(res, 501, {error: '当前曲库不支持该功能', code: 'unsupported'});
     if (p === '/search' && q.get('types')) {
@@ -1039,8 +1332,10 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
       try {
         const uid = gw.accountUid();
         if (!uid) throw Object.assign(new Error('未登录'), {code: 'LOGIN_REQUIRED'});
+        const extras = offset === 0 ? await extraVirtualPlaylists() : [];
         const rows = await gw.cachedUserPlaylists(uid, limit, offset, requestSignal(req, res), {client: requestClient(req)});
-        const wrapped = rows.items.map((row) => {
+        const extraWrapped = extras.map((pl) => ({type: 'USER_FAVORITE', created: pl.created, playlist: pl}));
+        const wrapped = [...extraWrapped, ...rows.items.map((row) => {
           const pl = playlistBody(row, {ownedUserId: 1});
           const isFav = row.favorited === true && row.owned !== true;
           return {
@@ -1048,8 +1343,9 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
             created: pl.created,
             playlist: pl,
           };
-        });
-        return json(res, 200, pagePreservingNull(wrapped, definedTotal(rows.totalNumberOfItems, rows.total, wrapped.length), limit, offset));
+        })];
+        const baseTotal = definedTotal(rows.totalNumberOfItems, rows.total, rows.items.length);
+        return json(res, 200, pagePreservingNull(wrapped, baseTotal !== null ? baseTotal + (offset === 0 ? extraWrapped.length : 0) : null, limit, offset));
       } catch (error) { return sendStrict(res, error); }
     }
     if (p === '/playlists' || /^\/users\/[^/]+\/playlists$/.test(p)) {
@@ -1057,8 +1353,11 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
       try {
         const uid = gw.accountUid();
         if (!uid) throw Object.assign(new Error('未登录'), {code: 'LOGIN_REQUIRED'});
+        const extras = offset === 0 ? await extraVirtualPlaylists() : [];
         const rows = await gw.cachedUserPlaylists(uid, limit, offset, requestSignal(req, res), {client: requestClient(req)});
-        return json(res, 200, pagePreservingNull(rows.items.map((row) => playlistBody(row, {ownedUserId: 1})), definedTotal(rows.totalNumberOfItems, rows.total, rows.items.length), limit, offset));
+        const mapped = [...extras, ...rows.items.map((row) => playlistBody(row, {ownedUserId: 1}))];
+        const baseTotal = definedTotal(rows.totalNumberOfItems, rows.total, rows.items.length);
+        return json(res, 200, pagePreservingNull(mapped, baseTotal !== null ? baseTotal + (offset === 0 ? extras.length : 0) : null, limit, offset));
       } catch (error) { return sendStrict(res, error); }
     }
 
@@ -1067,6 +1366,21 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
       const kind = meLibrary[1];
       const wrap = (item, type, createdAt) => ({type, cut: null, addedAt: createdAt || '2024-01-01T00:00:00.000+0000', item});
       try {
+        if (kind === 'songs' || kind === 'recently-added') {
+          const sec = await runSection(kind === 'songs' ? 'liked' : 'history');
+          if (sec) {
+            const items = projectFeedTrackList(sec.items, false).map((t) => wrap(t, 'track'));
+            return json(res, 200, {limit, offset, totalNumberOfItems: sec.total, items});
+          }
+        }
+        if (kind === 'albums' || kind === 'artists') {
+          const sec = await runSection(kind);
+          if (sec && sec.kind === 'collections') {
+            const entKind = kind === 'albums' ? 'album' : 'artist';
+            const items = sec.items.map((col) => wrap(registerVirtualEntity(col, entKind), entKind.toUpperCase()));
+            return json(res, 200, {limit, offset, totalNumberOfItems: sec.total, items});
+          }
+        }
         const uid = gw.accountUid();
         if (!uid) throw Object.assign(new Error('未登录'), {code: 'LOGIN_REQUIRED'});
         if (kind === 'songs' || kind === 'recently-added') {
@@ -1075,8 +1389,10 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
           return json(res, 200, {limit, offset, totalNumberOfItems: adjustedTotal(r.items, mapped, r.totalNumberOfItems, offset), items: mapped});
         }
         if (kind === 'playlists') {
+          const extras = offset === 0 ? await extraVirtualPlaylists() : [];
           const r = await gw.cachedUserPlaylists(uid, limit, offset, requestSignal(req, res), {client: requestClient(req)});
-          return json(res, 200, {limit, offset, totalNumberOfItems: r.totalNumberOfItems, items: r.items.map((row) => wrap(playlistBody(row, {ownedUserId: 1}), 'PLAYLIST'))});
+          const items = [...extras.map((pl) => wrap(pl, 'PLAYLIST')), ...r.items.map((row) => wrap(playlistBody(row, {ownedUserId: 1}), 'PLAYLIST'))];
+          return json(res, 200, {limit, offset, totalNumberOfItems: (r.totalNumberOfItems ?? r.items.length) + (offset === 0 ? extras.length : 0), items});
         }
         return json(res, 200, emptyPage(limit, offset));
       } catch (error) { return sendStrict(res, error); }
@@ -1085,6 +1401,22 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
     const list = /^\/playlists\/([^/]+)(\/items|\/tracks)?$/.exec(p);
     if (list) {
       const id = decodeURIComponent(list[1]), sub = list[2] || '';
+      const vpl = virtualPlaylists.get(id.toLowerCase()) || (id.startsWith('vf:') ? {id, uuid: id, title: '自定义歌单', section: 'playlists_extra'} : null);
+      if (vpl && feedEngine) {
+        try {
+          if (sub) {
+            const hit = feedEngine.resolveRoute(requestClient(req), 'one', vpl.section || 'featured');
+            const resFeed = await feedEngine.readVirtualCollectionTracks(vpl.id, {
+              client: requestClient(req), slot: 'one', primaryProvider: primary,
+              matchProvider: hit?.route?.matchProvider || primary,
+              limit, offset, signal: requestSignal(req, res),
+            });
+            const items = projectFeedTrackList(resFeed?.items || [], sub !== '/tracks');
+            return json(res, 200, page(items, resFeed?.total ?? items.length, limit, offset));
+          }
+          return json(res, 200, registerVirtualPlaylist(vpl, vpl.section || 'featured'));
+        } catch (error) { return sendStrict(res, error); }
+      }
       const placeholder = {uuid: 'chart', title: '热门', numberOfTracks: 0, description: '', duration: 0, image: null, type: 'PLAYLIST', publicPlaylist: true, url: '', creator: {id: 1, name: primary}};
       if (id === 'chart') {
         if (strictCatalog) return json(res, 200, sub ? emptyPage(limit, offset) : placeholder);
@@ -1131,8 +1463,20 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
       } catch (error) { return sendStrict(res, error); }
     }
 
-    if (/^\/tracks\/([^/]+)\/radio$/.test(p)) {
+    const radioMatch = /^\/tracks\/([^/]+)\/radio$/.exec(p);
+    if (radioMatch) {
       try {
+        let seedTrack = null;
+        try {
+          const ref = resolveAnyTrackRef(decodeURIComponent(radioMatch[1]));
+          const t = targetForProvider(ref.provider);
+          seedTrack = await t.gw.runWithAccount(() => t.catalog.track(decodeURIComponent(radioMatch[1])));
+        } catch {}
+        const sec = await runSection('radio', {seedTrack});
+        if (sec) {
+          const items = projectFeedTrackList(sec.items, false).map((item) => ({item, type: 'track', cut: null, source: 'radio'}));
+          return json(res, 200, {limit, offset, totalNumberOfItems: sec.total, items});
+        }
         const r = chartId ? await catalog.playlistTracks(chartId, {limit, offset}) : emptyPage(limit, offset);
         const mapped = mapTrackList(r.items, (e) => ({item: unwrapTrack(e), type: 'track', cut: null, source: 'radio'}));
         return json(res, 200, {limit, offset, totalNumberOfItems: adjustedTotal(r.items, mapped, r.totalNumberOfItems, offset), items: mapped});
@@ -1153,7 +1497,10 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
       const items = [];
       for (const tid of String(q.get('ids')).split(',').map((s) => s.trim()).filter(Boolean)) {
         try {
-          const next = applyEntryPolicy(await catalog.track(tid), {allowHide: false});
+          const ref = resolveAnyTrackRef(tid);
+          const t = targetForProvider(ref.provider);
+          const row = await t.gw.runWithAccount(() => t.catalog.track(tid));
+          const next = applyEntryPolicy(row, {allowHide: false});
           if (next) items.push(trackBody(next));
         } catch {}
       }
@@ -1161,17 +1508,24 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
     }
     const detail = /^\/tracks\/([^/]+)$/.exec(p);
     if (detail) {
-      try { return json(res, 200, trackBody(applyEntryPolicy(await catalog.track(decodeURIComponent(detail[1])), {allowHide: false}))); }
-      catch (error) { return sendStrict(res, error); }
+      try {
+        const tid = decodeURIComponent(detail[1]);
+        const ref = resolveAnyTrackRef(tid);
+        const t = targetForProvider(ref.provider);
+        const row = await t.gw.runWithAccount(() => t.catalog.track(tid));
+        return json(res, 200, trackBody(applyEntryPolicy(row, {allowHide: false})));
+      } catch (error) { return sendStrict(res, error); }
     }
 
     const info = /^\/tracks\/([^/]+)\/playbackinfo(?:postpaywall)?$/.exec(p);
     if (info) {
       const id = decodeURIComponent(info[1]), quality = requestedQuality(req);
       const level = sourceLevel(quality, req);
+      const ref = resolveAnyTrackRef(id);
+      const t = targetForProvider(ref.provider);
       let item, track;
       try {
-        const trackPromise = Promise.resolve().then(() => gw.runWithPlaybackAccount(() => catalog.track(id)));
+        const trackPromise = Promise.resolve().then(() => t.gw.runWithPlaybackAccount(() => t.catalog.track(id)));
         trackPromise.catch(() => {});
         const [prepared, rawTrack] = await Promise.all([
           preparePlayback(req, id, quality, level, {trackPromise}),
@@ -1181,7 +1535,7 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
         track = trackBody(rawTrack);
       } catch (error) { return sendStrict(res, error); }
       rememberPlan(req, id, quality);
-      streamSources.set(streamKey(id, level), item);
+      streamSources.set(streamKey(id, level, ref.provider), item);
       if (streamSources.size > 128) streamSources.delete(streamSources.keys().next().value);
       return json(res, 200, {
         trackId: track.id, audioQuality: item.declared, audioMode: 'STEREO', audioModes: ['STEREO'],

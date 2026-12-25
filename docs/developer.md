@@ -23,8 +23,9 @@ dj-stream-bridge/
 │   │   ├── bindings.js       # 软件与槽位绑定快照
 │   │   ├── router.js         # 本机 TCP 进程路由（调用 routepeer）
 │   │   ├── slots.js          # /v1/slots 槽位路由
-│   │   ├── entries.js        # 声明式入口注册表与按需网络计划
-│   │   ├── catalog/          # formats、serato-ids、read/write/cache、online-source、source-ids、playback、media、audio-settings
+│   │   ├── entries.js        # 声明式入口注册表、客户端已验证板块目录与按需网络计划
+│   │   ├── section-routes.js # shared/section-routes.json 板块路由存储与热重载
+│   │   ├── catalog/          # formats、serato-ids、feeds、feed-matcher、audio-file、read/write/cache、online-source、source-ids、playback、media、audio-settings
 │   │   ├── accounts/         # login-flows、slot-accounts（B2B 多账号与 VIP 借权策略）
 │   │   ├── panel/            # server.js、controller.js、public/{index.html,app.js,style.css}
 │   │   └── system/           # integration、certificates（纯 Node CA）、recovery、installed-clients
@@ -39,6 +40,7 @@ dj-stream-bridge/
 │   ├── virtualdj/            # C++ VirtualDJ OnlineSource 插件（含 build.js）
 │   ├── macos-netext/         # 预留：macOS Network Extension 透明代理骨架
 │   └── windows-network/      # 预留：Windows WFP 透明重定向头文件与边界说明
+├── examples/                 # 官方示例插件：local-folder-plugin.js（本地目录）、custom-feed-plugin.js（纯元数据选单）
 ├── plugins/                  # Git 忽略：每个平台严格 1 个自包含单文件 *.js
 ├── scripts/                  # export-public.sh、package-release.js、validate-plugin.js
 └── test/                     # test/host/（随公开导出运行）与 test/bridge/（完整网关/恢复/账号）
@@ -84,6 +86,8 @@ sequenceDiagram
 4. **共享配置持久化**：
    - `shared/audio-settings.json`：全局音质（`lossless` / `exhigh` / `standard`）与是否无视客户端低档位降级，跨面板、`17650`、`443` 实时共享。
    - `shared/slot-accounts.json`：按 `<client>:<slot>` 保存 `{libraryProfileIds, playbackProfileId, mergeLabel}`，支持 B2B 多账号歌单合并（带 `[账号名]` 前缀、私有歌单按属主 Cookie 读取）与 VIP 播放借权（独立音频缓存桶）。
+   - `shared/section-routes.json`：按 `<client>:<slot>:<section>`（支持 `*:<slot>:<section>` 全局默认）保存板块编排规则，包含 `mode`（`single` / `fallback` / `merge` / `subfolders`）、有序候选 `sources`、`dedupe`、`labelPrefix`、`limitPerSource`、`matchProvider`。
+   - `shared/feed-matches.sqlite`：持久化元数据预匹配表（主键 `source_provider, source_raw_id, target_provider`），记录高精度锁定结果与置信度，二次加载零搜索。
 
 ---
 
@@ -113,14 +117,36 @@ module.exports = {
       getUserPlaylists: async (uid, {limit, offset, signal}) => ({items: [], total: 0, limit, offset}),
       getPlaylistTracks: async (id, {limit, offset, signal}) => ({items: [], total: 0, limit, offset}),
       resolvePlayback: async (id, {authenticated, level, allowLow}) => ({url: '', format: 'flac', mimeType: 'audio/flac', bitrate: 999000}),
+      // 也支持本地文件音源：return { localFile: '/abs/path/track.flac', format: 'flac', mimeType: 'audio/flac' }
+      // 宿主校验与转封装均先 CoW 克隆到临时缓存，绝不移动或删除原始音频文件。
+
+      // 可选（v1.2）：声明自定义板块数据源，支持纯选单插件（可省略 searchTracks 与 resolvePlayback）
+      listFeeds: async () => ([
+        {id: 'daily', title: '每日推荐', kind: 'tracks', group: '推荐', auth: 'none', metadataOnly: false},
+        {id: 'sets', title: '自定义歌单', kind: 'collections', group: '歌单', auth: 'none'},
+      ]),
+      readFeed: async (feedId, {uid, limit, offset, cursor, childId, seedTrack, signal}) => ({
+        items: [],
+        total: 0,
+        nextCursor: null,
+      }),
       // 可选：searchPlaylists / getPlaylist / getLikedTracks / createPlaylist / updatePlaylist / deletePlaylist / addPlaylistTracks / removePlaylistTracks
     };
   },
 };
 ```
 
+> **v1.2 扩展机制说明**：
+> 1. **内建自动 Feed**：无需修改现有曲库插件，宿主自动为已实现对应方法的插件合成 `builtin:liked`、`builtin:chart`、`builtin:playlists`、`builtin:curated`，可直接进入板块编排。
+> 2. **跨插件 ID 隔离**：主曲库的数值 ID 与 Hot Cue 映射 100% 保持原样；从其他插件编排进来的曲目按来源插件独立分配 ID，并以来源插件自己的账号与独立缓存桶播放。
+> 3. **虚拟只读歌单**：`subfolders` 模式及 `collections` Feed 返回的虚拟歌单全部附带只读保护，网关对误触发的增删改请求返回 `403 readonly_collection`，不会污染真实云端歌单。
+> 4. **纯元数据预匹配**：声明 `metadataOnly: true` 的 Feed 若在板块路由中指定了 `matchProvider`，宿主会复用高精度匹配评分（阈值 `>= 0.95`）做有限并发预解析并写入 `shared/feed-matches.sqlite`。
+> 5. **开箱模板**：详见 [examples/local-folder-plugin.js](../examples/local-folder-plugin.js) 与 [examples/custom-feed-plugin.js](../examples/custom-feed-plugin.js)。
+
 ```bash
 npm run validate:plugin -- ./plugins/my-provider.js
+npm run validate:plugin -- ./examples/local-folder-plugin.js
+npm run validate:plugin -- ./examples/custom-feed-plugin.js
 ./scripts/export-public.sh /path/to/empty-dir --verify
 ```
 

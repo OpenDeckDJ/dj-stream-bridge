@@ -22,7 +22,7 @@
 **DJ Streaming Bridge** is a local bridge and visual control panel that lets your favorite DJ software browse and play pluggable music libraries inside its native interface:
 
 - **Native DJ Workflow**: Keep your familiar search bar, playlists, waveforms, Hot Cues, and deck controls.
-- **Pluggable by Design**: This repository ships only the neutral open-core host — drop any single-file library plugin into `plugins/` and it appears automatically.
+- **Pluggable Libraries & Section Routing (v1.2)**: This repository ships the neutral open-core host. Drop any single-file catalog, local-folder, or custom feed plugin into `plugins/` and map sidebar sections (Stream, Trending, Featured, Rising Tracks, extra playlists, and VirtualDJ folders) across multiple plugins with merge, fallback, virtual subfolders, and persistent metadata matching.
 - **Beginner-Friendly & Reversible**: Built-in visual Control Panel, pure-Node local CA, **automatic gateway startup** and automatic `hosts` rollback on exit.
 
 | DJ Software | Integration | Independent Dual Slots | Audio Delivery | macOS | Windows |
@@ -102,6 +102,15 @@ Music accounts (音乐账号) lists the current account for each platform and th
 </details>
 
 Open 设置与帮助 → 播放音质 to choose lossless, high or standard quality. Changes take effect on the next track. Settings and help also includes plugins, connection checks, cache management and system recovery.
+
+### 4. Section Routing & Custom Feed Plugins (New in v1.2)
+
+Open the **板块编排** (Sections) tab in the Control Panel to map individual sidebar sections globally or per DJ app across any installed plugins:
+
+- **Four routing modes**: single source, ordered fallback, bounded deduplicated merge, or virtual read-only subfolders.
+- **Cross-provider playback & local folders**: Tracks pulled from secondary or local-folder plugins play directly under their own provider account and cache scope without changing existing primary Hot Cue IDs.
+- **Persistent metadata-only matching**: For metadata-only feed plugins (custom charts, genre feeds, or radio scripts without audio streams), choose a playback target provider. Exact matches are locked into local SQLite storage and reused instantly on subsequent loads, with live 5-item preview and one-click rematch in the panel.
+- **Ready-to-run examples**: Copy [examples/local-folder-plugin.js](examples/local-folder-plugin.js) or [examples/custom-feed-plugin.js](examples/custom-feed-plugin.js) into `plugins/` to try or customize them right away.
 
 On each load the bridge checks the format, bitrate and sample rate of the returned audio. A 320 kbps request that yields a 128 kbps file follows the 128 kbps policy. To play lossy sources below 320 kbps, select standard quality or allow lower bitrates. Both settings apply to all catalogs.
 

@@ -544,6 +544,11 @@ function createUnavailableMatcher(policyStore) {
   };
 }
 
+function normalizeTitle(title) {
+  const parsed = parseTitle(title);
+  return parsed.baseCompact || normalizeText(title);
+}
+
 module.exports = {
   UNAVAILABLE_MODES,
   DEFAULTS,
@@ -554,6 +559,12 @@ module.exports = {
   createUnavailablePolicyStore,
   tagUnavailableTitle,
   applyUnavailablePolicy,
+  normalizeText,
+  normalizeTitle,
+  parseTitle,
+  artistNamesOf,
+  extractArtists: artistNamesOf,
+  buildSearchQuery,
   scoreTrackMatch,
   createUnavailableMatcher,
 };

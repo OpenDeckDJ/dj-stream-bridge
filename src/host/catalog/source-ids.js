@@ -69,7 +69,7 @@ function folderPath(slot, provider, kind, rawPlaylistId) {
   assertProvider(provider);
   const prefix = 'f1.' + encodePart(slot) + '.' + encodePart(provider) + '.';
   if (kind === 'liked' || kind === 'chart') return prefix + kind;
-  if (kind === 'playlist') return prefix + 'playlist.' + encodePart(rawPlaylistId);
+  if (kind === 'playlist' || kind === 'feed') return prefix + kind + '.' + encodePart(rawPlaylistId);
   invalid();
 }
 
@@ -108,10 +108,12 @@ function parseFolderPath(value) {
     if (path !== value) invalid();
     return {slot, provider, kind: parts[3]};
   }
-  if (parts[3] !== 'playlist') invalid();
+  if (parts[3] !== 'playlist' && parts[3] !== 'feed') invalid();
   const rawPlaylistId = decodePart(parts[4]);
-  if (folderPath(slot, provider, 'playlist', rawPlaylistId) !== value) invalid();
-  return {slot, provider, kind: 'playlist', rawPlaylistId};
+  if (folderPath(slot, provider, parts[3], rawPlaylistId) !== value) invalid();
+  return parts[3] === 'feed'
+    ? {slot, provider, kind: 'feed', rawFeedId: rawPlaylistId}
+    : {slot, provider, kind: 'playlist', rawPlaylistId};
 }
 
 function assertCurrent(parsed, slot, provider) {

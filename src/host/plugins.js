@@ -109,7 +109,7 @@ function detectStaticVirtualHostOnly(source, virtualHostDomains) {
   if (!Array.isArray(virtualHostDomains) || !virtualHostDomains.length) return false;
   if (/\bvirtualHostOnly\s*:\s*true\b|\bcatalog\s*:\s*false\b/.test(source)) return true;
   if (/\bvirtualHostOnly\s*:\s*false\b|\bcatalog\s*:\s*true\b/.test(source)) return false;
-  return !/\b(?:resolvePlayback|getUserPlaylists|getTrack|getPlaylistTracks|createAuth|verifyCookie|loginMethods|browserLogin|chartPlaylistId)\b/.test(source);
+  return !/\b(?:resolvePlayback|getUserPlaylists|getTrack|getPlaylistTracks|listFeeds|readFeed|createAuth|verifyCookie|loginMethods|browserLogin|chartPlaylistId)\b/.test(source);
 }
 
 function detectProviderVirtualHostOnly(plugin, provider) {
@@ -122,6 +122,8 @@ function detectProviderVirtualHostOnly(plugin, provider) {
     || typeof provider?.getUserPlaylists === 'function'
     || typeof provider?.getTrack === 'function'
     || typeof provider?.getPlaylistTracks === 'function'
+    || typeof provider?.listFeeds === 'function'
+    || typeof provider?.readFeed === 'function'
     || typeof plugin?.createAuth === 'function'
     || typeof plugin?.verifyCookie === 'function'
     || plugin?.chartPlaylistId
@@ -229,12 +231,21 @@ function loadPlugin(file, {slot = 1, fresh = false} = {}) {
   const virtualHosts = normalizeVirtualHosts(mod.virtualHosts, resolved);
   const virtualHostDomains = Object.keys(virtualHosts).sort();
   const hasCreateProvider = typeof mod.createProvider === 'function';
-  if (!hasCreateProvider && !virtualHostDomains.length) {
-    throw pluginError('PLUGIN_INVALID', '插件需导出 createProvider(api) 或 virtualHosts');
+  const hasTopLevelFeeds = typeof mod.listFeeds === 'function' && typeof mod.readFeed === 'function';
+  if (!hasCreateProvider && !virtualHostDomains.length && !hasTopLevelFeeds) {
+    throw pluginError('PLUGIN_INVALID', '插件需导出 createProvider(api)、listFeeds/readFeed 或 virtualHosts');
   }
   const createProvider = hasCreateProvider
     ? mod.createProvider
-    : () => ({searchTracks: () => ({items: [], total: 0})});
+    : hasTopLevelFeeds
+      ? () => ({
+        searchTracks: typeof mod.searchTracks === 'function' ? mod.searchTracks : () => ({items: [], total: 0, limit: 25, offset: 0}),
+        ...(typeof mod.getTrack === 'function' ? {getTrack: mod.getTrack} : {}),
+        ...(typeof mod.resolvePlayback === 'function' ? {resolvePlayback: mod.resolvePlayback} : {}),
+        listFeeds: mod.listFeeds,
+        readFeed: mod.readFeed,
+      })
+      : () => ({searchTracks: () => ({items: [], total: 0})});
   const createAuth = typeof mod.createAuth === 'function' ? mod.createAuth : null;
   const verifyCookie = typeof mod.verifyCookie === 'function' ? mod.verifyCookie : null;
   const refreshCookie = typeof mod.refreshCookie === 'function' ? mod.refreshCookie : null;
@@ -244,7 +255,7 @@ function loadPlugin(file, {slot = 1, fresh = false} = {}) {
       ? 'session'
       : mod.authKind === 'cookie'
         ? 'cookie'
-        : (mod.anonymousBrowse === true && !createAuth && !verifyCookie ? 'none' : 'cookie');
+        : ((mod.anonymousBrowse === true || hasTopLevelFeeds) && !createAuth && !verifyCookie ? 'none' : 'cookie');
   const chartPlaylistId = typeof mod.chartPlaylistId === 'string' ? mod.chartPlaylistId : null;
   const curatedPlaylistIds = Array.isArray(mod.curatedPlaylistIds)
     ? [...new Set(mod.curatedPlaylistIds.map((id) => (typeof id === 'string' ? id.trim() : '')).filter(Boolean))].slice(0, 20)
@@ -286,6 +297,13 @@ function buildRegistry(plugins, api, options = {}) {
     const opts = typeof options === 'function' ? options(plugin.name) : options;
     try { provider = plugin.createProvider(api, opts); }
     catch (error) { throw pluginError('PLUGIN_INVALID', '插件初始化失败（' + plugin.name + '）：' + error.message); }
+    if (!provider || typeof provider !== 'object') {
+      throw pluginError('PLUGIN_INVALID', '插件 createProvider 必须返回对象（' + plugin.name + '）');
+    }
+    // 支持纯 Feed 插件无需强制手写 searchTracks
+    if (typeof provider.searchTracks !== 'function' && typeof provider.listFeeds === 'function' && typeof provider.readFeed === 'function') {
+      provider = {...provider, searchTracks: () => ({items: [], total: 0, limit: 25, offset: 0})};
+    }
     if (typeof plugin.createAuth === 'function') {
       Object.defineProperty(provider, 'createAuth', {value: plugin.createAuth, enumerable: false, configurable: true});
     }

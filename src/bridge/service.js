@@ -19,6 +19,9 @@ const {createUnavailablePolicyStore, createUnavailableMatcher} = require('../hos
 const {createSlotAccountsStore} = require('../host/accounts/slot-accounts');
 const {createPlaylistOrderStore} = require('../host/catalog/playlist-order');
 const {createStandalonePluginsStore} = require('../host/standalone-plugins');
+const {createSectionRoutesStore} = require('../host/section-routes');
+const {createFeedMatcher} = require('../host/catalog/feed-matcher');
+const {createFeedEngine} = require('../host/catalog/feeds');
 
 function defaultRegistry(api, accounts, getCredentials) {
   const files = [process.env.BRIDGE_PLUGIN].filter(Boolean);
@@ -74,6 +77,8 @@ function createServices(client, {
   const slotAccounts = createSlotAccountsStore(path.join(sharedDir, 'slot-accounts.json'));
   const playlistOrder = createPlaylistOrderStore(path.join(sharedDir, 'playlist-order.json'));
   const standalonePlugins = createStandalonePluginsStore(path.join(sharedDir, 'standalone-plugins.json'));
+  const sectionRoutes = createSectionRoutesStore(path.join(sharedDir, 'section-routes.json'));
+  const feedMatcher = createFeedMatcher({dbPath: path.join(sharedDir, 'feed-matches.sqlite')});
   const requestCookie = new AsyncLocalStorage();
   const slotContext = new AsyncLocalStorage();
   const playlistOwners = new Map();
@@ -109,6 +114,7 @@ function createServices(client, {
   function clearCatalogMemory() {
     catalogCache.clear();
     unavailableMatcher.clear();
+    feedEngine?.clearCache?.();
     for (const name of Object.keys(registry)) {
       try { registry[name]?.invalidateCache?.({provider: name, reason: 'sync'}); } catch {}
     }
@@ -158,6 +164,15 @@ function createServices(client, {
     authModules.delete(name);
   }
 
+  let providerLoader = null;
+  function setProviderLoader(fn) {
+    providerLoader = typeof fn === 'function' ? fn : null;
+  }
+  function maybeLoadProvider(name) {
+    if (Object.hasOwn(registry, name) || !providerLoader || !name) return;
+    try { providerLoader(name); } catch {}
+  }
+
   const storedState = (name) => (authKindOf(name) === 'session' && legacyAccount(name)
     ? accounts.snapshot() : (typeof accounts.snapshot === 'function' ? accounts.snapshot(name) : null));
   const isRetired = (name, rev) => Boolean(rev && retiredRevisions.get(name)?.has(rev));
@@ -199,6 +214,7 @@ function createServices(client, {
   }
 
   async function accountFor(name, {required = false} = {}) {
+    maybeLoadProvider(name);
     if (!Object.hasOwn(registry, name)) throw Object.assign(new Error('未知音乐平台'), {status: 404});
     const provider = registry[name];
     if (authKindOf(name) === 'none') {
@@ -358,6 +374,7 @@ function createServices(client, {
   }
 
   function servicesFor(name, normalized = false) {
+    maybeLoadProvider(name);
     if (!Object.hasOwn(registry, name)) throw Object.assign(new Error('未知音乐平台'), {status: 404});
     if (normalized) return {provider: registry[name], catalog: createProviderCatalog(registry[name])};
     if (!catalogs.has(name)) {
@@ -501,18 +518,22 @@ function createServices(client, {
     return Object.keys(virtualHosts(activeProviders)).sort();
   }
 
-  return {
-    client, stateDir, sharedDir, api, accounts, audioSettings, unavailablePolicy, unavailableMatcher, slotAccounts, playlistOrder, standalonePlugins, servicesFor, withAccount, withSlotContext,
+  const svc = {
+    client, stateDir, sharedDir, api, accounts, audioSettings, unavailablePolicy, unavailableMatcher, slotAccounts, playlistOrder, standalonePlugins, sectionRoutes, feedMatcher, servicesFor, withAccount, withSlotContext,
     slotAccountPolicy, rememberPlaylistOwner, resolvePlaylistOwner, authKindOf, chartIdOf, curatedIdsOf, authFor, verifierFor,
-    accountFor, credentialsFor, adoptProvider, providerNames, loginAvailable, logoutAvailable, virtualHosts, virtualHostDomains,
+    accountFor, credentialsFor, adoptProvider, setProviderLoader, providerNames, loginAvailable, logoutAvailable, virtualHosts, virtualHostDomains,
     beginSlotLogin, logoutProvider, accountRevisionOf, adoptLogin, attachPlayback, catalogCache,
     syncCatalog, checkExternalSync,
     close() {
       slotLogin.close();
+      feedMatcher.close();
       for (const catalog of catalogs.values()) { try { catalog?.close?.(); } catch {} }
       catalogs.clear();
     },
   };
+  const feedEngine = createFeedEngine({services: svc, feedMatcher, sectionRoutes});
+  svc.feedEngine = feedEngine;
+  return svc;
 }
 
 async function readJsonBody(req) {

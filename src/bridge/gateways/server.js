@@ -93,7 +93,12 @@ async function detectClientFromTokenBody(req) {
     || clientFromOAuthParams(params.redirect_uri, params.client_id);
 }
 
-const liveHasSlotProvider = (live, slot, name) => Boolean(live && name && KNOWN_APPS.some((a) => live.get(a, slot)?.provider === name));
+const liveHasSlotProvider = (live, slot, name, services = null) => Boolean(
+  name && (
+    (live && KNOWN_APPS.some((a) => live.get(a, slot)?.provider === name))
+    || services?.sectionRoutes?.referencedProviders?.({slot})?.has?.(name)
+  ),
+);
 
 function boundProviders(live) {
   if (!live || typeof live.list !== 'function') return null;
@@ -231,7 +236,7 @@ function createEntryHandler({
       name
       && Array.isArray(services?.providerNames)
       && services.providerNames.includes(name)
-      && (!live || liveHasSlotProvider(live, slotName, name)),
+      && (!live || liveHasSlotProvider(live, slotName, name, services)),
     );
     const providerOfClient = (client) => {
       if (!client) return null;
@@ -269,7 +274,7 @@ function createEntryHandler({
       appendLog('[' + tag + '-provider] unknown ' + explicit);
       return sendJson(res, 404, {error: 'unknown provider'});
     }
-    if (!live || liveHasSlotProvider(live, slotName, explicit)) return runInSlot(detected, slotName, () => gatewayFor(explicit)(req, res));
+    if (!live || liveHasSlotProvider(live, slotName, explicit, services)) return runInSlot(detected, slotName, () => gatewayFor(explicit)(req, res));
     appendLog('[' + tag + '-unbound] explicit=' + explicit + ' passthrough ' + host);
     return passthrough(req, res, {targetHost: host});
   }

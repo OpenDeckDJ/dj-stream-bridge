@@ -1,0 +1,564 @@
+'use strict';
+
+const {createHash} = require('node:crypto');
+const {normalizeTitle, extractArtists} = require('./unavailable-policy');
+
+const FEED_ID_RE = /^[a-z0-9][a-z0-9:_-]{0,63}$/i;
+const FEED_LIST_TTL_MS = 30_000;
+const SNAPSHOT_TTL_MS = 60_000;
+const MAX_SNAPSHOTS = 64;
+const MERGE_TIMEOUT_MS = 12_000;
+
+function encodeVirtualId(provider, feed, childId = '') {
+  const payload = childId ? `${provider}\0${feed}\0${childId}` : `${provider}\0${feed}`;
+  return 'vf:' + Buffer.from(payload, 'utf8').toString('base64url');
+}
+
+function decodeVirtualId(value) {
+  if (typeof value !== 'string' || !value.startsWith('vf:')) return null;
+  try {
+    const raw = Buffer.from(value.slice(3), 'base64url').toString('utf8');
+    const parts = raw.split('\0');
+    if (parts.length < 2 || parts.length > 3 || !parts[0] || !parts[1]) return null;
+    return {provider: parts[0], feed: parts[1], childId: parts[2] || ''};
+  } catch {
+    return null;
+  }
+}
+
+function deterministicUuid(seed) {
+  const hex = createHash('sha1').update('dj-bridge-vfeed:' + String(seed)).digest('hex').slice(0, 32).split('');
+  hex[12] = '5';
+  hex[16] = ((parseInt(hex[16], 16) & 0x3) | 0x8).toString(16);
+  const s = hex.join('');
+  return `${s.slice(0, 8)}-${s.slice(8, 12)}-${s.slice(12, 16)}-${s.slice(16, 20)}-${s.slice(20, 32)}`;
+}
+
+function normalizeFeedDescriptor(raw, providerName, {builtin = false} = {}) {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+  if (!FEED_ID_RE.test(id)) return null;
+  const kind = raw.kind === 'collections' ? 'collections' : 'tracks';
+  const auth = ['none', 'optional', 'required'].includes(raw.auth) ? raw.auth : 'optional';
+  return {
+    id,
+    provider: providerName,
+    title: typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim().slice(0, 80) : id,
+    kind,
+    group: typeof raw.group === 'string' && raw.group.trim() ? raw.group.trim().slice(0, 32) : (builtin ? '内置' : '扩展'),
+    description: typeof raw.description === 'string' ? raw.description.trim().slice(0, 160) : '',
+    auth,
+    metadataOnly: raw.metadataOnly === true,
+    requiresSeed: raw.requiresSeed === true,
+    builtin: Boolean(builtin),
+  };
+}
+
+function normalizeTrackRow(row, providerName, {metadataOnly = false, labelPrefix = ''} = {}) {
+  if (!row || typeof row !== 'object') return null;
+  const raw = row.item && typeof row.item === 'object' && typeof row.type === 'string' ? row.item : row;
+  if (raw.id == null || String(raw.id).trim() === '') return null;
+  const rawArtists = Array.isArray(raw.artists)
+    ? raw.artists.map((a) => (typeof a === 'string' ? {id: '0', name: a} : {id: String(a?.id ?? 0), name: String(a?.name || '')})).filter((a) => a.name)
+    : (typeof raw.artist === 'string' && raw.artist.trim() ? [{id: '0', name: raw.artist.trim()}] : []);
+  const rawAlbum = raw.album && typeof raw.album === 'object'
+    ? {id: String(raw.album.id ?? 0), title: String(raw.album.title || ''), cover: String(raw.album.cover || raw.cover || '')}
+    : {id: '0', title: typeof raw.album === 'string' ? raw.album : '', cover: String(raw.cover || '')};
+  let title = String(raw.title || '').trim();
+  if (labelPrefix && title && !title.startsWith(labelPrefix)) title = labelPrefix + title;
+  const durationMs = Number.isFinite(raw.durationMs) && raw.durationMs >= 0
+    ? Math.round(raw.durationMs)
+    : (Number.isFinite(raw.duration) && raw.duration >= 0 ? Math.round(raw.duration * 1000) : 0);
+  return {
+    ...raw,
+    id: String(raw.id),
+    provider: typeof raw.provider === 'string' && raw.provider.trim() ? raw.provider.trim() : providerName,
+    title,
+    artists: rawArtists.length ? rawArtists : [{id: '0', name: '未知艺人'}],
+    album: rawAlbum,
+    durationMs,
+    metadataOnly: raw.metadataOnly === true || metadataOnly === true,
+  };
+}
+
+function normalizeCollectionRow(row, providerName, feedId, {labelPrefix = ''} = {}) {
+  if (!row || typeof row !== 'object') return null;
+  const rawId = row.id != null ? String(row.id).trim() : '';
+  if (!rawId) return null;
+  let title = String(row.title || row.name || rawId).trim();
+  if (labelPrefix && title && !title.startsWith(labelPrefix)) title = labelPrefix + title;
+  return {
+    id: encodeVirtualId(providerName, feedId, rawId),
+    rawId,
+    provider: providerName,
+    feed: feedId,
+    title,
+    description: typeof row.description === 'string' ? row.description : '',
+    cover: typeof row.cover === 'string' ? row.cover : (typeof row.image === 'string' ? row.image : ''),
+    trackCount: Number.isFinite(row.trackCount) ? row.trackCount : (Number.isFinite(row.numberOfTracks) ? row.numberOfTracks : 0),
+    isAlbum: row.isAlbum === true || row.kind === 'album',
+    isArtist: row.isArtist === true || row.kind === 'artist',
+    readonly: true,
+    owned: false,
+    editable: false,
+    deletable: false,
+  };
+}
+
+function dedupeKeyForTrack(track) {
+  const normT = normalizeTitle(track.title || '');
+  const primaryArtist = (extractArtists(track)[0] || '').toLowerCase().replace(/\s+/g, '');
+  if (normT && primaryArtist) return `meta:${normT}\0${primaryArtist}`;
+  return `id:${track.provider}\0${track.id}`;
+}
+
+function builtinFeedsFor(providerName, provider, {chartId = null, curatedIds = []} = {}) {
+  if (!provider || typeof provider !== 'object') return [];
+  const out = [];
+  if (typeof provider.getLikedTracks === 'function') {
+    out.push(normalizeFeedDescriptor({
+      id: 'builtin:liked',
+      title: '我喜欢的音乐',
+      kind: 'tracks',
+      group: '个人曲库',
+      description: '当前账号收藏的红心曲目',
+      auth: 'required',
+    }, providerName, {builtin: true}));
+  }
+  if (chartId && typeof provider.getPlaylistTracks === 'function') {
+    out.push(normalizeFeedDescriptor({
+      id: 'builtin:chart',
+      title: '热门榜单',
+      kind: 'tracks',
+      group: '榜单',
+      description: '插件内置的默认热门榜单',
+      auth: 'optional',
+    }, providerName, {builtin: true}));
+  }
+  if (typeof provider.getUserPlaylists === 'function') {
+    out.push(normalizeFeedDescriptor({
+      id: 'builtin:playlists',
+      title: '全部歌单',
+      kind: 'collections',
+      group: '个人曲库',
+      description: '当前账号下的自建与收藏歌单',
+      auth: 'required',
+    }, providerName, {builtin: true}));
+  }
+  if (Array.isArray(curatedIds) && curatedIds.length > 0 && typeof provider.getPlaylist === 'function') {
+    out.push(normalizeFeedDescriptor({
+      id: 'builtin:curated',
+      title: '精选歌单合集',
+      kind: 'collections',
+      group: '发现',
+      description: '插件声明的精选与榜单歌单集合',
+      auth: 'optional',
+    }, providerName, {builtin: true}));
+  }
+  return out.filter(Boolean);
+}
+
+function createFeedEngine({services, feedMatcher = null, sectionRoutes = null} = {}) {
+  const feedListCache = new Map();
+  const snapshotCache = new Map();
+
+  function putSnapshot(key, value) {
+    if (snapshotCache.size >= MAX_SNAPSHOTS) snapshotCache.delete(snapshotCache.keys().next().value);
+    snapshotCache.set(key, {value, expiresAt: Date.now() + SNAPSHOT_TTL_MS});
+  }
+
+  function getSnapshot(key) {
+    const hit = snapshotCache.get(key);
+    if (!hit) return null;
+    if (hit.expiresAt <= Date.now()) { snapshotCache.delete(key); return null; }
+    return hit.value;
+  }
+
+  function clearCache(providerName = null) {
+    if (providerName) {
+      feedListCache.delete(providerName);
+      snapshotCache.clear();
+    } else {
+      feedListCache.clear();
+      snapshotCache.clear();
+    }
+  }
+
+  function getProvider(providerName) {
+    if (!providerName || !services || typeof services.servicesFor !== 'function') return null;
+    try {
+      return services.servicesFor(providerName, true)?.provider || null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function resolveProviderAccount(providerName, {client = null, slot = null} = {}) {
+    const authKind = services?.authKindOf?.(providerName) || 'cookie';
+    if (authKind === 'none') {
+      return {authenticated: true, uid: 'local', account: {uid: 'local', cookie: '', provider: providerName}, revision: 'none'};
+    }
+    const slotPolicy = typeof services?.slotAccountPolicy === 'function'
+      ? services.slotAccountPolicy(providerName, client && slot ? {client, slot} : undefined)
+      : null;
+    const lib = slotPolicy?.libraryProfiles?.[0] || null;
+    if (lib && lib.cookie) {
+      return {
+        authenticated: true,
+        uid: String(lib.uid || ''),
+        account: {...lib, provider: providerName},
+        revision: String(lib.accountRevision || lib.revision || lib.id || 'slot'),
+      };
+    }
+    if (typeof services?.accountFor === 'function') {
+      const ctx = await services.accountFor(providerName, {required: false});
+      if (ctx?.authenticated && ctx.account) {
+        return {
+          authenticated: true,
+          uid: String(ctx.account.uid || ''),
+          account: {...ctx.account, provider: providerName},
+          revision: String(ctx.accountRevision || ctx.account.accountRevision || 'acc'),
+        };
+      }
+    }
+    return {authenticated: false, uid: '', account: null, revision: 'anon'};
+  }
+
+  function runWithProviderAccount(providerName, acc, work) {
+    if (typeof services?.withAccount === 'function' && acc?.account) {
+      return services.withAccount({...acc.account, provider: providerName}, work);
+    }
+    return work();
+  }
+
+  async function listFeedsForProvider(providerName, {signal, refresh = false} = {}) {
+    const provider = getProvider(providerName);
+    if (!provider) return [];
+    const hit = !refresh && feedListCache.get(providerName);
+    if (hit && hit.expiresAt > Date.now()) return hit.feeds;
+
+    const chartId = typeof services?.chartIdOf === 'function' ? services.chartIdOf(providerName) : (provider.chartPlaylistId || null);
+    const curatedIds = typeof services?.curatedIdsOf === 'function' ? services.curatedIdsOf(providerName) : (provider.curatedPlaylistIds || []);
+    const built = builtinFeedsFor(providerName, provider, {chartId, curatedIds});
+    const declared = [];
+    if (typeof provider.listFeeds === 'function') {
+      try {
+        const acc = await resolveProviderAccount(providerName);
+        const rawList = await runWithProviderAccount(providerName, acc, () => provider.listFeeds({
+          account: acc.authenticated ? {uid: acc.uid} : null,
+          signal,
+        }));
+        const seen = new Set(built.map((f) => f.id));
+        for (const item of Array.isArray(rawList) ? rawList : []) {
+          const norm = normalizeFeedDescriptor(item, providerName, {builtin: false});
+          if (norm && !seen.has(norm.id)) {
+            seen.add(norm.id);
+            declared.push(norm);
+          }
+        }
+      } catch {}
+    }
+    const feeds = [...declared, ...built];
+    feedListCache.set(providerName, {feeds, expiresAt: Date.now() + FEED_LIST_TTL_MS});
+    return feeds;
+  }
+
+  async function listAllFeeds({signal, refresh = false} = {}) {
+    const names = Array.isArray(services?.providerNames) ? services.providerNames : [];
+    const out = {};
+    await Promise.all(names.map(async (name) => {
+      out[name] = await listFeedsForProvider(name, {signal, refresh});
+    }));
+    return out;
+  }
+
+  async function readSingleFeed(providerName, feedId, {
+    client = null, slot = null, limit = 50, offset = 0, itemId = null, seedTrack = null,
+    matchProvider = null, labelPrefix = '', signal = null, forceRematch = false,
+  } = {}) {
+    const provider = getProvider(providerName);
+    if (!provider) throw Object.assign(new Error('插件未加载：' + providerName), {status: 404, code: 'PLUGIN_MISSING'});
+
+    const feeds = await listFeedsForProvider(providerName, {signal});
+    const meta = feeds.find((f) => f.id === feedId) || null;
+    const acc = await resolveProviderAccount(providerName, {client, slot});
+
+    if (meta?.auth === 'required' && !acc.authenticated) {
+      throw Object.assign(new Error('请先登录 ' + providerName), {status: 401, code: 'LOGIN_REQUIRED', platform: providerName});
+    }
+
+    const run = (work) => runWithProviderAccount(providerName, acc, work);
+    const chartId = typeof services?.chartIdOf === 'function' ? services.chartIdOf(providerName) : (provider.chartPlaylistId || null);
+    const curatedIds = typeof services?.curatedIdsOf === 'function' ? services.curatedIdsOf(providerName) : (provider.curatedPlaylistIds || []);
+
+    let rawResult = null;
+    let outputKind = itemId ? 'tracks' : (meta?.kind || 'tracks');
+
+    if (feedId === 'builtin:liked') {
+      if (!acc.authenticated) throw Object.assign(new Error('请先登录 ' + providerName), {status: 401, code: 'LOGIN_REQUIRED', platform: providerName});
+      rawResult = await run(() => provider.getLikedTracks(acc.uid, {limit, offset, signal}));
+      outputKind = 'tracks';
+    } else if (feedId === 'builtin:chart') {
+      if (!chartId) rawResult = {items: [], total: 0, limit, offset};
+      else rawResult = await run(() => provider.getPlaylistTracks(chartId, {limit, offset, signal}));
+      outputKind = 'tracks';
+    } else if (feedId === 'builtin:playlists') {
+      if (!acc.authenticated) throw Object.assign(new Error('请先登录 ' + providerName), {status: 401, code: 'LOGIN_REQUIRED', platform: providerName});
+      if (itemId) {
+        rawResult = await run(() => provider.getPlaylistTracks(itemId, {limit, offset, signal}));
+        outputKind = 'tracks';
+      } else {
+        rawResult = await run(() => provider.getUserPlaylists(acc.uid, {limit, offset, signal}));
+        outputKind = 'collections';
+      }
+    } else if (feedId === 'builtin:curated') {
+      if (itemId) {
+        rawResult = await run(() => provider.getPlaylistTracks(itemId, {limit, offset, signal}));
+        outputKind = 'tracks';
+      } else {
+        const slice = curatedIds.slice(offset, offset + limit);
+        const rows = [];
+        for (const pid of slice) {
+          try {
+            const pl = await run(() => provider.getPlaylist(pid));
+            if (pl) rows.push(pl);
+          } catch {}
+        }
+        rawResult = {items: rows, total: curatedIds.length, limit, offset};
+        outputKind = 'collections';
+      }
+    } else if (typeof provider.readFeed === 'function') {
+      rawResult = await run(() => provider.readFeed(feedId, {
+        uid: acc.uid || '',
+        limit,
+        offset,
+        itemId: itemId || null,
+        seedTrack: seedTrack || null,
+        signal,
+      }));
+    } else {
+      throw Object.assign(new Error('插件不支持内容源：' + feedId), {status: 404, code: 'FEED_NOT_FOUND'});
+    }
+
+    const rawItems = Array.isArray(rawResult?.items) ? rawResult.items : [];
+    const total = Number.isSafeInteger(rawResult?.total) && rawResult.total >= 0
+      ? rawResult.total
+      : (Number.isSafeInteger(rawResult?.totalNumberOfItems) && rawResult.totalNumberOfItems >= 0
+        ? rawResult.totalNumberOfItems
+        : offset + rawItems.length);
+
+    if (outputKind === 'collections') {
+      const collections = rawItems
+        .map((row) => normalizeCollectionRow(row, providerName, feedId, {labelPrefix}))
+        .filter(Boolean);
+      return {kind: 'collections', items: collections, total, limit, offset, provider: providerName, feed: feedId, accountRevision: acc.revision};
+    }
+
+    const needsMatch = Boolean(meta?.metadataOnly || typeof provider.resolvePlayback !== 'function');
+    let tracks = rawItems
+      .map((row) => normalizeTrackRow(row, providerName, {metadataOnly: needsMatch, labelPrefix}))
+      .filter(Boolean);
+
+    const effectiveMatchTarget = matchProvider && matchProvider !== providerName ? matchProvider : null;
+    if (effectiveMatchTarget && feedMatcher && tracks.some((t) => t.metadataOnly)) {
+      const targetProv = getProvider(effectiveMatchTarget);
+      if (targetProv && typeof targetProv.searchTracks === 'function') {
+        const targetAcc = await resolveProviderAccount(effectiveMatchTarget, {client, slot});
+        tracks = await feedMatcher.resolveTrackBatch(providerName, tracks, effectiveMatchTarget, {
+          provider: targetProv,
+          run: (fn) => runWithProviderAccount(effectiveMatchTarget, targetAcc, fn),
+          signal,
+          forceRematch,
+        });
+      }
+    }
+
+    return {kind: 'tracks', items: tracks, total, limit, offset, provider: providerName, feed: feedId, accountRevision: acc.revision};
+  }
+
+  async function readVirtualCollectionTracks(virtualId, {
+    client = null, slot = null, primaryProvider = null, matchProvider = null,
+    limit = 50, offset = 0, signal = null, forceRematch = false,
+  } = {}) {
+    const decoded = decodeVirtualId(virtualId);
+    if (!decoded) return null;
+    return readSingleFeed(decoded.provider, decoded.feed, {
+      client, slot, limit, offset,
+      itemId: decoded.childId || null,
+      matchProvider: matchProvider || primaryProvider,
+      signal, forceRematch,
+    });
+  }
+
+  async function executeSectionRoute({
+    client = null, slot = null, section = '', route = null, routeRevision = 0,
+    primaryProvider = null, limit = 50, offset = 0, seedTrack = null, signal = null, forceRematch = false,
+  } = {}) {
+    if (!route || !Array.isArray(route.sources) || !route.sources.length) return null;
+    const matchTarget = route.matchProvider || primaryProvider || null;
+
+    if (route.mode === 'single' || (route.sources.length === 1 && route.mode !== 'subfolders')) {
+      const src = route.sources[0];
+      const prefix = route.labelPrefix && src.label ? `[${src.label}] ` : '';
+      const res = await readSingleFeed(src.provider, src.feed, {
+        client, slot, limit, offset, seedTrack, matchProvider: matchTarget, labelPrefix: prefix, signal, forceRematch,
+      });
+      return {...res, mode: route.mode, activeSource: src};
+    }
+
+    if (route.mode === 'fallback') {
+      const pinKey = `fb:${routeRevision}:${client || '*'}:${slot || '*'}:${section}`;
+      let pinned = offset > 0 ? getSnapshot(pinKey) : null;
+      if (pinned) {
+        const prefix = route.labelPrefix && pinned.label ? `[${pinned.label}] ` : '';
+        const res = await readSingleFeed(pinned.provider, pinned.feed, {
+          client, slot, limit, offset, seedTrack, matchProvider: matchTarget, labelPrefix: prefix, signal, forceRematch,
+        });
+        return {...res, mode: 'fallback', activeSource: pinned};
+      }
+      let lastError = null;
+      for (const src of route.sources) {
+        try {
+          const prefix = route.labelPrefix && src.label ? `[${src.label}] ` : '';
+          const res = await readSingleFeed(src.provider, src.feed, {
+            client, slot, limit, offset, seedTrack, matchProvider: matchTarget, labelPrefix: prefix, signal, forceRematch,
+          });
+          if (res.items.length > 0) {
+            putSnapshot(pinKey, src);
+            return {...res, mode: 'fallback', activeSource: src};
+          }
+        } catch (err) {
+          lastError = err;
+        }
+      }
+      if (lastError && route.sources.length === 1) throw lastError;
+      return {kind: 'tracks', items: [], total: 0, limit, offset, mode: 'fallback', activeSource: null};
+    }
+
+    if (route.mode === 'subfolders') {
+      const snapKey = `sub:${routeRevision}:${client || '*'}:${slot || '*'}:${section}`;
+      let allCollections = offset > 0 ? getSnapshot(snapKey) : null;
+      if (!allCollections) {
+        const built = [];
+        for (const src of route.sources) {
+          const feeds = await listFeedsForProvider(src.provider, {signal});
+          const meta = feeds.find((f) => f.id === src.feed) || null;
+          if (!meta || meta.kind === 'tracks') {
+            built.push({
+              id: encodeVirtualId(src.provider, src.feed),
+              rawId: src.feed,
+              provider: src.provider,
+              feed: src.feed,
+              title: src.label || meta?.title || src.feed,
+              description: meta?.description || '',
+              cover: '',
+              trackCount: 0,
+              readonly: true,
+              owned: false,
+              editable: false,
+              deletable: false,
+              virtualUuid: deterministicUuid(`${client || '*'}:${slot || '*'}:${section}:${src.provider}:${src.feed}`),
+            });
+          } else {
+            try {
+              const prefix = route.labelPrefix && src.label ? `[${src.label}] ` : '';
+              const res = await readSingleFeed(src.provider, src.feed, {
+                client, slot, limit: Math.min(route.limitPerSource || 100, 100), offset: 0,
+                matchProvider: matchTarget, labelPrefix: prefix, signal,
+              });
+              for (const col of res.items) {
+                built.push({
+                  ...col,
+                  virtualUuid: deterministicUuid(`${client || '*'}:${slot || '*'}:${section}:${col.id}`),
+                });
+              }
+            } catch {}
+          }
+        }
+        allCollections = built;
+        putSnapshot(snapKey, allCollections);
+      }
+      return {
+        kind: 'collections',
+        items: allCollections.slice(offset, offset + limit),
+        total: allCollections.length,
+        limit,
+        offset,
+        mode: 'subfolders',
+        activeSources: route.sources,
+      };
+    }
+
+    // mode === 'merge': bounded immutable snapshot across sources with deterministic order & dedupe
+    const snapKey = `merge:${routeRevision}:${client || '*'}:${slot || '*'}:${section}:${seedTrack?.id || ''}`;
+    let merged = offset > 0 ? getSnapshot(snapKey) : null;
+    if (!merged) {
+      const cap = Math.min(Math.max(route.limitPerSource || 150, 10), 300);
+      const deadline = AbortSignal.timeout(MERGE_TIMEOUT_MS);
+      const mergedSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+      const settled = await Promise.allSettled(route.sources.map(async (src) => {
+        const prefix = route.labelPrefix && src.label ? `[${src.label}] ` : '';
+        const res = await readSingleFeed(src.provider, src.feed, {
+          client, slot, limit: cap, offset: 0, seedTrack, matchProvider: matchTarget,
+          labelPrefix: prefix, signal: mergedSignal, forceRematch,
+        });
+        return {src, res};
+      }));
+      const combined = [];
+      const seen = new Set();
+      let kind = 'tracks';
+      const activeSources = [];
+      for (const entry of settled) {
+        if (entry.status !== 'fulfilled') continue;
+        const {src, res} = entry.value;
+        if (res.items.length) activeSources.push(src);
+        if (res.kind === 'collections') kind = 'collections';
+        for (const item of res.items) {
+          if (route.dedupe !== false) {
+            const key = res.kind === 'collections' ? `col:${item.id}` : dedupeKeyForTrack(item);
+            if (seen.has(key)) continue;
+            seen.add(key);
+          }
+          combined.push(item);
+        }
+      }
+      merged = {kind, items: combined, activeSources};
+      putSnapshot(snapKey, merged);
+    }
+    return {
+      kind: merged.kind,
+      items: merged.items.slice(offset, offset + limit),
+      total: merged.items.length,
+      limit,
+      offset,
+      mode: 'merge',
+      activeSources: merged.activeSources,
+    };
+  }
+
+  function resolveRoute(client, slot, section) {
+    return sectionRoutes ? sectionRoutes.resolve(client, slot, section) : null;
+  }
+
+  return {
+    listFeedsForProvider,
+    listAllFeeds,
+    readSingleFeed,
+    readVirtualCollectionTracks,
+    executeSectionRoute,
+    resolveRoute,
+    clearCache,
+    encodeVirtualId,
+    decodeVirtualId,
+    deterministicUuid,
+  };
+}
+
+module.exports = {
+  createFeedEngine,
+  builtinFeedsFor,
+  encodeVirtualId,
+  decodeVirtualId,
+  deterministicUuid,
+  normalizeFeedDescriptor,
+};

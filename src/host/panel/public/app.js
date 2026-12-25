@@ -1,6 +1,6 @@
 'use strict';
 
-const tabs = [['home', '首页'], ['playlists', '歌单排序'], ['accounts', '音乐账号'], ['settings', '设置与帮助']];
+const tabs = [['home', '首页'], ['sections', '板块编排'], ['playlists', '歌单排序'], ['accounts', '音乐账号'], ['settings', '设置与帮助']];
 const steps = ['选择软件', '选择曲库', '完成连接', '试播歌曲'];
 const connectionNotice = '串流桥会临时修改以下域名在本机的 hosts 记录，并监听 443 端口。系统可能会要求管理员授权。停止网关或退出串流桥后，hosts 会恢复原状。';
 const backgroundTip = '可以关闭这个页面。使用曲库时，请让串流桥在后台运行。';
@@ -27,6 +27,7 @@ const state = {
   exited: false, eventSource: null, upgradeNotice: null, manualPaths: {},
   helper: {supported: false, available: false, installed: false, running: false, ready: false, needsUpdate: false},
   pl: {provider: null, providers: [], rule: {mode: 'original', pinnedIds: [], moves: []}, rawItems: [], items: [], query: '', limit: 80, signedIn: false, error: null, loaded: false},
+  sec: {loaded: false, revision: 0, routes: {}, providers: [], feeds: {}, targets: [], matchStats: {matched: 0, unmatched: 0, pairs: []}, targetClient: '*', targetSlot: '', openSection: null, drafts: {}, previews: {}},
 };
 const view = document.querySelector('#view');
 const nav = document.querySelector('#tabs');
@@ -536,6 +537,11 @@ function go(tab, step = 0) {
   state.step = step;
   state.dirty = false;
   state.editingClient = null;
+  if (tab === 'sections') {
+    paint(true);
+    if (!state.sec.loaded) loadSections().catch(() => {});
+    return;
+  }
   if (tab === 'playlists') {
     paint(true);
     if (!state.pl.loaded) loadPlaylistsOrder({provider: state.pl.provider}).catch(() => {});
@@ -559,6 +565,7 @@ function paint(move = false) {
   if (wizard) renderWizard();
   else if (editing) view.replaceChildren(el('section', {class: 'card wizard-card'}, chooseLibraries(currentClient())));
   else if (state.tab === 'home') renderHome();
+  else if (state.tab === 'sections') renderSections();
   else if (state.tab === 'playlists') renderPlaylists();
   else if (state.tab === 'accounts') renderAccounts();
   else renderSettings();
@@ -2205,6 +2212,405 @@ function paintPlaylistSections(container) {
       : null,
   ]));
   container.replaceChildren(...parts.filter(Boolean));
+}
+
+const SECTION_MODE_LABELS = {
+  single: '单源直连（固定 1 个来源）',
+  fallback: '多源顺延（首个可用来源，首页锁定）',
+  merge: '多源合并去重（有界快照合并）',
+  subfolders: '拆成虚拟歌单 / 文件夹（按候选分项展示）',
+};
+
+async function loadSections({refresh = false} = {}) {
+  await run(refresh ? '正在刷新所有插件的内容源…' : '正在加载板块编排配置…', async () => {
+    const data = await api('/panel/v1/sections' + (refresh ? '?refresh=1' : ''));
+    const sec = state.sec;
+    sec.loaded = true;
+    sec.revision = data.revision || 0;
+    sec.routes = data.routes || {};
+    sec.providers = data.providers || [];
+    sec.feeds = data.feeds || {};
+    sec.targets = data.targets || [];
+    sec.matchStats = data.matchStats || {matched: 0, unmatched: 0, pairs: []};
+    if (!sec.targets.some((t) => t.client === sec.targetClient)) {
+      sec.targetClient = sec.targets[0]?.client || '*';
+    }
+    const targetObj = sec.targets.find((t) => t.client === sec.targetClient) || sec.targets[0];
+    if (targetObj && !targetObj.slots.some((s) => s.slot === sec.targetSlot)) {
+      sec.targetSlot = targetObj.slots[0]?.slot || '';
+    }
+    if (state.tab === 'sections') renderSections();
+  });
+}
+
+function defaultFeedForProvider(providerId, sectionKind) {
+  const list = state.sec.feeds[providerId] || [];
+  if (!list.length) return '';
+  if (sectionKind === 'collections') {
+    return (list.find((f) => f.kind === 'collections') || list[0]).id;
+  }
+  return (list.find((f) => f.kind === 'tracks') || list[0]).id;
+}
+
+function secRouteKey(client, slot, sectionId) {
+  return `${client}:${slot}:${sectionId}`;
+}
+
+function getSectionDraft(client, slot, sectionDef) {
+  const key = secRouteKey(client, slot, sectionDef.id);
+  if (state.sec.drafts[key]) return state.sec.drafts[key];
+  const saved = state.sec.routes[key];
+  if (saved) {
+    state.sec.drafts[key] = {
+      mode: saved.mode,
+      dedupe: saved.dedupe !== false,
+      labelPrefix: saved.labelPrefix === true,
+      limitPerSource: saved.limitPerSource || 150,
+      matchProvider: saved.matchProvider || '',
+      sources: saved.sources.map((s) => ({provider: s.provider, feed: s.feed, label: s.label || ''})),
+    };
+    return state.sec.drafts[key];
+  }
+  const firstProvider = state.sec.providers[0]?.id || '';
+  const firstFeed = firstProvider ? defaultFeedForProvider(firstProvider, sectionDef.kind) : '';
+  const defaultMode = sectionDef.modes?.[0] || (sectionDef.kind === 'collections' ? 'subfolders' : 'single');
+  state.sec.drafts[key] = {
+    mode: defaultMode,
+    dedupe: true,
+    labelPrefix: false,
+    limitPerSource: 150,
+    matchProvider: '',
+    sources: firstProvider && firstFeed ? [{provider: firstProvider, feed: firstFeed, label: ''}] : [],
+  };
+  return state.sec.drafts[key];
+}
+
+function feedDescriptorOf(providerId, feedId) {
+  return (state.sec.feeds[providerId] || []).find((f) => f.id === feedId) || null;
+}
+
+function draftHasMetadataOnly(draft) {
+  return (draft?.sources || []).some((s) => feedDescriptorOf(s.provider, s.feed)?.metadataOnly === true);
+}
+
+function renderSections() {
+  const sec = state.sec;
+  const header = el('div', {class: 'page-head page-head-stack'}, [
+    el('div', {}, [
+      title('板块编排与自定义插件源'),
+      muted('把 DJ 软件里的各个栏目自由映射到任意已装插件的内容源，支持跨平台混搭、多候选顺延、有界合并去重、虚拟歌单以及自定义本地或元数据插件。'),
+    ]),
+    actions(
+      button('刷新插件内容源', () => loadSections({refresh: true}), 'btn-tool', 'rescan'),
+      syncCatalogButton('btn-tool'),
+    ),
+  ]);
+
+  if (!sec.loaded) {
+    view.replaceChildren(header, el('section', {class: 'card'}, [muted('正在读取已安装插件与可用板块…')]));
+    return;
+  }
+  if (!sec.providers.length) {
+    view.replaceChildren(header, el('section', {class: 'card'}, [
+      el('h3', {}, ['还没有曲库或内容源插件']),
+      muted('先在首页拖入曲库插件或自定义内容源 .js 插件，即可在这里自由编排各个板块。'),
+      pluginManager(),
+    ]));
+    return;
+  }
+
+  const targetObj = sec.targets.find((t) => t.client === sec.targetClient) || sec.targets[0];
+  if (!targetObj) {
+    view.replaceChildren(header, el('section', {class: 'card'}, [muted('当前运行模式暂无可编排的入口板块。')]));
+    return;
+  }
+  const slotObj = targetObj.slots.find((s) => s.slot === sec.targetSlot) || targetObj.slots[0];
+  sec.targetClient = targetObj.client;
+  sec.targetSlot = slotObj?.slot || '';
+
+  const clientBar = el('div', {class: 'sec-bar'}, sec.targets.map((t) => {
+    const b = button(t.displayName, () => {
+      sec.targetClient = t.client;
+      sec.targetSlot = t.slots[0]?.slot || '';
+      sec.openSection = null;
+      renderSections();
+    }, '');
+    b.setAttribute('aria-pressed', String(t.client === targetObj.client));
+    return b;
+  }));
+
+  const slotBar = targetObj.slots.length > 1 ? el('div', {class: 'sec-bar'}, targetObj.slots.map((s) => {
+    const label = s.providerId ? `${s.label}（主绑：${providerName(s.providerId)}）` : s.label;
+    const b = button(label, () => {
+      sec.targetSlot = s.slot;
+      sec.openSection = null;
+      renderSections();
+    }, '');
+    b.setAttribute('aria-pressed', String(s.slot === slotObj.slot));
+    return b;
+  })) : null;
+
+  const statsText = sec.matchStats && (sec.matchStats.matched || sec.matchStats.unmatched)
+    ? `元数据预匹配缓存：已锁定 ${sec.matchStats.matched} 首，未匹配 ${sec.matchStats.unmatched} 首`
+    : '所有板块默认沿用原有曲库逻辑；按需点开任意板块即可自由组合来源。';
+
+  const rematchBtn = sec.matchStats && (sec.matchStats.matched || sec.matchStats.unmatched)
+    ? button('清空匹配缓存', async () => {
+      await run('正在清空元数据预匹配缓存…', async () => {
+        const res = await post('sections/rematch', {});
+        sec.matchStats = res.matchStats || {matched: 0, unmatched: 0, pairs: []};
+        notice('good', `已清理 ${res.deleted || 0} 条预匹配记录，下次预览或读取时重新匹配。`);
+        renderSections();
+      });
+    }, 'quiet')
+    : null;
+
+  const cards = (slotObj?.sections || []).map((sectionDef) => {
+    const key = secRouteKey(targetObj.client, slotObj.slot, sectionDef.id);
+    const wildKey = secRouteKey('*', slotObj.slot, sectionDef.id);
+    const saved = sec.routes[key] || null;
+    const inherited = !saved && targetObj.client !== '*' ? (sec.routes[wildKey] || null) : null;
+    const isOpen = sec.openSection === key;
+    const statusBadge = saved
+      ? pill('pass', `已自定义（${saved.sources.length} 源 / ${saved.mode}）`)
+      : inherited
+        ? pill('warn', `继承全局（${inherited.sources.length} 源 / ${inherited.mode}）`)
+        : pill('', '默认');
+
+    const head = el('div', {class: 'sec-head'}, [
+      el('div', {}, [
+        el('h3', {}, [sectionDef.label]),
+        muted(sectionDef.description || ''),
+      ]),
+      el('div', {class: 'actions'}, [
+        statusBadge,
+        button(isOpen ? '收起' : '编排来源', () => {
+          sec.openSection = isOpen ? null : key;
+          renderSections();
+        }, isOpen ? 'quiet' : ''),
+      ]),
+    ]);
+
+    if (!isOpen) {
+      return el('div', {class: 'sec-card' + (saved ? ' is-custom' : '')}, [head]);
+    }
+
+    const draft = getSectionDraft(targetObj.client, slotObj.slot, sectionDef);
+    const allowedModes = Array.isArray(sectionDef.modes) && sectionDef.modes.length ? sectionDef.modes : ['single', 'fallback', 'merge', 'subfolders'];
+    if (!allowedModes.includes(draft.mode)) draft.mode = allowedModes[0];
+
+    const modeSelect = el('select', {
+      'aria-label': '组合模式',
+      onchange: () => {
+        draft.mode = modeSelect.value;
+        renderSections();
+      },
+    }, allowedModes.map((m) => el('option', {value: m}, [SECTION_MODE_LABELS[m] || m])));
+    modeSelect.value = draft.mode;
+
+    const sourceRows = draft.sources.map((src, idx) => {
+      const provSel = el('select', {
+        'aria-label': '来源插件',
+        onchange: () => {
+          src.provider = provSel.value;
+          src.feed = defaultFeedForProvider(src.provider, sectionDef.kind);
+          renderSections();
+        },
+      }, sec.providers.map((p) => el('option', {value: p.id}, [p.displayName || p.id])));
+      provSel.value = src.provider;
+
+      const availFeeds = sec.feeds[src.provider] || [];
+      const feedSel = el('select', {
+        'aria-label': '内容源',
+        onchange: () => {
+          src.feed = feedSel.value;
+          renderSections();
+        },
+      }, availFeeds.map((f) => el('option', {value: f.id}, [
+        `${f.title}${f.metadataOnly ? '（元数据）' : ''}${f.kind === 'collections' ? ' [合集]' : ''}`,
+      ])));
+      if (!availFeeds.some((f) => f.id === src.feed) && availFeeds[0]) src.feed = availFeeds[0].id;
+      feedSel.value = src.feed;
+
+      const labelInput = el('input', {
+        type: 'text',
+        placeholder: '自定义显示名（可选）',
+        value: src.label || '',
+        oninput: () => { src.label = labelInput.value; },
+      });
+
+      const moveUp = button('', () => {
+        if (idx <= 0) return;
+        const [moved] = draft.sources.splice(idx, 1);
+        draft.sources.splice(idx - 1, 0, moved);
+        renderSections();
+      }, 'quiet', 'up');
+      moveUp.disabled = idx === 0;
+      const moveDown = button('', () => {
+        if (idx >= draft.sources.length - 1) return;
+        const [moved] = draft.sources.splice(idx, 1);
+        draft.sources.splice(idx + 1, 0, moved);
+        renderSections();
+      }, 'quiet', 'down');
+      moveDown.disabled = idx >= draft.sources.length - 1;
+      const removeBtn = button('', () => {
+        draft.sources.splice(idx, 1);
+        renderSections();
+      }, 'quiet', 'close');
+      removeBtn.disabled = draft.sources.length <= 1;
+
+      return el('div', {class: 'sec-source-item'}, [
+        el('span', {class: 'sec-source-idx'}, [String(idx + 1)]),
+        provSel,
+        feedSel,
+        labelInput,
+        el('div', {class: 'pl-row-actions'}, [moveUp, moveDown, removeBtn]),
+      ]);
+    });
+
+    const addSourceBtn = draft.mode !== 'single' && draft.sources.length < 12
+      ? button('添加候选源', () => {
+        const nextProv = sec.providers.find((p) => !draft.sources.some((s) => s.provider === p.id))?.id || sec.providers[0]?.id || '';
+        const nextFeed = nextProv ? defaultFeedForProvider(nextProv, sectionDef.kind) : '';
+        if (nextProv && nextFeed) {
+          draft.sources.push({provider: nextProv, feed: nextFeed, label: ''});
+          renderSections();
+        }
+      }, '', 'plus')
+      : null;
+
+    const mergeOptions = draft.mode === 'merge' ? el('div', {class: 'sec-row'}, [
+      el('label', {class: 'check'}, [
+        el('input', {type: 'checkbox', checked: draft.dedupe !== false, onchange: (e) => { draft.dedupe = e.target.checked; }}),
+        '跨源自动去重',
+      ]),
+      el('label', {class: 'check'}, [
+        el('input', {type: 'checkbox', checked: draft.labelPrefix === true, onchange: (e) => { draft.labelPrefix = e.target.checked; }}),
+        '标题加 [来源] 标签',
+      ]),
+      el('label', {class: 'check'}, [
+        '单源上限',
+        el('input', {
+          type: 'number', min: 10, max: 300, value: draft.limitPerSource || 150,
+          style: 'width: 78px; margin-left: 6px;',
+          onchange: (e) => { draft.limitPerSource = Math.min(300, Math.max(10, Number(e.target.value) || 150)); },
+        }),
+      ]),
+    ]) : null;
+
+    const showMatchPicker = draftHasMetadataOnly(draft) || Boolean(draft.matchProvider);
+    const matchRow = showMatchPicker ? (() => {
+      const sel = el('select', {
+        'aria-label': '借用播放平台',
+        onchange: () => { draft.matchProvider = sel.value; },
+      }, [
+        el('option', {value: ''}, ['自动使用当前槽位主绑定曲库']),
+        ...sec.providers.map((p) => el('option', {value: p.id}, [`借用 ${p.displayName || p.id} 预匹配播放`])),
+      ]);
+      sel.value = draft.matchProvider || '';
+      return el('div', {class: 'sec-row'}, [
+        el('strong', {}, ['元数据预匹配目标：']),
+        sel,
+      ]);
+    })() : null;
+
+    const previewData = sec.previews[key] || null;
+    const previewBox = previewData ? el('div', {class: 'sec-preview'}, [
+      el('div', {class: 'split'}, [
+        el('strong', {}, [`试读结果（共 ${previewData.total} 项，展示前 ${previewData.items.length} 条，耗时 ${previewData.elapsedMs}ms）`]),
+        previewData.activeSource ? pill('pass', `命中：${providerName(previewData.activeSource.provider)} / ${previewData.activeSource.feed}`) : null,
+      ]),
+      ...(previewData.items.length
+        ? previewData.items.map((item, i) => el('div', {class: 'sec-preview-row'}, [
+          el('span', {class: 'sec-preview-title'}, [
+            `${i + 1}. ${item.title || '未命名'}${item.artist ? ' - ' + item.artist : ''}`,
+          ]),
+          el('span', {class: 'actions'}, [
+            item.matchedFrom?.confidence ? pill('pass', `锁定匹配 ${Math.round(item.matchedFrom.confidence * 100)}%`) : null,
+            item.matchedFrom?.status === 'unmatched' ? pill('warn', '未匹配') : null,
+            pill('', providerName(item.provider)),
+          ]),
+        ]))
+        : [muted('返回为空（请确认对应插件已登录或该内容源当前有数据）。')]),
+    ]) : null;
+
+    const buildPayload = () => ({
+      mode: draft.mode,
+      dedupe: draft.dedupe !== false,
+      labelPrefix: draft.labelPrefix === true,
+      limitPerSource: Number(draft.limitPerSource) || 150,
+      matchProvider: draft.matchProvider || null,
+      sources: draft.sources.map((s) => ({provider: s.provider, feed: s.feed, ...(s.label?.trim() ? {label: s.label.trim()} : {})})),
+    });
+
+    const previewBtn = button('试读前 5 条', async () => {
+      await run('正在实时试读内容源…', async () => {
+        const res = await post('sections/preview', {
+          client: targetObj.client,
+          slot: slotObj.slot,
+          section: sectionDef.id,
+          primaryProvider: slotObj.providerId || null,
+          limit: 5,
+          route: buildPayload(),
+        });
+        sec.previews[key] = res;
+        if (res.matchStats) sec.matchStats = res.matchStats;
+        renderSections();
+      });
+    }, '', 'play');
+
+    const saveBtn = button('保存生效', async () => {
+      await run('正在保存板块编排…', async () => {
+        const res = await api('/panel/v1/sections/route', {
+          method: 'PUT',
+          body: {client: targetObj.client, slot: slotObj.slot, section: sectionDef.id, route: buildPayload()},
+        });
+        sec.routes = res.routes || {};
+        sec.revision = res.revision || sec.revision;
+        if (res.matchStats) sec.matchStats = res.matchStats;
+        delete sec.drafts[key];
+        notice('good', `已保存「${sectionDef.label}」编排，在 DJ 软件中刷新对应栏目即可生效。`);
+        renderSections();
+      });
+    }, 'primary', 'check');
+
+    const resetBtn = saved ? button('恢复默认', async () => {
+      await run('正在恢复默认板块设置…', async () => {
+        const res = await api('/panel/v1/sections/route', {
+          method: 'PUT',
+          body: {client: targetObj.client, slot: slotObj.slot, section: sectionDef.id, route: null},
+        });
+        sec.routes = res.routes || {};
+        sec.revision = res.revision || sec.revision;
+        delete sec.drafts[key];
+        delete sec.previews[key];
+        notice('good', `已将「${sectionDef.label}」恢复为默认行为。`);
+        renderSections();
+      });
+    }, 'quiet') : null;
+
+    return el('div', {class: 'sec-card' + (saved ? ' is-custom' : '')}, [
+      head,
+      el('div', {class: 'sec-editor'}, [
+        el('div', {class: 'sec-row'}, [el('strong', {}, ['组合模式：']), modeSelect, addSourceBtn]),
+        el('div', {class: 'sec-sources'}, sourceRows),
+        mergeOptions,
+        matchRow,
+        actions(previewBtn, saveBtn, resetBtn),
+        previewBox,
+      ]),
+    ]);
+  });
+
+  view.replaceChildren(
+    header,
+    el('section', {class: 'card pl-toolbar'}, [
+      clientBar,
+      slotBar,
+      el('div', {class: 'split'}, [muted(statsText), rematchBtn]),
+      el('div', {class: 'sec-grid'}, cards),
+    ]),
+  );
 }
 
 function renderPlaylists() {

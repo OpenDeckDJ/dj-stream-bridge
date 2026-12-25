@@ -289,7 +289,50 @@ function createOnlineSource(options = {}) {
     const libProfiles = slotPolicy?.hasOverride && slotPolicy.libraryProfiles.length ? slotPolicy.libraryProfiles : null;
     const hasPersonal = hasPersonalUid(context) || Boolean(libProfiles?.some((p) => p.uid)), caps = capabilityMap(ctx);
     const fixed = [...(hasPersonal && caps.likedTracks ? [{kind: 'liked', name: '我喜欢'}] : []), ...(caps.chart ? [{kind: 'chart', name: '榜单'}] : [])];
-    const fixedItems = fixed.slice(offset, offset + limit), plOff = Math.max(0, offset - fixed.length), plLim = limit - fixedItems.length;
+
+    // 支持板块编排（virtualdj:<slot>:folders）与插件自声明的非内置 Feed 文件夹
+    const feedFolders = [];
+    const feedEngine = ctx.services?.feedEngine || null;
+    if (feedEngine) {
+      try {
+        const hit = feedEngine.resolveRoute(ctx.client, ctx.slot, 'folders');
+        if (hit) {
+          const res = await feedEngine.executeSectionRoute({
+            client: ctx.client, slot: ctx.slot, section: 'folders',
+            route: hit.route, routeRevision: hit.revision, primaryProvider: ctx.providerName,
+            limit: 100, offset: 0, signal,
+          });
+          for (const col of Array.isArray(res?.items) ? res.items : []) {
+            if (!col?.id) continue;
+            feedFolders.push({
+              path: ids.folderPath(ctx.slot, ctx.providerName, 'feed', col.id),
+              kind: 'playlist',
+              name: col.title || col.id,
+              total: Number.isFinite(col.trackCount) && col.trackCount > 0 ? col.trackCount : null,
+              owned: false, editable: false, deletable: false, readonly: true,
+            });
+          }
+        } else if (typeof ctx.provider?.listFeeds === 'function') {
+          const declared = (await feedEngine.listFeedsForProvider(ctx.providerName, {signal})).filter((f) => !f.builtin && f.kind === 'tracks');
+          for (const f of declared) {
+            const vid = feedEngine.encodeVirtualId(ctx.providerName, f.id);
+            feedFolders.push({
+              path: ids.folderPath(ctx.slot, ctx.providerName, 'feed', vid),
+              kind: 'playlist',
+              name: f.title || f.id,
+              total: null,
+              owned: false, editable: false, deletable: false, readonly: true,
+            });
+          }
+        }
+      } catch {}
+    }
+
+    const combinedFixed = [
+      ...fixed.map((f) => ({path: ids.folderPath(ctx.slot, ctx.providerName, f.kind), name: f.name, kind: f.kind})),
+      ...feedFolders,
+    ];
+    const fixedItems = combinedFixed.slice(offset, offset + limit), plOff = Math.max(0, offset - combinedFixed.length), plLim = limit - fixedItems.length;
     const accountRevision = slotPolicy?.policyKey || (hasPersonal ? (accountRevisionFor(ctx, context) || '') : '');
     let plRows = [], plTotal = 0;
     if (hasPersonal && caps.userPlaylists) {
@@ -343,13 +386,13 @@ function createOnlineSource(options = {}) {
         if (plLim > 0 && plOff < plTotal) plRows = ordered.slice(plOff, plOff + plLim);
       }
     }
-    const items = fixedItems.map((f) => ({path: ids.folderPath(ctx.slot, ctx.providerName, f.kind), name: f.name, kind: f.kind}));
+    const items = [...fixedItems];
     for (const row of plRows) {
       const s = unwrap(row);
       if (!s || typeof s !== 'object') fail(502, 'upstream_error', '曲库或音频暂时不可用');
       items.push(projectPlaylist(s, ctx.slot, ctx.providerName, accountRevision));
     }
-    ctx.json(200, pageBody(ctx, offset, limit, fixed.length + plTotal, items));
+    ctx.json(200, pageBody(ctx, offset, limit, combinedFixed.length + plTotal, items));
   }
 
   async function folderItems(ctx) {
@@ -379,7 +422,21 @@ function createOnlineSource(options = {}) {
     };
     const hideUnavailable = policy?.mode === 'hide';
     let page, resourceId = parsed.kind, kept, total;
-    if (parsed.kind === 'chart') {
+    if (parsed.kind === 'feed') {
+      const feedEngine = ctx.services?.feedEngine || null;
+      if (!feedEngine) fail(404, 'not_found', '文件夹不存在');
+      const hit = feedEngine.resolveRoute(ctx.client, ctx.slot, 'folders');
+      const res = await feedEngine.readVirtualCollectionTracks(parsed.rawFeedId, {
+        client: ctx.client, slot: ctx.slot, primaryProvider: ctx.providerName,
+        matchProvider: hit?.route?.matchProvider || ctx.providerName,
+        limit, offset, signal,
+      });
+      if (!res) fail(404, 'not_found', '文件夹不存在');
+      resourceId = parsed.rawFeedId;
+      total = Number.isSafeInteger(res.total) ? res.total : (offset + (res.items || []).length);
+      kept = filterAndApply(res.items || []);
+      page = {revision: 'feed:' + (hit?.revision || 0)};
+    } else if (parsed.kind === 'chart') {
       if (typeof ctx.provider.getPlaylistTracks !== 'function') fail(501, 'unsupported', '当前曲库不支持榜单');
       const chartId = chartOf(ctx);
       if (!chartId) fail(404, 'not_found', '文件夹不存在');
@@ -430,11 +487,13 @@ function createOnlineSource(options = {}) {
     if (aborted(signal, ctx.res)) return;
     const revision = hostPlaylistRevision({provider: ctx.providerName, accountRevision: revAcc, rawPlaylistId: resourceId, native: page.revision});
     const items = kept.map((row, index) => {
-      const track = projectTrack(row, ctx.slot, ctx.providerName), s = unwrap(row) || {};
+      const s = unwrap(row) || {};
+      const trackProvider = parsed.kind === 'feed' && typeof s.provider === 'string' && s.provider ? s.provider : ctx.providerName;
+      const track = projectTrack(row, ctx.slot, trackProvider);
       let upstream = null;
       if (typeof s.entryId === 'string' && s.entryId) { try { upstream = rawKey(s.entryId); } catch {} }
       return {
-        ...track, itemId: ids.itemId(ctx.slot, ctx.providerName, resourceId, revision, offset + index, rawKey(s.id), upstream),
+        ...track, itemId: ids.itemId(ctx.slot, trackProvider, resourceId, revision, offset + index, rawKey(s.id), upstream),
         position: offset + index, liked: typeof s.liked === 'boolean' ? s.liked : null,
         availability: AVAILABILITY.has(s.availability) ? s.availability : 'unknown',
         availabilityReason: REASONS.has(s.availabilityReason) ? s.availabilityReason : null,
@@ -476,13 +535,24 @@ function createOnlineSource(options = {}) {
     requireMethod(ctx.req, 'GET'); assertQuery(ctx.url, ['uniqueId']);
     const value = ctx.url.searchParams.get('uniqueId');
     if (!value) fail(400, 'invalid_argument', '查询参数无效');
-    const parsed = ids.assertCurrent(ids.parseUniqueId(value), ctx.slot, ctx.providerName);
-    if (typeof ctx.provider.resolvePlayback !== 'function') fail(501, 'unsupported', '当前曲库不支持播放');
+    const parsed = ids.parseUniqueId(value);
+    const isForeign = parsed.provider !== ctx.providerName;
+    if (isForeign) {
+      if (parsed.slot !== ctx.slot) fail(404, 'stale_binding', '曲库绑定已变化');
+      const allowedForeign = ctx.services?.sectionRoutes?.referencedProviders?.({client: ctx.client, slot: ctx.slot})?.has?.(parsed.provider);
+      if (!allowedForeign) fail(404, 'stale_binding', '曲库绑定已变化');
+    } else {
+      ids.assertCurrent(parsed, ctx.slot, ctx.providerName);
+    }
+    const targetName = parsed.provider;
+    const targetProvider = isForeign ? ctx.services?.servicesFor?.(targetName, true)?.provider : ctx.provider;
+    if (!targetProvider || typeof targetProvider.resolvePlayback !== 'function') fail(501, 'unsupported', '当前曲库不支持播放');
     if (typeof ctx.playback?.create !== 'function') fail(501, 'unsupported', '当前宿主未提供播放');
-    const context = await loadAccount(ctx), revBefore = isAuthenticated(context) ? accountRevisionFor(ctx, context) : null;
-    const slotPolicy = ctx.services?.slotAccountPolicy?.(ctx.providerName, {client: ctx.client, slot: ctx.slot}) || null;
+    const targetCtx = isForeign ? {...ctx, providerName: targetName, provider: targetProvider} : ctx;
+    const context = await loadAccount(targetCtx), revBefore = isAuthenticated(context) ? accountRevisionFor(targetCtx, context) : null;
+    const slotPolicy = ctx.services?.slotAccountPolicy?.(targetName, {client: ctx.client, slot: ctx.slot}) || null;
     const pbCtx = slotPolicy?.hasOverride && slotPolicy.playbackProfile
-      ? {authenticated: true, account: {...slotPolicy.playbackProfile, provider: ctx.providerName}} : context;
+      ? {authenticated: true, account: {...slotPolicy.playbackProfile, provider: targetName}} : context;
     const settings = ctx.services?.audioSettings || audioSettings;
     const playOpts = {
       authenticated: isAuthenticated(pbCtx),
@@ -492,15 +562,15 @@ function createOnlineSource(options = {}) {
     const matcher = ctx.services?.unavailableMatcher || null;
     const offer = matcher
       ? await matcher.resolveWithFallback({
-        provider: ctx.provider, providerName: ctx.providerName, rawId: parsed.rawTrackId,
-        opts: playOpts, run: (fn) => runAs(ctx, pbCtx, fn),
-        resolveOriginal: () => runAs(ctx, pbCtx, () => ctx.provider.resolvePlayback(parsed.rawTrackId, playOpts)),
+        provider: targetProvider, providerName: targetName, rawId: parsed.rawTrackId,
+        opts: playOpts, run: (fn) => runAs(targetCtx, pbCtx, fn),
+        resolveOriginal: () => runAs(targetCtx, pbCtx, () => targetProvider.resolvePlayback(parsed.rawTrackId, playOpts)),
       })
-      : await runAs(ctx, pbCtx, () => ctx.provider.resolvePlayback(parsed.rawTrackId, playOpts));
+      : await runAs(targetCtx, pbCtx, () => targetProvider.resolvePlayback(parsed.rawTrackId, playOpts));
     return verifiedPlayback(offer, settings, async (source, audioFile, live) => {
       if (revBefore) {
-        const retired = loginFlows.isRetired?.(ctx.providerName, revBefore), after = await loadAccount(ctx);
-        if (retired || !isAuthenticated(after) || loginFlows.currentAccount(ctx.providerName) !== revBefore || accountRevisionFor(ctx, after) !== revBefore) {
+        const retired = loginFlows.isRetired?.(targetName, revBefore), after = await loadAccount(targetCtx);
+        if (retired || !isAuthenticated(after) || loginFlows.currentAccount(targetName) !== revBefore || accountRevisionFor(targetCtx, after) !== revBefore) {
           fail(401, 'login_required', '请先登录当前曲库');
         }
       }
@@ -509,7 +579,7 @@ function createOnlineSource(options = {}) {
       if (media.protocol !== 'http:' && media.protocol !== 'https:') fail(403, 'playback_unavailable', '当前曲目不可播放');
       const record = ctx.playback.create({
         client: ctx.client, slot: ctx.slot, bindingId: ids.bindingId(ctx.slot, ctx.providerName),
-        rawTrackId: parsed.rawTrackId, providerName: ctx.providerName, accountRevision: revBefore, source, audioFile, live,
+        rawTrackId: parsed.rawTrackId, providerName: targetName, accountRevision: revBefore, source, audioFile, live,
       });
       ctx.json(200, {url: 'http://127.0.0.1:' + ctx.req.socket.localPort + '/v1/audio/' + record.id, mimeType: typeof source.mimeType === 'string' && source.mimeType ? source.mimeType : null});
     }, {allowLive: true});

@@ -31,6 +31,22 @@ function createEntryModuleRegistry(modules = []) {
     return meta;
   }
 
+  function sectionsForClient(client, slot) {
+    const out = [];
+    const seen = new Set();
+    for (const mod of modules) {
+      if (slot && mod.slot !== slot) continue;
+      if (client && client !== '*' && !supports(mod, client)) continue;
+      const list = typeof mod.sections === 'function' ? mod.sections(client || '*') : [];
+      for (const item of Array.isArray(list) ? list : []) {
+        if (!item?.id || seen.has(mod.slot + ':' + item.id)) continue;
+        seen.add(mod.slot + ':' + item.id);
+        out.push({slot: mod.slot, ...item});
+      }
+    }
+    return out;
+  }
+
   function hasSlot(slots, slot) {
     return Array.isArray(slots)
       ? slots.some((item) => item.slot === slot && (item.providerId || item.provider))
@@ -98,7 +114,7 @@ function createEntryModuleRegistry(modules = []) {
   }
 
   return {
-    networkPlan, permittedDomains, slotMetaFor, slotsForClient, slotForHost,
+    networkPlan, permittedDomains, slotMetaFor, slotsForClient, sectionsForClient, slotForHost,
     hasSlot: (slot) => modules.some((mod) => mod.slot === slot),
     hasEntry: (id) => modules.some((mod) => mod.id === id),
   };

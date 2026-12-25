@@ -86,25 +86,40 @@ function createCatalog(client, provider, {providerName, chartId, idMapPath} = {}
     return serato ? ids().realId(providerName, id) : unscoped(id);
   }
 
+  function lookupTrackId(id) {
+    if (serato) return ids().lookup(id);
+    const key = String(id || '');
+    const sep = key.indexOf(':');
+    if (sep <= 0 || sep >= key.length - 1) return null;
+    return {provider: key.slice(0, sep), raw: key.slice(sep + 1)};
+  }
+
+  function clientIdFor(targetProvider, raw) {
+    const owner = targetProvider || providerName;
+    return serato ? ids().clientId(owner, raw) : (owner + ':' + raw);
+  }
+
   function playlistKey(id) {
     if (id === chartId) return chartId;
     if (serato && String(id).startsWith('pl_')) return unscoped(String(id).slice(3));
     return unscoped(id);
   }
 
-  function track(row) {
-    checkProvider(row);
-    const artists = row.artists.map((a) => ({id: String(a.id ?? 0), name: a.name}));
+  function projectTrackFor(ownerProvider, row) {
+    const owner = ownerProvider || providerName;
+    const artists = (Array.isArray(row.artists) ? row.artists : []).map((a) => ({id: String(a.id ?? 0), name: a.name}));
+    const rawAlbum = row.album && typeof row.album === 'object' ? row.album : {};
     const album = {
-      id: serato ? safeInt31(row.album.id, 0) : String(row.album.id || 0),
-      title: row.album.title || '未知专辑',
-      cover: serato ? (seratoCover(row.album.cover) || 'none') : (row.album.cover || ''),
+      id: serato ? safeInt31(rawAlbum.id, 0) : String(rawAlbum.id || 0),
+      title: rawAlbum.title || '未知专辑',
+      cover: serato ? (seratoCover(rawAlbum.cover) || 'none') : (rawAlbum.cover || ''),
     };
     const availability = ['full', 'preview', 'unavailable', 'unknown'].includes(row.availability)
       ? row.availability
       : (row.trial ? 'preview' : (row.playable === false ? 'unavailable' : 'unknown'));
     return {
-      id: serato ? ids().clientId(providerName, row.id) : scoped(row.id),
+      id: clientIdFor(owner, row.id),
+      provider: owner,
       title: row.title,
       duration: Math.round((row.durationMs || 0) / 1000),
       artist: artists[0] || {id: '0', name: serato ? '未知艺人' : '未知'},
@@ -116,6 +131,13 @@ function createCatalog(client, provider, {providerName, chartId, idMapPath} = {}
       key: Number.isInteger(row.key) && row.key >= 1 && row.key <= 24 ? row.key : null,
       year: Number.isInteger(row.year) && row.year >= 1000 && row.year <= 9999 ? row.year : null,
     };
+  }
+
+  function track(row) {
+    checkProvider(row);
+    const out = projectTrackFor(providerName, row);
+    delete out.provider;
+    return out;
   }
 
   function playlistInfo(row, detail = false, uuid) {
@@ -200,6 +222,9 @@ function createCatalog(client, provider, {providerName, chartId, idMapPath} = {}
       return call('getUserPlaylists', uid, query);
     },
     projectPlaylist: (row) => playlistInfo(row),
+    projectTrackFor,
+    clientIdFor,
+    lookupTrackId,
     resolveTrackId,
     close() { idMap?.close(); },
   };

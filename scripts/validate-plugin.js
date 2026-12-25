@@ -41,6 +41,7 @@ function main(file) {
     userPlaylists: caps.userPlaylists,
     likedTracks: caps.likedTracks,
     playback: caps.playback,
+    feeds: caps.feeds,
     ...caps.writes,
   };
   const report = {
@@ -55,8 +56,8 @@ function main(file) {
   };
   const missing = Object.entries(flat).filter(([, value]) => !value).map(([key]) => key);
   console.log(JSON.stringify(report, null, 2));
-  if (!caps.search.tracks) {
-    console.error('[fail] 插件至少需要 searchTracks');
+  if (!caps.search.tracks && !caps.feeds) {
+    console.error('[fail] 插件至少需要 searchTracks 或 listFeeds/readFeed');
     process.exit(1);
   }
   if (missing.length) console.error('[warn] 未实现：' + missing.join(', '));
