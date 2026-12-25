@@ -1105,7 +1105,28 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
     const featuredGroup = /^\/featured\/([^/]+)\/(tracks|playlists|albums|artists|videos)$/.exec(p);
     if (featuredGroup) {
       if (['albums', 'artists', 'videos'].includes(featuredGroup[2])) return json(res, 200, emptyPage(limit, offset));
+      const groupKey = decodeURIComponent(featuredGroup[1]).toLowerCase();
       try {
+        if (groupKey && groupKey !== 'recommended' && feedEngine) {
+          let vpl = virtualPlaylists.get(groupKey);
+          if (!vpl) {
+            const warm = await runSection('featured', {wantKind: 'collections', limit: 100, offset: 0});
+            if (warm?.kind === 'collections') warm.items.forEach((col) => registerVirtualPlaylist(col, 'featured'));
+            vpl = virtualPlaylists.get(groupKey);
+          }
+          if (vpl) {
+            if (featuredGroup[2] === 'playlists') {
+              return json(res, 200, page([registerVirtualPlaylist(vpl, 'featured')], 1, limit, offset));
+            }
+            const hit = feedEngine.resolveRoute(requestClient(req), 'one', 'featured', {primaryProvider: primary});
+            const drilled = await feedEngine.readVirtualCollectionTracks(vpl.id, {
+              client: requestClient(req), slot: 'one', primaryProvider: primary,
+              matchProvider: hit?.route?.matchProvider || primary, limit, offset, signal: requestSignal(req, res),
+            });
+            const items = projectFeedTrackList(drilled?.items || [], false);
+            return json(res, 200, page(items, drilled?.total ?? items.length, limit, offset));
+          }
+        }
         if (featuredGroup[2] === 'tracks') {
           const sec = await runSection('featured', {wantKind: 'tracks'});
           if (sec) {
@@ -1125,21 +1146,24 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
 
     if (p === '/featured') {
       try {
-        const sec = await runSection('featured');
+        const sec = await runSection('featured', {limit: 100, offset: 0});
         if (sec && sec.items?.length) {
           if (sec.kind === 'collections') {
-            const pls = sec.items.map((col) => registerVirtualPlaylist(col, 'featured'));
-            // djay Pro 将 /v1/featured 反序列化为 ARCTidalFeatured（ARCTidalGrouping 数组），再钻取 /v1/featured/<path>/playlists
-            return json(res, 200, [{
-              name: '精选推荐',
-              path: 'recommended',
-              hasPlaylists: true,
-              hasTracks: false,
-              hasAlbums: false,
-              hasArtists: false,
-              hasVideos: false,
-              image: pls[0]?.image || null,
-            }]);
+            // djay Pro 的 ALCTidalExploreGroup 按 ARCTidalFeatured.hasTracks 建立子分组，并逐项请求 /v1/featured/<path>/tracks
+            const groups = sec.items.map((col) => {
+              const pl = registerVirtualPlaylist(col, 'featured');
+              return {
+                name: col.title,
+                path: pl.uuid,
+                hasPlaylists: true,
+                hasTracks: true,
+                hasAlbums: false,
+                hasArtists: false,
+                hasVideos: false,
+                image: pl.image || null,
+              };
+            });
+            return json(res, 200, groups);
           }
           const firstCover = sec.items[0]?.album?.cover || sec.items[0]?.cover || '';
           return json(res, 200, [{
@@ -1160,7 +1184,7 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
     const catList = /^\/(genres|moods)$/.exec(p);
     if (catList) {
       try {
-        const sec = await runSection(catList[1], {wantKind: 'collections'});
+        const sec = await runSection(catList[1], {wantKind: 'collections', limit: 100, offset: 0});
         if (sec && sec.kind === 'collections' && sec.items.length) {
           const cats = sec.items.map((col) => {
             const pl = registerVirtualPlaylist(col, catList[1]);
@@ -1174,7 +1198,14 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
     const catPlaylists = /^\/(genres|moods)\/([^/]+)\/playlists$/.exec(p);
     if (catPlaylists) {
       const key = decodeURIComponent(catPlaylists[2]).toLowerCase();
-      const vpl = virtualPlaylists.get(key);
+      let vpl = virtualPlaylists.get(key);
+      if (!vpl) {
+        try {
+          const warm = await runSection(catPlaylists[1], {wantKind: 'collections', limit: 100, offset: 0});
+          if (warm?.kind === 'collections') warm.items.forEach((col) => registerVirtualPlaylist(col, catPlaylists[1]));
+          vpl = virtualPlaylists.get(key);
+        } catch {}
+      }
       if (vpl) return json(res, 200, page([registerVirtualPlaylist(vpl, catPlaylists[1])], 1, limit, offset));
       try {
         const sec = await runSection(catPlaylists[1], {wantKind: 'collections'});

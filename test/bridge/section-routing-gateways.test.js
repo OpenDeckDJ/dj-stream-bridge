@@ -361,12 +361,15 @@ test('TIDAL 网关支持 Rising 元数据预匹配无损播放、本地音频、
   const vdjAudio = Buffer.from(await (await fetch(vdjStreamUrl.body.url)).arrayBuffer());
   assert.deepEqual(vdjAudio, mp3Local);
 
-  // 5) 验证 TIDAL /v1/featured 返回 ARCTidalGrouping 数组 + 跨插件 /v1/tracks/:id 详情直查 + 跨插件写入 403 保护
+  // 5) 验证 TIDAL /v1/featured 返回 ARCTidalGrouping 数组（含 hasTracks: true）且可按 path 钻取独立合集曲目 + 跨插件 /v1/tracks/:id 详情直查 + 跨插件写入 403 保护
   const tdFeatRoot = await reqJson(base + '/v1/featured');
   assert.equal(tdFeatRoot.status, 200);
   assert.equal(Array.isArray(tdFeatRoot.body), true);
   assert.equal(tdFeatRoot.body[0].hasPlaylists, true);
-  assert.equal(tdFeatRoot.body[0].path, 'recommended');
+  assert.equal(tdFeatRoot.body[0].hasTracks, true);
+  const tdFeatDrill = await reqJson(base + '/v1/featured/' + encodeURIComponent(tdFeatRoot.body[0].path) + '/tracks');
+  assert.equal(tdFeatDrill.status, 200);
+  assert.ok(Array.isArray(tdFeatDrill.body.items));
 
   const foreignTrackDetail = await reqJson(base + '/v1/tracks/' + encodeURIComponent(localTid));
   assert.equal(foreignTrackDetail.status, 200);
@@ -384,10 +387,14 @@ test('TIDAL 网关支持 Rising 元数据预匹配无损播放、本地音频、
 test('零配置 defaultSections 自动点亮 djay SoundCloud Demo 精选歌单、Stream origin 解包、Trending 多榜单分类与 Related 电台', async (t) => {
   const {dir, defer} = createTempScope(t);
   const trk1 = {provider: 'auto', id: '101', title: 'Auto Daily', artists: [{id: '1', name: 'DJ Auto'}], album: {id: '1', title: 'A'}, durationMs: 180000, availability: 'full'};
-  const trk2 = {provider: 'auto', id: '202', title: 'Chart Club', artists: [{id: '2', name: 'DJ Top'}], album: {id: '2', title: 'B'}, durationMs: 210000, availability: 'full'};
+  const trk2 = {provider: 'auto', id: '202', title: 'EDM Banger', artists: [{id: '2', name: 'DJ Top'}], album: {id: '2', title: 'B'}, durationMs: 210000, availability: 'full'};
   const trk3 = {provider: 'auto', id: '303', title: 'Related Gem', artists: [{id: '3', name: 'DJ Sim'}], album: {id: '3', title: 'C'}, durationMs: 200000, availability: 'full'};
+  const trkHot = {provider: 'auto', id: '404', title: 'Ballad Number One', artists: [{id: '4', name: 'Pop'}], album: {id: '4', title: 'D'}, durationMs: 200000, availability: 'full'};
+  const trkVip = {provider: 'auto', id: '505', title: 'VIP Exclusive Cut', artists: [{id: '5', name: 'VIP'}], album: {id: '5', title: 'E'}, durationMs: 195000, availability: 'full'};
+  const trkTrap = {provider: 'auto', id: '606', title: 'Trap Bass Drop', artists: [{id: '6', name: 'Trap'}], album: {id: '6', title: 'F'}, durationMs: 175000, availability: 'full'};
   let seenChildId = null;
   let seenSeedId = null;
+  let searchedPlaylistQuery = null;
 
   const providers = {
     auto: {
@@ -396,6 +403,13 @@ test('零配置 defaultSections 自动点亮 djay SoundCloud Demo 精选歌单�
         two: {stream: 'daily', trending: 'charts', featured: 'charts', radio: 'simi'},
       },
       getTrack: async (id) => (String(id) === '101' ? trk1 : trk2),
+      getPlaylist: async (id) => ({provider: 'auto', id: String(id), title: 'Trap & Dubstep Bangers', trackCount: 25}),
+      getPlaylistTracks: async (id) => (String(id) === 'pl-trap-1' ? {items: [trkTrap], total: 1, limit: 50, offset: 0} : {items: [], total: 0, limit: 50, offset: 0}),
+      searchPlaylists: async (query) => {
+        searchedPlaylistQuery = query;
+        if (/trap/i.test(query)) return {items: [{provider: 'auto', id: 'pl-trap-1', title: 'Trap & Dubstep Bangers', trackCount: 25}], total: 1};
+        return {items: [], total: 0};
+      },
       listFeeds: async () => [
         {id: 'daily', title: '每日推荐', kind: 'tracks', auth: 'none'},
         {id: 'charts', title: '多榜单合集', kind: 'collections', auth: 'none'},
@@ -406,14 +420,20 @@ test('零配置 defaultSections 自动点亮 djay SoundCloud Demo 精选歌单�
         if (feedId === 'charts') {
           if (childId) {
             seenChildId = childId;
-            return {items: [trk2], total: 1};
+            if (childId === 'edm-chart') return {items: [trk2], total: 1};
+            if (childId === 'vip-chart') return {items: [trkVip], total: 1};
+            return {items: [trkHot], total: 1};
           }
           return {
             items: [
+              {id: 'soar-chart', title: '飙升榜', trackCount: 1},
+              {id: 'new-chart', title: '新歌榜', trackCount: 1},
+              {id: 'orig-chart', title: '原创榜', trackCount: 1},
               {id: 'hot-chart', title: '热歌榜', trackCount: 1},
               {id: 'edm-chart', title: '电音榜', trackCount: 1},
+              {id: 'vip-chart', title: '黑胶VIP爱听榜', trackCount: 1},
             ],
-            total: 2,
+            total: 6,
           };
         }
         if (feedId === 'simi') {
@@ -444,20 +464,29 @@ test('零配置 defaultSections 自动点亮 djay SoundCloud Demo 精选歌单�
   assert.equal(st.body.collection[0].origin.title, 'Auto Daily');
   assert.equal(st.body.collection[0].title, 'Auto Daily');
 
-  // 2) djay 硬编码 Demo 歌单 ID 961512502 / 961442758 自动映射到 featured 的第 1、2 个合集并支持 childId 钻取
+  // 2) djay 硬编码 Demo 歌单 ID 按流派语义匹配（961442758 = Festival EDM 命中第 5 项「电音榜」而非第 2 项「新歌榜」；961513921 = Trap & Dubstep 自动搜歌单兜底）
   const demoMeta = await reqJson(base + '/playlists/961442758');
   assert.equal(demoMeta.status, 200);
   assert.equal(demoMeta.body.title, '电音榜');
   assert.equal(seenChildId, 'edm-chart');
   const demoTracks = await reqJson(base + '/playlists/961442758/tracks');
   assert.equal(demoTracks.status, 200);
-  assert.equal(demoTracks.body.collection[0].title, 'Chart Club');
+  assert.equal(demoTracks.body.collection[0].title, 'EDM Banger');
 
-  // 3) /trending 给 djay 返回 categories.music，/trending/music?genre=... 按分类名钻取
+  const trapTracks = await reqJson(base + '/playlists/961513921/tracks');
+  assert.equal(trapTracks.status, 200);
+  assert.equal(searchedPlaylistQuery, 'Trap Dubstep');
+  assert.equal(trapTracks.body.collection[0].title, 'Trap Bass Drop');
+
+  // 3) /trending 返回 categories.music，且支持 djay 真实复数参数 genres= + capitalizedString 大小写 + limit=2 缩略图请求不串回第 1 榜
   const trCat = await reqJson(base + '/trending');
-  assert.deepEqual(trCat.body.categories.music, ['热歌榜', '电音榜']);
-  const trMusic = await reqJson(base + '/trending/music?genre=' + encodeURIComponent('soundcloud:genre:电音榜'));
-  assert.equal(trMusic.body.collection[0].title, 'Chart Club');
+  assert.equal(trCat.body.categories.music.length, 6);
+  const trThumb = await reqJson(base + '/trending/music?anonymous_id=abc&genres=' + encodeURIComponent('黑胶 Vip 爱听榜') + '&limit=2');
+  assert.equal(seenChildId, 'vip-chart');
+  assert.equal(trThumb.body.collection[0].title, 'VIP Exclusive Cut');
+  const trEdm = await reqJson(base + '/trending/music?anonymous_id=abc&genres=' + encodeURIComponent('电音榜') + '&limit=200');
+  assert.equal(seenChildId, 'edm-chart');
+  assert.equal(trEdm.body.collection[0].title, 'EDM Banger');
 
   // 4) /tracks/:id/related 自动触发 radio Feed 并传入 seedTrack.rawId
   const seedClientNum = st.body.collection[0].origin.id;

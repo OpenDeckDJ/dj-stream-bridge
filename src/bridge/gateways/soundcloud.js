@@ -136,6 +136,9 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
   // 持久化到 shared/state 目录，重启网关或重启电脑后历史歌单/曲目不会 404，且兼容反查历史无符号映射。
   const idStoreBase = audioDir || services.sharedDir || services.stateDir || null;
   const idStorePath = idStoreBase ? nodePath.join(idStoreBase, 'sc-ids-' + primary + '.json') : null;
+  if (idStorePath) {
+    try { fs.mkdirSync(nodePath.dirname(idStorePath), {recursive: true}); } catch {}
+  }
   const maps = {
     track: {f: new Map(), r: new Map()},
     playlist: {f: new Map(), r: new Map()},
@@ -188,7 +191,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     idWriteDirty = false;
     try {
       const dir = nodePath.dirname(idStorePath);
-      await fs.promises.mkdir(dir, {recursive: true});
+      if (!fs.existsSync(dir)) return;
       const tmp = idStorePath + '.' + process.pid + '.tmp';
       await fs.promises.writeFile(tmp, buildIdStoreJson(), {mode: 0o644});
       await fs.promises.rename(tmp, idStorePath);
@@ -276,6 +279,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
   }
 
   const virtualCollectionMeta = new Map();
+  const demoPlaylistCache = new Map();
   function rememberVirtualMeta(numeric, col) {
     if (virtualCollectionMeta.size >= 512) virtualCollectionMeta.delete(virtualCollectionMeta.keys().next().value);
     virtualCollectionMeta.set(String(numeric), col);
@@ -1237,8 +1241,13 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       } catch { return json(res, 200, {collection: [], next_href: null}); }
     }
 
-    // djay Pro SoundCloud 探索页「精选」硬编码的 4 个 Demo Playlist ID（ALCSoundCloudDemoPlaylistsGroup）
-    const DJAY_DEMO_PLAYLIST_IDS = ['961512502', '961442758', '962904907', '961513921'];
+    // djay Pro SoundCloud 探索页「精选」硬编码的 4 个流派歌单（ALCSoundCloudDemoPlaylistsGroup，客户端标题不可变）
+    const DJAY_DEMO_SPECS = [
+      {id: '961512502', index: 0, title: 'House & Tech House', match: /beatport|tech\s*house|\bhouse\b|电子舞曲/i, query: 'House Tech House'},
+      {id: '961442758', index: 1, title: 'Festival EDM', match: /电音|\bedm\b|festival|electronic/i, query: 'Festival EDM'},
+      {id: '962904907', index: 2, title: 'Hip Hop & Rap', match: /全球说唱|说唱|hip[\s-]*hop|\brap\b/i, query: 'Hip Hop Rap'},
+      {id: '961513921', index: 3, title: 'Trap & Dubstep', match: /\btrap\b|dubstep|\bbass\b|riddim/i, query: 'Trap Dubstep'},
+    ];
     const feedEngine = services?.feedEngine || null;
     async function runSection(section, opts = {}) {
       if (!feedEngine) return null;
@@ -1392,22 +1401,79 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
           return json(res, 200, playlistBody({...meta, trackCount: resFeed.total, readonly: true}, resFeed.items, {fixedNumeric: Number(refNum) || undefined, crossdj: isCrossDj}));
         } catch (error) { return sendFailure(res, error); }
       }
-      const demoIdx = lookupRawId(refNum, 'playlist') === undefined ? DJAY_DEMO_PLAYLIST_IDS.indexOf(String(refNum)) : -1;
-      if (demoIdx >= 0 && feedEngine) {
+      const demoSpec = lookupRawId(refNum, 'playlist') === undefined
+        ? DJAY_DEMO_SPECS.find((item) => item.id === String(refNum)) || null
+        : null;
+      if (demoSpec && feedEngine) {
         try {
-          let sec = await runSection('featured', {wantKind: 'collections', limit: 10, offset: 0});
+          const hit = feedEngine.resolveRoute(requestClient(req), 'two', 'featured', {primaryProvider: primary});
+          let sec = await runSection('featured', {wantKind: 'collections', limit: 100, offset: 0});
           if (!sec || !sec.items?.length) {
             const curated = typeof services.curatedIdsOf === 'function' ? services.curatedIdsOf(primary) : (provider.curatedPlaylistIds || []);
             if (curated.length) {
-              sec = await feedEngine.readSingleFeed(primary, 'builtin:curated', {client: requestClient(req), slot: 'two', limit: 10, offset: 0, signal: sig});
+              sec = await feedEngine.readSingleFeed(primary, 'builtin:curated', {client: requestClient(req), slot: 'two', limit: 100, offset: 0, signal: sig});
             }
           }
-          const col = sec?.items?.[demoIdx] || null;
+          const cols = Array.isArray(sec?.items) ? sec.items : [];
+          let col = null;
+          let searchedRaw = null;
+          if (hit && !hit.isDefault) {
+            col = cols[demoSpec.index] || null;
+          } else {
+            const assigned = new Map();
+            const usedIds = new Set();
+            for (const spec of DJAY_DEMO_SPECS) {
+              const found = cols.find((c) => c?.id && !usedIds.has(c.id) && spec.match.test(String(c.title || '') + ' ' + String(c.description || '')));
+              if (found) {
+                usedIds.add(found.id);
+                assigned.set(spec.id, found);
+              }
+            }
+            col = assigned.get(demoSpec.id) || null;
+            if (!col && typeof provider.searchPlaylists === 'function') {
+              const cacheKey = primary + ':' + demoSpec.id;
+              const cached = demoPlaylistCache.get(cacheKey);
+              if (cached && cached.expiresAt > Date.now()) {
+                searchedRaw = cached;
+              } else {
+                try {
+                  const foundPage = await gw.runWithAccount(() => catalog.search('/search/playlists', new URLSearchParams({
+                    query: demoSpec.query, limit: '8', offset: '0',
+                  })));
+                  const candidates = Array.isArray(foundPage?.items) ? foundPage.items : [];
+                  const best = candidates.find((p) => p?.id && demoSpec.match.test(String(p.title || '')) && (Number(p.trackCount) || 0) >= 12)
+                    || candidates.find((p) => p?.id && (Number(p.trackCount) || 0) >= 12)
+                    || candidates.find((p) => p?.id)
+                    || null;
+                  if (best) {
+                    searchedRaw = {rawId: String(best.id), meta: best, expiresAt: Date.now() + 30 * 60_000};
+                    demoPlaylistCache.set(cacheKey, searchedRaw);
+                  }
+                } catch {}
+              }
+            }
+            if (!col && !searchedRaw) {
+              const fallbackPool = cols.filter((c) => c?.id && !usedIds.has(c.id));
+              col = fallbackPool[0] || cols[demoSpec.index] || null;
+            }
+          }
+          if (searchedRaw) {
+            const page = await gw.cachedPlaylistWindow(searchedRaw.rawId, match[2] ? limit : 500, match[2] ? offset : 0, sig, {withAccount: true});
+            if (match[2]) {
+              const rows = mapTracks(page.items, {crossdj: isCrossDj});
+              if (isCrossDj) return json(res, 200, rows);
+              return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, pageTotal(page), page.items.length)});
+            }
+            return json(res, 200, playlistBody({
+              ...searchedRaw.meta,
+              trackCount: pageTotal(page) || page.items.length,
+              readonly: true,
+            }, page.items, {fixedNumeric: Number(refNum), crossdj: isCrossDj}));
+          }
           if (!col) {
             if (match[2]) return json(res, 200, isCrossDj ? [] : {collection: [], next_href: null});
-            return json(res, 200, playlistBody({id: refNum, title: '精选歌单', trackCount: 0, readonly: true}, [], {fixedNumeric: Number(refNum), crossdj: isCrossDj}));
+            return json(res, 200, playlistBody({id: refNum, title: demoSpec.title, trackCount: 0, readonly: true}, [], {fixedNumeric: Number(refNum), crossdj: isCrossDj}));
           }
-          const hit = feedEngine.resolveRoute(requestClient(req), 'two', 'featured', {primaryProvider: primary});
           const resFeed = await feedEngine.readVirtualCollectionTracks(col.id, {
             client: requestClient(req), slot: 'two', primaryProvider: primary,
             matchProvider: hit?.route?.matchProvider || primary,
@@ -1562,17 +1628,21 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       const chartId = typeof services.chartIdOf === 'function' ? services.chartIdOf(primary) : (provider.chartPlaylistId || null);
       const isCrossDj = crossdjClient(req);
       const sig = requestSignal(req, res);
+      const normGenre = (val) => String(val || '').replace(/^soundcloud:genre:/i, '').replace(/[\s_-]+/g, '').toLowerCase();
+      const pathTail = (/^\/trending\/(?:music\/)?([^/?]+)$/.exec(path) || [])[1] || '';
+      const rawGenreParam = q.get('genres') || q.get('genre') || (pathTail && pathTail !== 'music' ? decodeURIComponent(pathTail) : '');
+      const wantedGenre = normGenre(rawGenreParam);
       try {
-        const sec = await runSection('trending', path === '/trending' ? {limit: 50, offset: 0} : undefined);
-        if (sec) {
-          if (sec.kind === 'collections' && sec.items.length) {
-            const catNames = sec.items.map((c) => c.title || c.rawId || 'Trending');
-            const rawGenre = String(q.get('genre') || '').replace(/^soundcloud:genre:/i, '').trim().toLowerCase();
-            const picked = (rawGenre && sec.items.find((c) => String(c.title || '').trim().toLowerCase() === rawGenre || String(c.rawId || '').toLowerCase() === rawGenre))
-              || sec.items[0];
-            if (path === '/trending' && !isCrossDj && djayClient(req)) {
+        // 先始终拉取完整分类集（防止 djay 请求 /trending/music?genres=...&limit=2 缩略图或翻页 offset>0 时把榜单列表本身截断为第 1 项）
+        const probeSec = await runSection('trending', {limit: 100, offset: 0});
+        if (probeSec) {
+          if (probeSec.kind === 'collections' && probeSec.items.length) {
+            const catNames = probeSec.items.map((c) => c.title || c.rawId || 'Trending');
+            if (path === '/trending' && !isCrossDj && djayClient(req) && !wantedGenre) {
               return json(res, 200, {categories: {music: catNames}, collection: [], next_href: null});
             }
+            const picked = (wantedGenre && probeSec.items.find((c) => normGenre(c.title) === wantedGenre || normGenre(c.rawId) === wantedGenre))
+              || probeSec.items[0];
             const hit = feedEngine?.resolveRoute(requestClient(req), 'two', 'trending', {primaryProvider: primary});
             const drilled = await feedEngine.readVirtualCollectionTracks(picked.id, {
               client: requestClient(req), slot: 'two', primaryProvider: primary,
@@ -1582,9 +1652,12 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
             const extra = path === '/trending' ? {categories: {music: catNames}} : {};
             return json(res, 200, {...extra, collection: rows, next_href: nextHref(url, limit, offset, drilled?.total ?? rows.length, rows.length)});
           }
-          const rows = mapTracks(sec.items, {crossdj: isCrossDj});
+          const trackSec = (offset === 0 && limit <= 100)
+            ? {...probeSec, items: probeSec.items.slice(0, limit)}
+            : (await runSection('trending', {limit, offset}) || probeSec);
+          const rows = mapTracks(trackSec.items, {crossdj: isCrossDj});
           const extra = path === '/trending' ? {categories: {music: ['Trending']}} : {};
-          return json(res, 200, {...extra, collection: rows, next_href: nextHref(url, limit, offset, sec.total, rows.length)});
+          return json(res, 200, {...extra, collection: rows, next_href: nextHref(url, limit, offset, trackSec.total, rows.length)});
         }
         const extra = path === '/trending' ? {categories: {music: ['Trending']}} : {};
         if (!chartId) return json(res, 200, {...extra, collection: [], next_href: null});

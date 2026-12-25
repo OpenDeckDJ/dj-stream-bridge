@@ -228,7 +228,6 @@ test('djay selects its decoder from the announced path and only shares media wit
 
 test('two platforms sharing one audioDir keep isolated caches and O(1) ID maps', async (t) => {
   const sharedAudio = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-sc-shared-'));
-  t.after(() => fs.rmSync(sharedAudio, {recursive: true, force: true}));
   const mkSpawn = (byte) => scriptedSpawn((child, args) => {
     const audio = Buffer.alloc(1044 * 8, byte);
     for (let i = 0; i < audio.length; i += 1044) audio.writeUInt32BE(0xfffbe000, i);
@@ -237,6 +236,7 @@ test('two platforms sharing one audioDir keep isolated caches and O(1) ID maps',
   });
   const a = await startSc(t, {providerName: 'alpha', audioDir: sharedAudio, spawnImpl: mkSpawn(0x41)});
   const b = await startSc(t, {providerName: 'beta', audioDir: sharedAudio, spawnImpl: mkSpawn(0x42)});
+  t.after(() => fs.rmSync(sharedAudio, {recursive: true, force: true, maxRetries: 5, retryDelay: 50}));
   const idA = (await req(a.base + '/v2/search/tracks?q=x')).body.collection[0].id;
   const idB = (await req(b.base + '/v2/search/tracks?q=x')).body.collection[0].id;
   assert.equal((await req(a.base + '/v2/tracks/' + idA + '/p/alpha/djay.m3u8')).status, 200);
@@ -382,7 +382,6 @@ test('SoundCloud enforces positive 31-bit IDs, handles /connect, pagination via 
   fs.mkdirSync(audioDir, {recursive: true});
   // Legacy v1 store with an unsigned >2^31-1 mapping (2457752037 -> signed -1837215259)
   fs.writeFileSync(path.join(audioDir, 'sc-ids-amber.json'), JSON.stringify({'186016': 2457752037}));
-  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
 
   const {base} = await startSc(t, {
     audioDir,
@@ -408,6 +407,7 @@ test('SoundCloud enforces positive 31-bit IDs, handles /connect, pagination via 
       },
     },
   });
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true, maxRetries: 5, retryDelay: 50}));
 
   // /connect redirects like /authorize
   const conn = await req(base + '/connect?redirect_uri=seratodjpro://sc&state=s9');
