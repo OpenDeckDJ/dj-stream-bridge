@@ -14,8 +14,9 @@ const {createEntryModuleRegistry} = require('../../src/host/entries');
 const {createPanelServer} = require('../../src/host/panel/server');
 const {autoBindInstalledPlugin, auxSlotFor} = require('../../src/host/panel/controller');
 const {assertBitrate, effectiveAllowLow} = require('../../src/host/catalog/audio-settings');
-const {createServices} = require('../../src/bridge/service');
-const {createEntryHandler} = require('../../src/bridge/gateways/server');
+const bridgeServiceFile = path.resolve(__dirname, '../../src/bridge/service.js');
+const bridgeServerFile = path.resolve(__dirname, '../../src/bridge/gateways/server.js');
+const hasBridge = fs.existsSync(bridgeServiceFile) && fs.existsSync(bridgeServerFile);
 
 const PURE_MITM_PLUGIN = `'use strict';
 module.exports = {
@@ -139,7 +140,9 @@ test('音质 UI 与门限策略：删除跟随 DJ 软件设置、标注 320/128 
   assert.equal(effectiveAllowLow({quality: 'exhigh', allowLowBitrate: false}), false);
 });
 
-test('零私有插件 + 零 DJ 软件：纯自定义 virtualHostOnly 插件可独立启用、持久化、自启并接管虚拟主机', async (t) => {
+test('零私有插件 + 零 DJ 软件：纯自定义 virtualHostOnly 插件可独立启用、持久化、自启并接管虚拟主机', {skip: !hasBridge}, async (t) => {
+  const {createServices} = require(bridgeServiceFile);
+  const {createEntryHandler} = require(bridgeServerFile);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-standalone-vhost-'));
   const cleanups = [];
   t.after(async () => {
@@ -288,7 +291,8 @@ test('零私有插件 + 零 DJ 软件：纯自定义 virtualHostOnly 插件可�
   assert.deepEqual(services.virtualHostDomains(new Set()), []);
 });
 
-test('零私有插件：免登录自定义曲库插件（authKind: none / anonymousBrowse）自动就绪无需扫码或 Cookie', async (t) => {
+test('零私有插件：免登录自定义曲库插件（authKind: none / anonymousBrowse）自动就绪无需扫码或 Cookie', {skip: !hasBridge}, async (t) => {
+  const {createServices} = require(bridgeServiceFile);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-noauth-plugin-'));
   const cleanups = [];
   t.after(async () => {

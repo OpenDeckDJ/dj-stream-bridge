@@ -13,8 +13,9 @@ const {
   buildLaunchDaemonPlist,
   createMacHelperClient,
 } = require('../../src/host/system/macos-helper');
-const {macHelperBinary} = require('../../native/helper/macos/location');
-const {createGatewayController} = require('../../src/bridge/gateways/controller');
+const helperLocFile = path.resolve(__dirname, '../../native/helper/macos/location.js');
+const gwCtrlFile = path.resolve(__dirname, '../../src/bridge/gateways/controller.js');
+const macHelperBinary = fs.existsSync(helperLocFile) ? require(helperLocFile).macHelperBinary : () => null;
 const {createPanelServer} = require('../../src/host/panel/server');
 const {generateLocalCA, generateServerCert} = require('../../src/host/system/certificates');
 
@@ -138,8 +139,9 @@ test('install and uninstall generate safe atomic LaunchDaemon scripts without to
 });
 
 test('real compiled macOS helper tunnels HTTPS to in-process gateway, refreshes domains, hot-reloads, and restores hosts', {
-  skip: process.platform !== 'darwin' || !fs.existsSync(macHelperBinary('darwin') || ''),
+  skip: process.platform !== 'darwin' || !fs.existsSync(gwCtrlFile) || !fs.existsSync(macHelperBinary('darwin') || ''),
 }, async () => {
+  const {createGatewayController} = require(gwCtrlFile);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-helper-e2e-'));
   const sockDir = fs.mkdtempSync(path.join('/tmp', 'djb-e2e-'));
   const sockPath = path.join(sockDir, 'h.sock');
@@ -153,7 +155,7 @@ test('real compiled macOS helper tunnels HTTPS to in-process gateway, refreshes 
   const ca = generateLocalCA();
   const srvCert = generateServerCert({
     caCertPem: ca.certPem, caKeyPem: ca.keyPem,
-    dnsNames: ['localhost', 'api.tidal.com', 'api.soundcloud.com'],
+    dnsNames: ['localhost', 'api.slot-one.test', 'api.slot-two.test'],
     ipAddrs: ['127.0.0.1', '::1'],
   });
   const certFile = path.join(dir, 'server.pem');
@@ -194,7 +196,7 @@ test('real compiled macOS helper tunnels HTTPS to in-process gateway, refreshes 
     assert.equal(st.protocol, HELPER_PROTOCOL);
     assert.equal(st.version, 'e2e-1');
 
-    let activeDomains = ['api.tidal.com'];
+    let activeDomains = ['api.slot-one.test'];
     const bindingState = {
       hasClient: (c) => c === 'rekordbox',
       get: (c, s) => (c === 'rekordbox' && s === 'one' ? {provider: 'mock'} : null),
@@ -242,7 +244,7 @@ test('real compiled macOS helper tunnels HTTPS to in-process gateway, refreshes 
     assert.equal(started.gateway.helperMode, true);
     assert.equal(started.gateway.hostsManaged, true);
     assert.ok(started.gateway.port > 0);
-    assert.match(fs.readFileSync(hostsFile, 'utf8'), /127\.0\.0\.1 api\.tidal\.com # dj-music-bridge /);
+    assert.match(fs.readFileSync(hostsFile, 'utf8'), /127\.0\.0\.1 api\.slot-one\.test # dj-music-bridge /);
 
     // 2. Real HTTPS request through the Go helper tunnel to Node's in-process entry server.
     const httpsRes = await new Promise((resolve, reject) => {
@@ -251,9 +253,9 @@ test('real compiled macOS helper tunnels HTTPS to in-process gateway, refreshes 
         port: started.gateway.port,
         path: '/v1/sessions',
         method: 'GET',
-        headers: {Host: 'api.tidal.com', 'User-Agent': 'rekordbox/7.3.0'},
+        headers: {Host: 'localhost', 'User-Agent': 'rekordbox/7.3.0'},
         ca: ca.certPem,
-        servername: 'api.tidal.com',
+        servername: 'localhost',
         agent: false,
       }, (res) => {
         const chunks = [];
@@ -268,11 +270,11 @@ test('real compiled macOS helper tunnels HTTPS to in-process gateway, refreshes 
 
     // 3. Live domain refresh via helper without changing port or dropping tunnel.
     const boundPort = started.gateway.port;
-    activeDomains = ['api.tidal.com', 'api.soundcloud.com'];
+    activeDomains = ['api.slot-one.test', 'api.slot-two.test'];
     const refreshed = await controller.start({requireTrusted: true});
     assert.equal(refreshed.gateway.port, boundPort);
-    assert.deepEqual(refreshed.gateway.activeDomains, ['api.soundcloud.com', 'api.tidal.com']);
-    assert.match(fs.readFileSync(hostsFile, 'utf8'), /127\.0\.0\.1 api\.soundcloud\.com # dj-music-bridge /);
+    assert.deepEqual(refreshed.gateway.activeDomains, ['api.slot-one.test', 'api.slot-two.test']);
+    assert.match(fs.readFileSync(hostsFile, 'utf8'), /127\.0\.0\.1 api\.slot-two\.test # dj-music-bridge /);
 
     // 4. Hot-reload in-process entry server (plugin update) while keeping helper tunnel port.
     assert.equal(await controller.reloadInProcess(), true);
@@ -282,9 +284,9 @@ test('real compiled macOS helper tunnels HTTPS to in-process gateway, refreshes 
         port: boundPort,
         path: '/v1/sessions',
         method: 'GET',
-        headers: {Host: 'api.tidal.com', 'User-Agent': 'rekordbox/7.3.0'},
+        headers: {Host: 'localhost', 'User-Agent': 'rekordbox/7.3.0'},
         ca: ca.certPem,
-        servername: 'api.tidal.com',
+        servername: 'localhost',
         agent: false,
       }, (res) => {
         res.resume();
@@ -353,20 +355,20 @@ test('panel API exposes helper status, install migrates running legacy gateway, 
       legacyPidInfo: () => (gwRunning && !gwHelperMode ? {pid: 55555, pidFile: path.join(dir, 'entry-gateway.pid')} : null),
       status: async () => ({
         supported: true, running: gwRunning, managedByPanel: gwRunning, hostsManaged: gwRunning,
-        helperMode: gwHelperMode, domains: ['api.tidal.com'], needsGateway: true,
+        helperMode: gwHelperMode, domains: ['api.slot-one.test'], needsGateway: true,
       }),
       start: async () => {
         gwRunning = true;
         gwHelperMode = installed;
         return {
           status: 'pass',
-          gateway: {supported: true, running: true, managedByPanel: true, hostsManaged: true, helperMode: gwHelperMode, domains: ['api.tidal.com'], needsGateway: true},
+          gateway: {supported: true, running: true, managedByPanel: true, hostsManaged: true, helperMode: gwHelperMode, domains: ['api.slot-one.test'], needsGateway: true},
         };
       },
       stop: async () => {
         gwRunning = false;
         gwHelperMode = false;
-        return {status: 'pass', gateway: {supported: true, running: false, managedByPanel: false, hostsManaged: false, helperMode: false, domains: ['api.tidal.com'], needsGateway: true}};
+        return {status: 'pass', gateway: {supported: true, running: false, managedByPanel: false, hostsManaged: false, helperMode: false, domains: ['api.slot-one.test'], needsGateway: true}};
       },
     },
   });
@@ -485,7 +487,7 @@ test('已启用旧版免密助手时：status 暴露 bundledVersion 与 needsUpd
     gateway: {
       status: async () => ({
         supported: true, running: gwRunning, managedByPanel: gwRunning, hostsManaged: gwRunning,
-        helperMode: gwHelperMode, domains: ['api.tidal.com'], needsGateway: true,
+        helperMode: gwHelperMode, domains: ['api.slot-one.test'], needsGateway: true,
       }),
       start: async () => {
         startCalls += 1;
@@ -493,14 +495,14 @@ test('已启用旧版免密助手时：status 暴露 bundledVersion 与 needsUpd
         gwHelperMode = true;
         return {
           status: 'pass',
-          gateway: {supported: true, running: true, managedByPanel: true, hostsManaged: true, helperMode: true, domains: ['api.tidal.com'], needsGateway: true},
+          gateway: {supported: true, running: true, managedByPanel: true, hostsManaged: true, helperMode: true, domains: ['api.slot-one.test'], needsGateway: true},
         };
       },
       stop: async () => {
         stopCalls += 1;
         gwRunning = false;
         gwHelperMode = false;
-        return {status: 'pass', gateway: {supported: true, running: false, managedByPanel: false, hostsManaged: false, helperMode: false, domains: ['api.tidal.com'], needsGateway: true}};
+        return {status: 'pass', gateway: {supported: true, running: false, managedByPanel: false, hostsManaged: false, helperMode: false, domains: ['api.slot-one.test'], needsGateway: true}};
       },
     },
   });

@@ -1135,7 +1135,7 @@ test('运行中新增曲库域名时自动启动会重新确认并刷新网关�
   fs.mkdirSync(desktop);
 
   let running = false, starts = 0;
-  let plannedDomains = ['api-partners.soundcloud.com', 'api.soundcloud.com', 'secure.soundcloud.com'];
+  let plannedDomains = ['api-partners.slot-two.test', 'api.slot-two.test', 'secure.slot-two.test'];
   let activeDomains = [];
   const gwStatus = () => ({
     supported: true,
@@ -1199,8 +1199,8 @@ test('运行中新增曲库域名时自动启动会重新确认并刷新网关�
   assert.equal(started1.data.gateway.running, true);
   assert.equal(starts, 1);
 
-  // Add TIDAL domains while gateway is already running: must NOT short-circuit as already=true
-  plannedDomains = ['api-partners.soundcloud.com', 'api.soundcloud.com', 'api.tidal.com', 'auth.tidal.com', 'login.tidal.com', 'secure.soundcloud.com'];
+  // Add slot-one domains while gateway is already running: must NOT short-circuit as already=true
+  plannedDomains = ['api-partners.slot-two.test', 'api.slot-two.test', 'api.slot-one.test', 'auth.slot-one.test', 'login.slot-one.test', 'secure.slot-two.test'];
   const ask2 = await post('gateway/start', {automatic: true});
   assert.equal(ask2.data.status, 'skipped');
   assert.deepEqual(ask2.data.confirmationDomains, plannedDomains);
@@ -1220,7 +1220,7 @@ test('运行中新增曲库域名时自动启动会重新确认并刷新网关�
   assert.match(log, /检查时间（UTC）\s+\d{4}-\d\d-\d\dT/);
   assert.match(log, /entry\s+pass/);
   assert.match(log, /【当前网关状态】[\s\S]*running=true\s+hostsManaged=true\s+needsRefresh=false\s+activeDomains=6\s+plannedDomains=6/);
-  assert.doesNotMatch(log, /tidal\.com|soundcloud\.com/i);
+  assert.doesNotMatch(log, /slot-one\.test|slot-two\.test/i);
 });
 
 test('Windows Serato 安装过滤、Pro/Lite 优先选择与逗号版本号规范化', () => {
@@ -1315,16 +1315,20 @@ test('Windows Serato 安装过滤、Pro/Lite 优先选择与逗号版本号规�
   const sid = '56df6351-0a9a-4c66-9395-121a74cbb085';
   const marker = [
     sid,
-    `127.0.0.1 api.tidal.com # dj-music-bridge ${sid}`,
-    `::1 api.tidal.com # dj-music-bridge ${sid}`,
-    `127.0.0.1 secure.soundcloud.com # dj-music-bridge ${sid}`,
+    `127.0.0.1 api.slot-one.test # dj-music-bridge ${sid}`,
+    `::1 api.slot-one.test # dj-music-bridge ${sid}`,
+    `127.0.0.1 secure.slot-two.test # dj-music-bridge ${sid}`,
   ].join('\n');
-  assert.deepEqual(extractManagedDomains(marker, sid), ['api.tidal.com', 'secure.soundcloud.com']);
+  assert.deepEqual(extractManagedDomains(marker, sid), ['api.slot-one.test', 'secure.slot-two.test']);
 });
 
-test('Windows hosts 写入支持在 IPv6 不可用时仅写 IPv4，并可精确回滚', async (t) => {
+const rollbackHostsFile = path.resolve(__dirname, '../../src/bridge/system/rollback-hosts.js');
+
+test('Windows hosts 写入支持在 IPv6 不可用时仅写 IPv4，并可精确回滚', {
+  skip: !fs.existsSync(rollbackHostsFile),
+}, async (t) => {
   const {applyWindowsHosts, extractManagedDomains} = require('../../src/host/system/integration');
-  const {rollbackContents} = require('../../src/bridge/system/rollback-hosts');
+  const {rollbackContents} = require(rollbackHostsFile);
   const dir = tempDir();
   t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
   const hostsFile = path.join(dir, 'hosts');
@@ -1332,11 +1336,11 @@ test('Windows hosts 写入支持在 IPv6 不可用时仅写 IPv4，并可精确�
   const original = '127.0.0.1 localhost\r\n';
   fs.writeFileSync(hostsFile, original);
 
-  const session = await applyWindowsHosts(hostsFile, markerFile, ['api.tidal.com', 'secure.soundcloud.com'], {includeIpv6: false});
+  const session = await applyWindowsHosts(hostsFile, markerFile, ['api.slot-one.test', 'secure.slot-two.test'], {includeIpv6: false});
   const written = fs.readFileSync(hostsFile, 'utf8');
-  assert.ok(written.includes(`127.0.0.1 api.tidal.com # dj-music-bridge ${session}`));
-  assert.equal(written.includes('::1 api.tidal.com'), false);
-  assert.deepEqual(extractManagedDomains(fs.readFileSync(markerFile, 'utf8'), session), ['api.tidal.com', 'secure.soundcloud.com']);
+  assert.ok(written.includes(`127.0.0.1 api.slot-one.test # dj-music-bridge ${session}`));
+  assert.equal(written.includes('::1 api.slot-one.test'), false);
+  assert.deepEqual(extractManagedDomains(fs.readFileSync(markerFile, 'utf8'), session), ['api.slot-one.test', 'secure.slot-two.test']);
 
   const rolled = rollbackContents(fs.readFileSync(hostsFile), fs.readFileSync(markerFile));
   assert.equal(rolled.removed, 2);
@@ -1345,7 +1349,7 @@ test('Windows hosts 写入支持在 IPv6 不可用时仅写 IPv4，并可精确�
   // Original file without trailing newline restores byte-for-byte, and preserves lines added after our block
   const noEolOriginal = Buffer.from('\ufeff# 测试\r\n127.0.0.1 localhost', 'utf8');
   fs.writeFileSync(hostsFile, noEolOriginal);
-  await applyWindowsHosts(hostsFile, markerFile, ['api.tidal.com'], {includeIpv6: false});
+  await applyWindowsHosts(hostsFile, markerFile, ['api.slot-one.test'], {includeIpv6: false});
   const rolledNoEol = rollbackContents(fs.readFileSync(hostsFile), fs.readFileSync(markerFile));
   assert.equal(rolledNoEol.removed, 1);
   assert.deepEqual(rolledNoEol.contents, noEolOriginal);
@@ -1366,7 +1370,7 @@ test('旧版本部署检测提示重置，支持一键重置重新部署，且�
 
   const panel = await openPanel({
     stateDir,
-    networkPlan: () => ({needsHosts: true, needsCert: true, interceptDomains: ['api.tidal.com']}),
+    networkPlan: () => ({needsHosts: true, needsCert: true, interceptDomains: ['api.slot-one.test']}),
     bindings: {
       snapshot: () => ({revision: 1, clients: [{client: 'serato', slots: [{slot: 'one', providerId: 'blue'}]}]}),
       providers: () => [{id: 'blue'}],
@@ -1389,8 +1393,8 @@ test('旧版本部署检测提示重置，支持一键重置重新部署，且�
       health: async () => ({checks: [{id: 'catalog', status: 'pass'}, {id: 'entry', status: 'pass'}, {id: 'certificate', status: 'pass'}]}),
     },
     gateway: {
-      status: async () => ({supported: true, running: gatewayStarts > 0, managedByPanel: gatewayStarts > 0, hostsManaged: gatewayStarts > 0, needsGateway: true, domains: ['api.tidal.com'], activeDomains: gatewayStarts > 0 ? ['api.tidal.com'] : []}),
-      start: async () => { gatewayStarts += 1; return {status: 'pass', gateway: {running: true, managedByPanel: true, hostsManaged: true, domains: ['api.tidal.com'], activeDomains: ['api.tidal.com']}}; },
+      status: async () => ({supported: true, running: gatewayStarts > 0, managedByPanel: gatewayStarts > 0, hostsManaged: gatewayStarts > 0, needsGateway: true, domains: ['api.slot-one.test'], activeDomains: gatewayStarts > 0 ? ['api.slot-one.test'] : []}),
+      start: async () => { gatewayStarts += 1; return {status: 'pass', gateway: {running: true, managedByPanel: true, hostsManaged: true, domains: ['api.slot-one.test'], activeDomains: ['api.slot-one.test']}}; },
       stop: async () => ({status: 'pass', gateway: {running: false}}),
     },
   });
@@ -1598,17 +1602,21 @@ test('面板提供 3D 转盘 logo.png，并支持歌单排序、置顶与不置�
   assert.equal(after.json.data.items[0].pinned, true);
   assert.equal(after.json.data.items[2].moved, true);
 
-  // 4) Independent second process store hot-reloads file automatically and applies identically to TIDAL uuid shapes
-  const tidalShapes = sample.map((x) => ({uuid: 'pl_amber:' + x.id, title: x.title, numberOfTracks: x.trackCount, createdAt: x.createdAt}));
-  assert.deepEqual(storeB.apply('amber', tidalShapes).map((x) => x.uuid), ['pl_amber:p4', 'pl_amber:p2', 'pl_amber:p1', 'pl_amber:p3']);
+  // 4) Independent second process store hot-reloads file automatically and applies identically to uuid shapes
+  const uuidShapes = sample.map((x) => ({uuid: 'pl_amber:' + x.id, title: x.title, numberOfTracks: x.trackCount, createdAt: x.createdAt}));
+  assert.deepEqual(storeB.apply('amber', uuidShapes).map((x) => x.uuid), ['pl_amber:p4', 'pl_amber:p2', 'pl_amber:p1', 'pl_amber:p3']);
 
   // 5) created_desc sort puts newest first with missing dates at the bottom
   const byCreated = applyPlaylistOrder([...sample, {id: 'p5', title: 'No Date'}], {mode: 'created_desc', pinnedIds: [], moves: []});
   assert.deepEqual(byCreated.map((x) => x.id), ['p2', 'p4', 'p3', 'p1', 'p5']);
 });
 
-test('纯 Node Windows .syso 资源编译器生成无负节号 COFF，包含图标与 VersionInfo', () => {
-  const {buildIcoBuffer} = require('../../native/launcher/icon');
+const launcherIconFile = path.resolve(__dirname, '../../native/launcher/icon.js');
+
+test('纯 Node Windows .syso 资源编译器生成无负节号 COFF，包含图标与 VersionInfo', {
+  skip: !fs.existsSync(launcherIconFile),
+}, () => {
+  const {buildIcoBuffer} = require(launcherIconFile);
   const {buildCoffSysoBuffer} = require('../../native/launcher/winres');
   const icoBuffer = buildIcoBuffer();
   for (const [arch, machine, relocType] of [['amd64', 0x8664, 0x0003], ['arm64', 0xaa64, 0x0002]]) {

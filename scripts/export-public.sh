@@ -16,6 +16,7 @@ cp docs/plugin-host.md "$DEST/README.md"
 cp scripts/{build-media.sh,verify-media.js} "$DEST/scripts/"
 cp -R src/host "$DEST/src/host"
 cp -R test/host "$DEST/test/host"
+cp -R examples "$DEST/examples"
 cp native/routepeer/{go.mod,build.js,location.js,main.go,peer_darwin.go,peer_windows.go} "$DEST/native/routepeer/"
 cp native/virtualdj/{CMakeLists.txt,build.js,README.md,Info.plist.in,DJMusicBridge.def} "$DEST/native/virtualdj/"
 cp native/virtualdj/sdk/vdj_online_source_abi.h "$DEST/native/virtualdj/sdk/"
@@ -38,10 +39,11 @@ const pkg = {name, version, license, type, engines, private: true, scripts: {
 }};
 fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify(pkg, null, 2) + '\n');
 const restricted = /netease|网易云|qq|腾讯音乐|tidal|soundcloud|beatport|beatsource|qobuz|spotify|apple.?music|itunes|deezer|amazon.?music|youtube.?music|酷狗|酷我|虾米|music\.163\.com|-----BEGIN [^\n]*PRIVATE KEY-----/i;
+const binaryAsset = /\.(png|ico|icns|woff2?)$/i;
 for (const file of fs.readdirSync(root, {recursive: true})) {
   const full = path.join(root, file);
   if (!fs.statSync(full).isFile()) continue;
-  if (restricted.test(file) || restricted.test(fs.readFileSync(full, 'utf8'))) {
+  if (restricted.test(file) || (!binaryAsset.test(file) && restricted.test(fs.readFileSync(full, 'utf8')))) {
     throw new Error('公开源码含平台名称或私钥，请检查 ' + file);
   }
 }

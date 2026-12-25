@@ -2863,8 +2863,8 @@ function gatewayOptions() {
         pill(gwStatusTone, gwStatusText),
       ]),
       muted(state.platform === 'win32'
-        ? '在本机 443 端口把 TIDAL / SoundCloud 入口流量转接到本机曲库，供 Serato DJ、Rekordbox、djay Pro 使用（会临时托管对应域名的 hosts，停止网关或退出串流桥后自动还原）。'
-        : '在本机 443 端口把 TIDAL / SoundCloud 入口流量转接到本机曲库，供 Serato DJ、Rekordbox、djay Pro、Cross DJ 使用（会临时托管对应域名的 hosts，停止网关或退出串流桥后自动还原）。'),
+        ? '在本机 443 端口把流媒体曲库入口流量转接到本机曲库，供 Serato DJ、Rekordbox、djay Pro 使用（会临时托管对应域名的 hosts，停止网关或退出串流桥后自动还原）。'
+        : '在本机 443 端口把流媒体曲库入口流量转接到本机曲库，供 Serato DJ、Rekordbox、djay Pro、Cross DJ 使用（会临时托管对应域名的 hosts，停止网关或退出串流桥后自动还原）。'),
     ]),
     helperCard,
     gw.needsGateway ? el('div', {class: 'service-item'}, [

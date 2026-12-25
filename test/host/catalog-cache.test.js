@@ -173,8 +173,12 @@ test('collectPlaylistSnapshot parallelizes known-total pages in order and SWR ig
   assert.deepEqual(await cache.read({provider: 'amber', accountRevision: 'a1.1', kind: 'library', offset: 0, limit: 1, load: () => ({v: 99})}), {v: 2});
 });
 
-test('headProbe skips redundant 50-item probe when SWR background refresh is already in flight', async () => {
-  const {createGatewayHelpers} = require('../../src/bridge/gateways/shared');
+const bridgeSharedFile = require('node:path').resolve(__dirname, '../../src/bridge/gateways/shared.js');
+
+test('headProbe skips redundant 50-item probe when SWR background refresh is already in flight', {
+  skip: !require('node:fs').existsSync(bridgeSharedFile),
+}, async () => {
+  const {createGatewayHelpers} = require(bridgeSharedFile);
   const {createProviderCatalog} = require('../../src/host/catalog/formats');
   let clock = 1000;
   const cache = createCatalogCache({now: () => clock, libraryFreshMs: 100, libraryStaleMs: 10_000});

@@ -7,7 +7,17 @@ const {test} = require('node:test');
 const {slotHandler} = require('../../src/host/slots');
 const {createPlaybackTable} = require('../../src/host/catalog/playback');
 const ids = require('../../src/host/catalog/source-ids');
-const {mp3} = require('../bridge/fixtures/audio');
+
+function mp3(kbps = 320, hz = 44100, frames = 12) {
+  const length = Math.floor(144000 * kbps / hz);
+  const header = ({128: 9, 192: 11, 320: 14}[kbps] << 4) | (hz === 48000 ? 4 : 0);
+  const data = Buffer.alloc(length * frames);
+  for (let offset = 0; offset < data.length; offset += length) {
+    data.writeUInt16BE(0xfffb, offset);
+    data[offset + 2] = header;
+  }
+  return data;
+}
 
 async function listen(t, handler) {
   const server = http.createServer(handler);
