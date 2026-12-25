@@ -135,12 +135,6 @@ function clientLogSources(clientId, {platform = os.platform(), home = os.homedir
         {dir: path.join(home, 'Library', 'Logs', 'CrossDJ'), maxFiles: 3},
       ];
     }
-    if (platform === 'win32') {
-      return [
-        {dir: path.join(appData, 'Mixvibes', 'Cross DJ', 'Logs'), maxFiles: 3},
-        {dir: path.join(localAppData, 'Mixvibes', 'Cross DJ', 'Logs'), maxFiles: 3},
-      ];
-    }
   }
   return [];
 }

@@ -13,7 +13,6 @@ const WIN_EXE_CANDIDATES = {
   rekordbox: ['rekordbox.exe'],
   serato: ['Serato DJ Pro.exe', 'Serato DJ Lite.exe', 'Serato DJ.exe'],
   djay: ['djayApp.exe', 'djay.exe', 'djay Pro.exe'],
-  crossdj: ['CrossDJ.exe', 'Cross DJ.exe', 'Cross DJ 4.exe'],
 };
 
 const WIN_EXE_PATTERNS = {
@@ -21,7 +20,6 @@ const WIN_EXE_PATTERNS = {
   rekordbox: /^rekordbox\.exe$/i,
   serato: /^serato\s*dj(?:\s*(?:pro|lite))?\.exe$/i,
   djay: /^djay(?:app|\s*pro)?\.exe$/i,
-  crossdj: /^cross\s*dj.*\.exe$/i,
 };
 
 const MAC_APP_PATTERNS = {
@@ -122,7 +120,6 @@ function findWinExeInDir(profile, dir, {statSync, readdirSync}) {
     else if (profile === 'serato' && /^serato/i.test(sub)) nestedMatches.push(p.join(dir, sub));
     else if (profile === 'virtualdj' && /^virtual\s*dj/i.test(sub)) nestedMatches.push(p.join(dir, sub));
     else if (profile === 'djay' && /^djay/i.test(sub)) nestedMatches.push(p.join(dir, sub));
-    else if (profile === 'crossdj' && /^(?:cross\s*dj|mixvibes)/i.test(sub)) nestedMatches.push(p.join(dir, sub));
   }
   nestedMatches.sort((a, b) => b.localeCompare(a, undefined, {numeric: true, sensitivity: 'base'}));
   for (const subDir of nestedMatches) {
@@ -149,6 +146,9 @@ function resolveManualClientExecutable(profile, rawInput, deps = {}) {
     throw Object.assign(new Error('不支持的 DJ 软件标识'), {status: 422, code: 'BAD_CLIENT'});
   }
   const platform = deps.platform || process.platform;
+  if (platform === 'win32' && cleanProfile === 'crossdj') {
+    throw Object.assign(new Error('Cross DJ 仅支持 macOS'), {status: 422, code: 'BAD_CLIENT'});
+  }
   const statSync = deps.statSync || fs.statSync;
   const readdirSync = deps.readdirSync || fs.readdirSync;
   const readFileSync = deps.readFileSync || fs.readFileSync;

@@ -397,34 +397,38 @@ test('面板手动路径接口可保存、扫描识别、调用文件选择器�
   assert.deepEqual(delRes.json.data.scan.clients, []);
 });
 
-test('Cross DJ 支持 Windows 发现、手动路径解析与面板仅暴露支持的槽位', async (t) => {
+test('Cross DJ 仅支持 macOS 发现与手动路径解析，Windows 忽略并在面板仅暴露支持的槽位', async (t) => {
   const regHits = collectWindowsRegistryCandidates([
     {name: 'Cross DJ 4', dir: 'C:\\Program Files\\Mixvibes\\Cross DJ 4', icon: 'C:\\Program Files\\Mixvibes\\Cross DJ 4\\Cross DJ 4.exe,0'},
   ], ['crossdj']);
-  assert.equal(regHits.some(([p, file]) => p === 'crossdj' && file.endsWith('Cross DJ 4.exe')), true);
+  assert.deepEqual(regHits, []);
 
   const pathHits = collectWindowsPathCandidates([
     'D:\\Apps\\CrossDJ\\CrossDJ.exe',
     'D:\\Downloads\\CrossDJ_setup.exe',
   ], ['crossdj']);
-  assert.deepEqual(pathHits, [['crossdj', 'D:\\Apps\\CrossDJ\\CrossDJ.exe']]);
+  assert.deepEqual(pathHits, []);
 
-  const winFiles = new Set(['d:\\mixvibes\\cross dj 4\\cross dj 4.exe']);
-  const winDirs = new Map([
-    ['d:\\mixvibes', [{name: 'Cross DJ 4', isDirectory: () => true}]],
-    ['d:\\mixvibes\\cross dj 4', [{name: 'Cross DJ 4.exe', isDirectory: () => false}]],
-  ]);
-  assert.equal(resolveManualClientExecutable('crossdj', 'D:\\Mixvibes', {
+  assert.throws(() => resolveManualClientExecutable('crossdj', 'D:\\Mixvibes\\CrossDJ.exe', {
     platform: 'win32',
+    statSync: () => ({isFile: () => true, isDirectory: () => false}),
+  }), {code: 'BAD_CLIENT'});
+
+  const macDirs = new Set(['/Applications/CrossDJ.app']);
+  const macFiles = new Set([
+    '/Applications/CrossDJ.app/Contents/Info.plist',
+    '/Applications/CrossDJ.app/Contents/MacOS/CrossDJ',
+  ]);
+  assert.equal(resolveManualClientExecutable('crossdj', '/Applications/CrossDJ.app', {
+    platform: 'darwin',
     statSync: (p) => {
-      const k = String(p).toLowerCase();
-      if (winFiles.has(k)) return {isFile: () => true, isDirectory: () => false};
-      if (winDirs.has(k)) return {isFile: () => false, isDirectory: () => true};
+      if (macFiles.has(p)) return {isFile: () => true, isDirectory: () => false};
+      if (macDirs.has(p)) return {isFile: () => false, isDirectory: () => true};
       return undefined;
     },
-    readdirSync: (p) => winDirs.get(String(p).toLowerCase()) || [],
+    readFileSync: () => '<key>CFBundleExecutable</key><string>CrossDJ</string>',
     realpathSync: (p) => p,
-  }), 'D:\\Mixvibes\\Cross DJ 4\\Cross DJ 4.exe');
+  }), '/Applications/CrossDJ.app/Contents/MacOS/CrossDJ');
 
   const dir = tempDir('dj-panel-crossdj-');
   t.after(() => fs.rmSync(dir, {recursive: true, force: true}));

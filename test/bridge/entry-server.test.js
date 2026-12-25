@@ -118,7 +118,6 @@ test('client detection helpers identify Serato, djay, rekordbox, VirtualDJ and p
   assert.equal(detectClientFromRequest({headers: {host: 'api-partners.soundcloud.com', authorization: 'OAuth dj-music-bridge-soundcloud.crossdj'}, url: '/users/me/playlists'}), 'crossdj');
   assert.equal(clientFromExecPath('/Applications/Serato DJ Pro.app/Contents/MacOS/Serato DJ Pro'), 'serato');
   assert.equal(clientFromExecPath('/Applications/CrossDJ.app/Contents/MacOS/CrossDJ'), 'crossdj');
-  assert.equal(clientFromExecPath('C:\\Program Files\\Mixvibes\\Cross DJ 4\\Cross DJ 4.exe'), 'crossdj');
   assert.equal(clientFromExecPath('/usr/bin/helper'), null);
 
   const {discoverEntryModules} = require('../../src/host/entries');
