@@ -54,14 +54,15 @@ module.exports = {
     ];
   },
 
-  async readFeed(feedId, {limit = 50, offset = 0, itemId = null, seedTrack = null} = {}) {
+  async readFeed(feedId, {limit = 50, offset = 0, childId = null, itemId = null, seedTrack = null} = {}) {
+    const targetChild = childId ?? itemId;
     if (feedId === 'warmup') {
       const list = DEMO_CRATES.warmup;
       return {items: list.slice(offset, offset + limit), total: list.length, limit, offset};
     }
     if (feedId === 'sets') {
-      if (itemId) {
-        const list = DEMO_CRATES[itemId] || [];
+      if (targetChild) {
+        const list = DEMO_CRATES[targetChild] || [];
         return {items: list.slice(offset, offset + limit), total: list.length, limit, offset};
       }
       const cols = [

@@ -81,6 +81,7 @@ module.exports = [
         {id: 'trending', label: 'Trending（热门榜单）', kind: 'tracks', modes: ['single', 'fallback', 'merge'], description: '探索页 Trending 入口，适合放热歌榜、飙升榜或自定义榜单'},
         {id: 'liked', label: 'Liked Tracks（喜欢）', kind: 'tracks', modes: ['single', 'fallback', 'merge'], description: '默认读取当前曲库的我喜欢，可替换或跨平台合并'},
         {id: 'playlists_extra', label: '附加虚拟歌单', kind: 'collections', modes: ['subfolders', 'single'], description: '把任意 Feed 包装为只读歌单并入播放列表'},
+        {id: 'radio', label: '相似电台（Related / Match）', kind: 'tracks', modes: ['single', 'fallback', 'merge'], description: '根据当前播放曲目推荐相似歌曲'},
       ];
       if (client === 'djay' || client === '*') {
         list.push(

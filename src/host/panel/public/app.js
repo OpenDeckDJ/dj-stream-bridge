@@ -2230,6 +2230,7 @@ async function loadSections({refresh = false} = {}) {
     sec.routes = data.routes || {};
     sec.providers = data.providers || [];
     sec.feeds = data.feeds || {};
+    sec.defaults = data.defaults || {};
     sec.targets = data.targets || [];
     sec.matchStats = data.matchStats || {matched: 0, unmatched: 0, pairs: []};
     if (!sec.targets.some((t) => t.client === sec.targetClient)) {
@@ -2256,7 +2257,14 @@ function secRouteKey(client, slot, sectionId) {
   return `${client}:${slot}:${sectionId}`;
 }
 
-function getSectionDraft(client, slot, sectionDef) {
+function defaultFeedIdForSection(providerId, slot, sectionId) {
+  const map = state.sec.defaults?.[providerId];
+  if (!map || typeof map !== 'object') return '';
+  const bySlot = slot && map[slot] && typeof map[slot] === 'object' ? map[slot][sectionId] : '';
+  return typeof bySlot === 'string' && bySlot ? bySlot : (typeof map[sectionId] === 'string' ? map[sectionId] : '');
+}
+
+function getSectionDraft(client, slot, sectionDef, boundProviderId = '') {
   const key = secRouteKey(client, slot, sectionDef.id);
   if (state.sec.drafts[key]) return state.sec.drafts[key];
   const saved = state.sec.routes[key];
@@ -2271,9 +2279,14 @@ function getSectionDraft(client, slot, sectionDef) {
     };
     return state.sec.drafts[key];
   }
-  const firstProvider = state.sec.providers[0]?.id || '';
-  const firstFeed = firstProvider ? defaultFeedForProvider(firstProvider, sectionDef.kind) : '';
-  const defaultMode = sectionDef.modes?.[0] || (sectionDef.kind === 'collections' ? 'subfolders' : 'single');
+  const firstProvider = (boundProviderId && state.sec.providers.some((p) => p.id === boundProviderId))
+    ? boundProviderId
+    : (state.sec.providers[0]?.id || '');
+  const defFeed = firstProvider ? defaultFeedIdForSection(firstProvider, slot, sectionDef.id) : '';
+  const firstFeed = defFeed && (state.sec.feeds[firstProvider] || []).some((f) => f.id === defFeed)
+    ? defFeed
+    : (firstProvider ? defaultFeedForProvider(firstProvider, sectionDef.kind) : '');
+  const defaultMode = defFeed ? 'single' : (sectionDef.modes?.[0] || (sectionDef.kind === 'collections' ? 'subfolders' : 'single'));
   state.sec.drafts[key] = {
     mode: defaultMode,
     dedupe: true,
@@ -2371,11 +2384,15 @@ function renderSections() {
     const saved = sec.routes[key] || null;
     const inherited = !saved && targetObj.client !== '*' ? (sec.routes[wildKey] || null) : null;
     const isOpen = sec.openSection === key;
+    const defFeedId = !saved && !inherited && slotObj.providerId
+      ? defaultFeedIdForSection(slotObj.providerId, slotObj.slot, sectionDef.id)
+      : '';
+    const defFeedMeta = defFeedId ? feedDescriptorOf(slotObj.providerId, defFeedId) : null;
     const statusBadge = saved
       ? pill('pass', `已自定义（${saved.sources.length} 源 / ${saved.mode}）`)
       : inherited
         ? pill('warn', `继承全局（${inherited.sources.length} 源 / ${inherited.mode}）`)
-        : pill('', '默认');
+        : pill('', defFeedMeta ? `默认：${defFeedMeta.title}` : '默认');
 
     const head = el('div', {class: 'sec-head'}, [
       el('div', {}, [
@@ -2395,7 +2412,7 @@ function renderSections() {
       return el('div', {class: 'sec-card' + (saved ? ' is-custom' : '')}, [head]);
     }
 
-    const draft = getSectionDraft(targetObj.client, slotObj.slot, sectionDef);
+    const draft = getSectionDraft(targetObj.client, slotObj.slot, sectionDef, slotObj.providerId || '');
     const allowedModes = Array.isArray(sectionDef.modes) && sectionDef.modes.length ? sectionDef.modes : ['single', 'fallback', 'merge', 'subfolders'];
     if (!allowedModes.includes(draft.mode)) draft.mode = allowedModes[0];
 

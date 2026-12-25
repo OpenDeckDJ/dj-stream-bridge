@@ -148,14 +148,15 @@ module.exports = {
         ];
       },
 
-      async readFeed(feedId, {limit = 50, offset = 0, itemId = null} = {}) {
+      async readFeed(feedId, {limit = 50, offset = 0, childId = null, itemId = null} = {}) {
+        const targetChild = childId ?? itemId;
         const data = scanner.scan();
         if (feedId === 'all') {
           return {items: data.tracks.slice(offset, offset + limit).map(stripInternal), total: data.tracks.length, limit, offset};
         }
         if (feedId === 'folders') {
-          if (itemId) {
-            const list = data.folders.get(String(itemId)) || [];
+          if (targetChild) {
+            const list = data.folders.get(String(targetChild)) || [];
             return {items: list.slice(offset, offset + limit).map(stripInternal), total: list.length, limit, offset};
           }
           const cols = [...data.folders.entries()].map(([folderKey, list]) => ({

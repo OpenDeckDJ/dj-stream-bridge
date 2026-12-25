@@ -141,14 +141,21 @@ test('音质 UI 与门限策略：删除跟随 DJ 软件设置、标注 320/128 
 
 test('零私有插件 + 零 DJ 软件：纯自定义 virtualHostOnly 插件可独立启用、持久化、自启并接管虚拟主机', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-standalone-vhost-'));
-  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  const cleanups = [];
+  t.after(async () => {
+    while (cleanups.length) {
+      const fn = cleanups.pop();
+      try { await fn(); } catch {}
+    }
+    fs.rmSync(root, {recursive: true, force: true, maxRetries: 5, retryDelay: 50});
+  });
   const pluginsDir = path.join(root, 'plugins');
   const sharedDir = path.join(root, 'shared');
   fs.mkdirSync(pluginsDir, {recursive: true});
 
   const services = createServices('generic', {stateDir: path.join(root, '.state', 'host'), sharedDir});
   const host = await startPluginHost({root, services, port: 0, quiet: true, allowEmpty: true});
-  t.after(async () => { await host.close(); services.close(); });
+  cleanups.push(async () => { await host.close(); services.close(); });
 
   const reg = createEntryModuleRegistry([]);
   const activeProviders = () => new Set(services.standalonePlugins.list());
@@ -208,7 +215,7 @@ test('零私有插件 + 零 DJ 软件：纯自定义 virtualHostOnly 插件可�
       return {providerId, enabled: false, changed: [{client: null, slot: auxSlotFor('vhost', providerId), bound: false}]};
     },
   });
-  t.after(() => panel.close());
+  cleanups.push(() => panel.close());
 
   const session = await sessionFor(panel);
   const scanBefore = await request(panel.port, {
@@ -259,7 +266,7 @@ test('零私有插件 + 零 DJ 软件：纯自定义 virtualHostOnly 插件可�
     return entryHandler(req, res);
   });
   await new Promise((r) => srv.listen(0, '127.0.0.1', r));
-  t.after(() => new Promise((r) => { srv.close(r); srv.closeAllConnections?.(); }));
+  cleanups.push(() => new Promise((r) => { srv.close(r); srv.closeAllConnections?.(); }));
   const vhostRes = await request(srv.address().port, {path: '/ping'});
   assert.equal(vhostRes.status, 200);
   assert.deepEqual(vhostRes.json, {ok: true, host: 'custom.proxy.test', url: '/ping'});
@@ -267,7 +274,7 @@ test('零私有插件 + 零 DJ 软件：纯自定义 virtualHostOnly 插件可�
   // Fresh host restart automatically loads standalone plugin from shared/standalone-plugins.json without bindings.json
   const services2 = createServices('generic', {stateDir: path.join(root, '.state', 'host2'), sharedDir});
   const host2 = await startPluginHost({root, services: services2, port: 0, quiet: true, allowEmpty: false});
-  t.after(async () => { await host2?.close?.(); services2.close(); });
+  cleanups.push(async () => { await host2?.close?.(); services2.close(); });
   assert.ok(host2, 'host should start cleanly with only standalone plugin enabled');
   assert.deepEqual(services2.virtualHostDomains(new Set()), ['custom.proxy.test']);
 
@@ -283,7 +290,14 @@ test('零私有插件 + 零 DJ 软件：纯自定义 virtualHostOnly 插件可�
 
 test('零私有插件：免登录自定义曲库插件（authKind: none / anonymousBrowse）自动就绪无需扫码或 Cookie', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-noauth-plugin-'));
-  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  const cleanups = [];
+  t.after(async () => {
+    while (cleanups.length) {
+      const fn = cleanups.pop();
+      try { await fn(); } catch {}
+    }
+    fs.rmSync(root, {recursive: true, force: true, maxRetries: 5, retryDelay: 50});
+  });
   const pluginsDir = path.join(root, 'plugins');
   fs.mkdirSync(pluginsDir, {recursive: true});
 
@@ -303,7 +317,7 @@ test('零私有插件：免登录自定义曲库插件（authKind: none / anonym
     stateDir: path.join(root, 'state'),
     plugins: [savedOpen.file, savedAnon.file],
   });
-  t.after(() => services.close());
+  cleanups.push(() => services.close());
   const acc = await services.accountFor('open-lib', {required: true});
   assert.equal(acc.authenticated, true);
   assert.equal(acc.account.uid, 'local');
@@ -326,7 +340,7 @@ test('零私有插件：免登录自定义曲库插件（authKind: none / anonym
       health: async () => ({checks: [{id: 'catalog', status: 'pass'}, {id: 'certificate', status: 'pass'}]}),
     },
   });
-  t.after(() => panel.close());
+  cleanups.push(() => panel.close());
   const session = await sessionFor(panel);
   await request(panel.port, {
     method: 'POST', path: '/panel/v1/discovery/scan', headers: writeHeaders(panel, session),

@@ -273,9 +273,10 @@ function createFeedEngine({services, feedMatcher = null, sectionRoutes = null} =
   }
 
   async function readSingleFeed(providerName, feedId, {
-    client = null, slot = null, limit = 50, offset = 0, itemId = null, seedTrack = null,
+    client = null, slot = null, limit = 50, offset = 0, cursor = null, itemId = null, childId = null, seedTrack = null,
     matchProvider = null, labelPrefix = '', signal = null, forceRematch = false,
   } = {}) {
+    const targetItemId = childId ?? itemId ?? null;
     const provider = getProvider(providerName);
     if (!provider) throw Object.assign(new Error('插件未加载：' + providerName), {status: 404, code: 'PLUGIN_MISSING'});
 
@@ -292,7 +293,7 @@ function createFeedEngine({services, feedMatcher = null, sectionRoutes = null} =
     const curatedIds = typeof services?.curatedIdsOf === 'function' ? services.curatedIdsOf(providerName) : (provider.curatedPlaylistIds || []);
 
     let rawResult = null;
-    let outputKind = itemId ? 'tracks' : (meta?.kind || 'tracks');
+    let outputKind = targetItemId ? 'tracks' : (meta?.kind || 'tracks');
 
     if (feedId === 'builtin:liked') {
       if (!acc.authenticated) throw Object.assign(new Error('请先登录 ' + providerName), {status: 401, code: 'LOGIN_REQUIRED', platform: providerName});
@@ -304,16 +305,16 @@ function createFeedEngine({services, feedMatcher = null, sectionRoutes = null} =
       outputKind = 'tracks';
     } else if (feedId === 'builtin:playlists') {
       if (!acc.authenticated) throw Object.assign(new Error('请先登录 ' + providerName), {status: 401, code: 'LOGIN_REQUIRED', platform: providerName});
-      if (itemId) {
-        rawResult = await run(() => provider.getPlaylistTracks(itemId, {limit, offset, signal}));
+      if (targetItemId) {
+        rawResult = await run(() => provider.getPlaylistTracks(targetItemId, {limit, offset, signal}));
         outputKind = 'tracks';
       } else {
         rawResult = await run(() => provider.getUserPlaylists(acc.uid, {limit, offset, signal}));
         outputKind = 'collections';
       }
     } else if (feedId === 'builtin:curated') {
-      if (itemId) {
-        rawResult = await run(() => provider.getPlaylistTracks(itemId, {limit, offset, signal}));
+      if (targetItemId) {
+        rawResult = await run(() => provider.getPlaylistTracks(targetItemId, {limit, offset, signal}));
         outputKind = 'tracks';
       } else {
         const slice = curatedIds.slice(offset, offset + limit);
@@ -332,7 +333,9 @@ function createFeedEngine({services, feedMatcher = null, sectionRoutes = null} =
         uid: acc.uid || '',
         limit,
         offset,
-        itemId: itemId || null,
+        cursor: cursor || null,
+        childId: targetItemId,
+        itemId: targetItemId,
         seedTrack: seedTrack || null,
         signal,
       }));
@@ -394,6 +397,13 @@ function createFeedEngine({services, feedMatcher = null, sectionRoutes = null} =
     client = null, slot = null, section = '', route = null, routeRevision = 0,
     primaryProvider = null, limit = 50, offset = 0, seedTrack = null, signal = null, forceRematch = false,
   } = {}) {
+    if (!route && section) {
+      const resolved = resolveRoute(client, slot, section, {primaryProvider});
+      if (resolved) {
+        route = resolved.route;
+        routeRevision = resolved.revision;
+      }
+    }
     if (!route || !Array.isArray(route.sources) || !route.sources.length) return null;
     const matchTarget = route.matchProvider || primaryProvider || null;
 
@@ -536,16 +546,116 @@ function createFeedEngine({services, feedMatcher = null, sectionRoutes = null} =
     };
   }
 
-  function resolveRoute(client, slot, section) {
-    return sectionRoutes ? sectionRoutes.resolve(client, slot, section) : null;
+  function defaultSectionMapFor(providerName) {
+    const provider = getProvider(providerName);
+    const raw = provider?.defaultSections;
+    if (!raw || typeof raw !== 'object') return null;
+    return raw;
+  }
+
+  function defaultFeedForSection(providerName, slot, section) {
+    const map = defaultSectionMapFor(providerName);
+    if (!map || !section) return null;
+    const bySlot = slot && map[slot] && typeof map[slot] === 'object' ? map[slot][section] : undefined;
+    const picked = typeof bySlot === 'string' ? bySlot : (typeof map[section] === 'string' ? map[section] : '');
+    return FEED_ID_RE.test(picked) ? picked : null;
+  }
+
+  function resolveRoute(client, slot, section, {primaryProvider = null} = {}) {
+    const explicit = sectionRoutes ? sectionRoutes.resolve(client, slot, section) : null;
+    if (explicit) return explicit;
+    if (primaryProvider) {
+      const defFeed = defaultFeedForSection(primaryProvider, slot, section);
+      if (defFeed) {
+        return {
+          key: `default:${slot}:${section}`,
+          revision: 0,
+          wildcard: true,
+          isDefault: true,
+          route: {
+            mode: 'single',
+            dedupe: true,
+            labelPrefix: false,
+            limitPerSource: 150,
+            matchProvider: null,
+            sources: [{provider: primaryProvider, feed: defFeed}],
+          },
+        };
+      }
+    }
+    return null;
+  }
+
+  async function coerceToCollections(secResult, {client = null, slot = null, section = 'featured', signal = null} = {}) {
+    if (!secResult) return null;
+    if (secResult.kind === 'collections') return secResult;
+    const src = secResult.activeSource || secResult.activeSources?.[0] || null;
+    const prov = src?.provider || secResult.provider || '';
+    const feed = src?.feed || secResult.feed || '';
+    if (!prov || !feed) return {...secResult, kind: 'collections', items: [], total: 0};
+    let meta = null;
+    try {
+      const list = await listFeedsForProvider(prov, {signal});
+      meta = list.find((f) => f.id === feed) || null;
+    } catch {}
+    const firstCover = secResult.items?.[0]?.album?.cover || secResult.items?.[0]?.cover || '';
+    const col = {
+      id: encodeVirtualId(prov, feed),
+      rawId: feed,
+      provider: prov,
+      feed,
+      title: src?.label || meta?.title || feed,
+      description: meta?.description || '',
+      cover: firstCover,
+      trackCount: Number.isFinite(secResult.total) ? secResult.total : (secResult.items?.length || 0),
+      readonly: true,
+      owned: false,
+      editable: false,
+      deletable: false,
+      virtualUuid: deterministicUuid(`${client || '*'}:${slot || '*'}:${section}:${prov}:${feed}`),
+    };
+    return {
+      ...secResult,
+      kind: 'collections',
+      items: [col],
+      total: 1,
+    };
+  }
+
+  async function coerceToTracks(secResult, {
+    client = null, slot = null, primaryProvider = null, matchProvider = null,
+    limit = 50, offset = 0, signal = null,
+  } = {}) {
+    if (!secResult) return null;
+    if (secResult.kind === 'tracks') return secResult;
+    const firstCol = secResult.items?.[0];
+    if (!firstCol?.id) return {...secResult, kind: 'tracks', items: [], total: 0};
+    const drilled = await readVirtualCollectionTracks(firstCol.id, {
+      client, slot, primaryProvider, matchProvider: matchProvider || primaryProvider, limit, offset, signal,
+    });
+    return drilled || {...secResult, kind: 'tracks', items: [], total: 0};
+  }
+
+  function listAllDefaults() {
+    const names = Array.isArray(services?.providerNames) ? services.providerNames : [];
+    const out = {};
+    for (const name of names) {
+      const map = defaultSectionMapFor(name);
+      if (map) out[name] = map;
+    }
+    return out;
   }
 
   return {
     listFeedsForProvider,
     listAllFeeds,
+    listAllDefaults,
+    defaultFeedForSection,
     readSingleFeed,
     readVirtualCollectionTracks,
     executeSectionRoute,
+    coerceToCollections,
+    coerceToTracks,
     resolveRoute,
     clearCache,
     encodeVirtualId,

@@ -866,12 +866,22 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
         return {meta, items};
       };
       if (likePlaylist || (library && !createPath)) { await run(() => commitCatalogWrite({...base, op: 'favoritePlaylist'})); return json(res, 200, {status: 'ok'}), true; }
-      if (likeTrack) { await run(() => commitCatalogWrite({...base, op: 'like', trackId: decodeURIComponent(likeTrack[1]), liked: req.method !== 'DELETE'})); return json(res, 200, {status: 'ok'}), true; }
+      if (likeTrack) {
+        const rawRef = decodeURIComponent(likeTrack[1]);
+        if (decodeScopedRaw(resolveClientTrack(rawRef)).isForeign) {
+          return json(res, 403, {error: '跨平台曲目暂不支持写入当前云端曲库', code: 'cross_provider_write_unsupported'}), true;
+        }
+        await run(() => commitCatalogWrite({...base, op: 'like', trackId: rawRef, liked: req.method !== 'DELETE'}));
+        return json(res, 200, {status: 'ok'}), true;
+      }
       if (createPath && req.method === 'POST') {
         const title = plBody.title ?? plBody.name ?? body.title ?? body.name ?? body['playlist[title]'] ?? body['playlist[name]'] ?? q?.get('title') ?? q?.get('name');
         const sharing = plBody.sharing ?? body.sharing ?? body['playlist[sharing]'] ?? q?.get('sharing');
-        const created = await run(() => commitCatalogWrite({...base, op: 'create', name: title}));
         const initialRefs = collectWriteTrackRefs(null, body, plBody, q);
+        if (initialRefs.some((ref) => decodeScopedRaw(resolveClientTrack(ref)).isForeign)) {
+          return json(res, 403, {error: '跨平台曲目暂不支持写入当前云端歌单', code: 'cross_provider_write_unsupported'}), true;
+        }
+        const created = await run(() => commitCatalogWrite({...base, op: 'create', name: title}));
         if (initialRefs.length) {
           await run(() => commitCatalogWrite({...base, op: 'add', playlistId: String(created.id), trackIds: initialRefs}));
         }
@@ -915,6 +925,9 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
           const wantedSet = new Set();
           for (const ref of wantedRefs) {
             const r = resolveClientTrack(ref);
+            if (decodeScopedRaw(r).isForeign) {
+              return json(res, 403, {error: '跨平台曲目暂不支持写入当前云端歌单', code: 'cross_provider_write_unsupported'}), true;
+            }
             if (!wantedSet.has(r)) { wantedSet.add(r); wantedRaw.push(r); }
           }
           const toAdd = wantedRaw.filter((r) => !curSet.has(r));
@@ -948,6 +961,9 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
         if (scopedPl.isVirtual || scopedPl.isForeign) return json(res, 403, {error: '自定义虚拟歌单不支持添加曲目', code: 'readonly_collection'}), true;
         const id = scopedPl.rawId;
         const list = collectWriteTrackRefs(playlistTracks[2], body, plBody, q);
+        if (list.some((ref) => decodeScopedRaw(resolveClientTrack(ref)).isForeign)) {
+          return json(res, 403, {error: '跨平台曲目暂不支持写入当前云端歌单', code: 'cross_provider_write_unsupported'}), true;
+        }
         const r = await runForPlaylist(id, () => commitCatalogWrite({...base, op: 'add', playlistId: id, trackIds: list}));
         gw.onLibraryMutated?.();
         const {meta, items} = await loadUpdatedPlaylist(id, {id, title: '歌单', owned: true, editable: true, deletable: true});
@@ -1221,17 +1237,32 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       } catch { return json(res, 200, {collection: [], next_href: null}); }
     }
 
+    // djay Pro SoundCloud 探索页「精选」硬编码的 4 个 Demo Playlist ID（ALCSoundCloudDemoPlaylistsGroup）
+    const DJAY_DEMO_PLAYLIST_IDS = ['961512502', '961442758', '962904907', '961513921'];
     const feedEngine = services?.feedEngine || null;
     async function runSection(section, opts = {}) {
       if (!feedEngine) return null;
       const client = requestClient(req);
-      const hit = feedEngine.resolveRoute(client, 'two', section);
+      const sig = requestSignal(req, res);
+      const hit = feedEngine.resolveRoute(client, 'two', section, {primaryProvider: primary});
       if (!hit) return null;
-      return feedEngine.executeSectionRoute({
+      const resSec = await feedEngine.executeSectionRoute({
         client, slot: 'two', section, route: hit.route, routeRevision: hit.revision,
         primaryProvider: primary, limit: opts.limit ?? limit, offset: opts.offset ?? offset,
-        seedTrack: opts.seedTrack || null, signal: requestSignal(req, res),
+        seedTrack: opts.seedTrack || null, signal: sig,
       });
+      if (!resSec) return null;
+      if (opts.wantKind === 'collections' && resSec.kind !== 'collections') {
+        return feedEngine.coerceToCollections(resSec, {client, slot: 'two', section, signal: sig});
+      }
+      if (opts.wantKind === 'tracks' && resSec.kind !== 'tracks') {
+        return feedEngine.coerceToTracks(resSec, {
+          client, slot: 'two', primaryProvider: primary,
+          matchProvider: hit.route?.matchProvider || primary,
+          limit: opts.limit ?? limit, offset: opts.offset ?? offset, signal: sig,
+        });
+      }
+      return resSec;
     }
     function projectVirtualCollection(col, {isAlbum = false, crossdj = false} = {}) {
       const num = numericId(String(col.id), 'playlist');
@@ -1257,11 +1288,9 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     if (path === '/curation/playlists' || path === '/curation') {
       if (!readOnly) return json(res, 501, {error: '当前曲库不支持该功能', code: 'unsupported'});
       try {
-        const sec = await runSection('featured');
+        const sec = await runSection('featured', {wantKind: 'collections'});
         if (sec) {
-          const rows = sec.kind === 'collections'
-            ? sec.items.map((col) => projectVirtualCollection(col, {crossdj: crossdjClient(req)}))
-            : [];
+          const rows = sec.items.map((col) => projectVirtualCollection(col, {crossdj: crossdjClient(req)}));
           return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, sec.total, rows.length)});
         }
         return json(res, 200, {collection: [], next_href: null});
@@ -1274,7 +1303,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       const scopedPl = resolveScoped(refNum, 'playlist');
       if (scopedPl.isVirtual && feedEngine) {
         try {
-          const hit = feedEngine.resolveRoute(requestClient(req), 'two', 'featured');
+          const hit = feedEngine.resolveRoute(requestClient(req), 'two', 'featured', {primaryProvider: primary});
           const resFeed = await feedEngine.readVirtualCollectionTracks(scopedPl.virtualId, {
             client: requestClient(req), slot: 'two', primaryProvider: primary,
             matchProvider: hit?.route?.matchProvider || primary, limit, offset, signal: requestSignal(req, res),
@@ -1293,7 +1322,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     if (path === '/me/followings' || path === '/users/me/followings') {
       if (!readOnly) return json(res, 501, {error: '当前曲库不支持该功能', code: 'unsupported'});
       try {
-        const sec = await runSection('following');
+        const sec = await runSection('following', {wantKind: 'collections'});
         if (sec && sec.kind === 'collections') {
           const rows = sec.items.map(projectFollowingUser);
           return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, sec.total, rows.length)});
@@ -1305,7 +1334,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     if (path === '/me/recent/played/tracks' || path === '/recently-played/tracks') {
       if (!readOnly) return json(res, 501, {error: '当前曲库不支持该功能', code: 'unsupported'});
       try {
-        const sec = await runSection('history');
+        const sec = await runSection('history', {wantKind: 'tracks'});
         if (sec) {
           const rows = mapTracks(sec.items, {crossdj: crossdjClient(req)});
           return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, sec.total, rows.length)});
@@ -1363,6 +1392,35 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
           return json(res, 200, playlistBody({...meta, trackCount: resFeed.total, readonly: true}, resFeed.items, {fixedNumeric: Number(refNum) || undefined, crossdj: isCrossDj}));
         } catch (error) { return sendFailure(res, error); }
       }
+      const demoIdx = lookupRawId(refNum, 'playlist') === undefined ? DJAY_DEMO_PLAYLIST_IDS.indexOf(String(refNum)) : -1;
+      if (demoIdx >= 0 && feedEngine) {
+        try {
+          let sec = await runSection('featured', {wantKind: 'collections', limit: 10, offset: 0});
+          if (!sec || !sec.items?.length) {
+            const curated = typeof services.curatedIdsOf === 'function' ? services.curatedIdsOf(primary) : (provider.curatedPlaylistIds || []);
+            if (curated.length) {
+              sec = await feedEngine.readSingleFeed(primary, 'builtin:curated', {client: requestClient(req), slot: 'two', limit: 10, offset: 0, signal: sig});
+            }
+          }
+          const col = sec?.items?.[demoIdx] || null;
+          if (!col) {
+            if (match[2]) return json(res, 200, isCrossDj ? [] : {collection: [], next_href: null});
+            return json(res, 200, playlistBody({id: refNum, title: '精选歌单', trackCount: 0, readonly: true}, [], {fixedNumeric: Number(refNum), crossdj: isCrossDj}));
+          }
+          const hit = feedEngine.resolveRoute(requestClient(req), 'two', 'featured', {primaryProvider: primary});
+          const resFeed = await feedEngine.readVirtualCollectionTracks(col.id, {
+            client: requestClient(req), slot: 'two', primaryProvider: primary,
+            matchProvider: hit?.route?.matchProvider || primary,
+            limit: match[2] ? limit : 500, offset: match[2] ? offset : 0, signal: sig,
+          });
+          if (match[2]) {
+            const rows = mapTracks(resFeed?.items || [], {crossdj: isCrossDj});
+            if (isCrossDj) return json(res, 200, rows);
+            return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, resFeed?.total ?? rows.length, rows.length)});
+          }
+          return json(res, 200, playlistBody({...col, trackCount: resFeed?.total ?? col.trackCount ?? 0, readonly: true}, resFeed?.items || [], {fixedNumeric: Number(refNum), crossdj: isCrossDj}));
+        } catch (error) { return sendFailure(res, error); }
+      }
       const raw = scopedPl.rawId;
       try {
         if (match[2]) {
@@ -1394,12 +1452,13 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       try {
         const uid = gw.accountUid();
         if (!uid) throw Object.assign(new Error('未登录'), {status: 401, code: 'login_required'});
-        const extraSec = offset === 0 ? await runSection('playlists_extra', {limit: 50, offset: 0}) : null;
+        const isCrossDj = crossdjClient(req);
+        const extraSec = offset === 0 ? await runSection('playlists_extra', {wantKind: 'collections', limit: 50, offset: 0}) : null;
         const extraRows = extraSec?.kind === 'collections'
-          ? extraSec.items.map((col) => projectVirtualCollection(col, {crossdj: crossdjClient(req)}))
+          ? extraSec.items.map((col) => projectVirtualCollection(col, {crossdj: isCrossDj}))
           : [];
         const page = await gw.cachedUserPlaylists(uid, limit, offset, requestSignal(req, res), {withAccount: true, reverse: seratoClient(req), client: requestClient(req)});
-        const rows = [...extraRows, ...page.items.map((row) => playlistBody(row))];
+        const rows = [...extraRows, ...page.items.map((row) => playlistBody(row, undefined, {crossdj: isCrossDj}))];
         const baseTotal = pageTotal(page);
         const total = Number.isFinite(baseTotal) ? baseTotal + (offset === 0 ? extraRows.length : 0) : baseTotal;
         return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, total, page.items.length)});
@@ -1408,7 +1467,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     if (path === '/me/likes/tracks' || /^\/users\/([^/]+)\/likes\/tracks$/.test(path)) {
       if (!readOnly) return json(res, 501, {error: '当前曲库不支持该功能', code: 'unsupported'});
       try {
-        const sec = await runSection('liked');
+        const sec = await runSection('liked', {wantKind: 'tracks'});
         if (sec) {
           const rows = mapTracks(sec.items, {crossdj: crossdjClient(req)});
           return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, sec.total, rows.length)});
@@ -1423,10 +1482,11 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     }
     if (path === '/me/stream') {
       if (!readOnly) return json(res, 501, {error: '当前曲库不支持该功能', code: 'unsupported'});
+      const wrapStreamTrack = (item) => ({...item, type: 'track', origin: item, track: item, item});
       try {
-        const sec = await runSection('stream');
+        const sec = await runSection('stream', {wantKind: 'tracks'});
         if (sec) {
-          const rows = mapTracks(sec.items, {crossdj: crossdjClient(req)}).map((item) => ({type: 'track', item}));
+          const rows = mapTracks(sec.items, {crossdj: crossdjClient(req)}).map(wrapStreamTrack);
           return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, sec.total, rows.length)});
         }
         const uid = gw.accountUid();
@@ -1435,14 +1495,14 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
         if (typeof catalog.likedTracks === 'function') {
           page = await gw.cachedLikedWindow(uid, limit, offset, requestSignal(req, res));
         }
-        const rows = mapTracks(page.items, {crossdj: crossdjClient(req)}).map((item) => ({type: 'track', item}));
+        const rows = mapTracks(page.items, {crossdj: crossdjClient(req)}).map(wrapStreamTrack);
         return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, pageTotal(page), page.items.length)});
       } catch (error) { return sendFailure(res, error); }
     }
     if (path === '/me/likes/playlists' || path === '/users/me/likes/playlists' || path === '/me/albums') {
       if (!readOnly) return json(res, 501, {error: '当前曲库不支持该功能', code: 'unsupported'});
       try {
-        const sec = await runSection('albums');
+        const sec = await runSection('albums', {wantKind: 'collections'});
         if (sec && sec.kind === 'collections') {
           const rows = sec.items.map((col) => projectVirtualCollection(col, {isAlbum: true, crossdj: crossdjClient(req)}));
           return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, sec.total, rows.length)});
@@ -1466,7 +1526,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
             return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, resFeed?.total ?? rows.length, rows.length)});
           }
         }
-        const sec = await runSection('uploads');
+        const sec = await runSection('uploads', {wantKind: 'tracks'});
         if (sec) {
           const rows = mapTracks(sec.items, {crossdj: crossdjClient(req)});
           return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, sec.total, rows.length)});
@@ -1493,7 +1553,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       if (!uid) return json(res, 401, {error: '请先登录当前曲库', code: 'login_required'});
       try {
         const page = await gw.cachedUserPlaylists(uid, limit, offset, requestSignal(req, res), {withAccount: true, reverse: seratoClient(req), client: requestClient(req)});
-        const rows = page.items.map((row) => playlistBody(row));
+        const rows = page.items.map((row) => playlistBody(row, undefined, {crossdj: crossdjClient(req)}));
         return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, pageTotal(page), rows.length)});
       } catch (error) { return sendFailure(res, error); }
     }
@@ -1501,17 +1561,65 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     if (path === '/trending' || path.startsWith('/trending/') || path === '/charts' || path === '/catalog/charts') {
       const chartId = typeof services.chartIdOf === 'function' ? services.chartIdOf(primary) : (provider.chartPlaylistId || null);
       const isCrossDj = crossdjClient(req);
-      const trendingExtra = path === '/trending' && isCrossDj ? {categories: {music: ['Trending']}} : {};
+      const sig = requestSignal(req, res);
       try {
-        const sec = await runSection('trending');
+        const sec = await runSection('trending', path === '/trending' ? {limit: 50, offset: 0} : undefined);
         if (sec) {
+          if (sec.kind === 'collections' && sec.items.length) {
+            const catNames = sec.items.map((c) => c.title || c.rawId || 'Trending');
+            const rawGenre = String(q.get('genre') || '').replace(/^soundcloud:genre:/i, '').trim().toLowerCase();
+            const picked = (rawGenre && sec.items.find((c) => String(c.title || '').trim().toLowerCase() === rawGenre || String(c.rawId || '').toLowerCase() === rawGenre))
+              || sec.items[0];
+            if (path === '/trending' && !isCrossDj && djayClient(req)) {
+              return json(res, 200, {categories: {music: catNames}, collection: [], next_href: null});
+            }
+            const hit = feedEngine?.resolveRoute(requestClient(req), 'two', 'trending', {primaryProvider: primary});
+            const drilled = await feedEngine.readVirtualCollectionTracks(picked.id, {
+              client: requestClient(req), slot: 'two', primaryProvider: primary,
+              matchProvider: hit?.route?.matchProvider || primary, limit, offset, signal: sig,
+            });
+            const rows = mapTracks(drilled?.items || [], {crossdj: isCrossDj});
+            const extra = path === '/trending' ? {categories: {music: catNames}} : {};
+            return json(res, 200, {...extra, collection: rows, next_href: nextHref(url, limit, offset, drilled?.total ?? rows.length, rows.length)});
+          }
           const rows = mapTracks(sec.items, {crossdj: isCrossDj});
-          return json(res, 200, {...trendingExtra, collection: rows, next_href: nextHref(url, limit, offset, sec.total, rows.length)});
+          const extra = path === '/trending' ? {categories: {music: ['Trending']}} : {};
+          return json(res, 200, {...extra, collection: rows, next_href: nextHref(url, limit, offset, sec.total, rows.length)});
         }
-        if (!chartId) return json(res, 200, {...trendingExtra, collection: [], next_href: null});
+        const extra = path === '/trending' ? {categories: {music: ['Trending']}} : {};
+        if (!chartId) return json(res, 200, {...extra, collection: [], next_href: null});
         const page = await gw.runWithAccount(() => catalog.playlistTracks(chartId, {limit, offset}));
-        return json(res, 200, {...trendingExtra, collection: mapTracks(page.items, {crossdj: isCrossDj}), next_href: nextHref(url, limit, offset, pageTotal(page), page.items.length)});
-      } catch { return json(res, 200, {...trendingExtra, collection: [], next_href: null}); }
+        return json(res, 200, {...extra, collection: mapTracks(page.items, {crossdj: isCrossDj}), next_href: nextHref(url, limit, offset, pageTotal(page), page.items.length)});
+      } catch {
+        const extra = path === '/trending' ? {categories: {music: ['Trending']}} : {};
+        return json(res, 200, {...extra, collection: [], next_href: null});
+      }
+    }
+
+    const relatedMatch = /^\/tracks\/([^/]+)\/related$/.exec(path);
+    if (relatedMatch) {
+      if (!readOnly) return json(res, 501, {error: '当前曲库不支持该功能', code: 'unsupported'});
+      try {
+        let seedTrack = null;
+        try {
+          const scoped = resolveScoped(parseRef(relatedMatch[1]).id, 'track');
+          const t = targetForProvider(scoped.provider);
+          const rawTrack = await t.gw.runWithAccount(() => t.provider.getTrack(scoped.rawId));
+          if (rawTrack) seedTrack = {...rawTrack, id: String(scoped.rawId), rawId: String(scoped.rawId), provider: scoped.provider};
+        } catch {}
+        const sec = await runSection('radio', {seedTrack, wantKind: 'tracks'});
+        if (sec) {
+          const rows = mapTracks(sec.items, {crossdj: crossdjClient(req)});
+          return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, sec.total, rows.length)});
+        }
+        const chartId = typeof services.chartIdOf === 'function' ? services.chartIdOf(primary) : (provider.chartPlaylistId || null);
+        if (!chartId) return json(res, 200, {collection: [], next_href: null});
+        const page = await gw.runWithAccount(() => catalog.playlistTracks(chartId, {limit, offset}));
+        const rows = mapTracks(page.items, {crossdj: crossdjClient(req)});
+        return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, pageTotal(page), page.items.length)});
+      } catch {
+        return json(res, 200, {collection: [], next_href: null});
+      }
     }
 
     match = /^\/tracks\/([^/]+?)(?:\.json)?((?:\/p\/[^/]+)?\/stream(?:\.mp3)?)?$/.exec(path);

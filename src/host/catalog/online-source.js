@@ -313,7 +313,8 @@ function createOnlineSource(options = {}) {
             });
           }
         } else if (typeof ctx.provider?.listFeeds === 'function') {
-          const declared = (await feedEngine.listFeedsForProvider(ctx.providerName, {signal})).filter((f) => !f.builtin && f.kind === 'tracks');
+          const declared = (await feedEngine.listFeedsForProvider(ctx.providerName, {signal}))
+            .filter((f) => !f.builtin && f.kind === 'tracks' && !f.requiresSeed);
           for (const f of declared) {
             const vid = feedEngine.encodeVirtualId(ctx.providerName, f.id);
             feedFolders.push({

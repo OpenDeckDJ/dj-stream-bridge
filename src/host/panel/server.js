@@ -14,7 +14,7 @@ const {createSectionRoutesStore, normalizeRoute} = require('../section-routes');
 const {createClientPathsStore} = require('../system/client-paths');
 const {recordDiagnostic, readDiagnostics} = require('../diagnostics');
 const {writeDesktopLog} = require('./desktop-log');
-const {version: APP_VERSION = '1.2.0'} = require('../../../package.json');
+const {version: APP_VERSION = '1.2.1'} = require('../../../package.json');
 
 const BODY_LIMIT = 64 * 1024;
 const PLUGIN_UPLOAD_LIMIT = 2 * 1024 * 1024;
@@ -1032,6 +1032,7 @@ function createPanelServer(options = {}) {
         routes: snap.routes,
         providers,
         feeds,
+        defaults: feedEngine?.listAllDefaults?.() || {},
         targets: targets.filter((t) => t.slots.length > 0),
         matchStats: feedMatcher?.stats?.() || {matched: 0, unmatched: 0, pairs: []},
       });

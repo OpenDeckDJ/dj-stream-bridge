@@ -360,4 +360,109 @@ test('TIDAL 网关支持 Rising 元数据预匹配无损播放、本地音频、
   assert.equal(vdjStreamUrl.status, 200);
   const vdjAudio = Buffer.from(await (await fetch(vdjStreamUrl.body.url)).arrayBuffer());
   assert.deepEqual(vdjAudio, mp3Local);
+
+  // 5) 验证 TIDAL /v1/featured 返回 ARCTidalGrouping 数组 + 跨插件 /v1/tracks/:id 详情直查 + 跨插件写入 403 保护
+  const tdFeatRoot = await reqJson(base + '/v1/featured');
+  assert.equal(tdFeatRoot.status, 200);
+  assert.equal(Array.isArray(tdFeatRoot.body), true);
+  assert.equal(tdFeatRoot.body[0].hasPlaylists, true);
+  assert.equal(tdFeatRoot.body[0].path, 'recommended');
+
+  const foreignTrackDetail = await reqJson(base + '/v1/tracks/' + encodeURIComponent(localTid));
+  assert.equal(foreignTrackDetail.status, 200);
+  assert.equal(foreignTrackDetail.body.title, 'Warehouse Tool');
+
+  const foreignFavWrite = await reqJson(base + '/v1/users/1/favorites/tracks', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({trackIds: [localTid]}),
+  });
+  assert.equal(foreignFavWrite.status, 403);
+  assert.equal(foreignFavWrite.body.code, 'cross_provider_write_unsupported');
+});
+
+test('零配置 defaultSections 自动点亮 djay SoundCloud Demo 精选歌单、Stream origin 解包、Trending 多榜单分类与 Related 电台', async (t) => {
+  const {dir, defer} = createTempScope(t);
+  const trk1 = {provider: 'auto', id: '101', title: 'Auto Daily', artists: [{id: '1', name: 'DJ Auto'}], album: {id: '1', title: 'A'}, durationMs: 180000, availability: 'full'};
+  const trk2 = {provider: 'auto', id: '202', title: 'Chart Club', artists: [{id: '2', name: 'DJ Top'}], album: {id: '2', title: 'B'}, durationMs: 210000, availability: 'full'};
+  const trk3 = {provider: 'auto', id: '303', title: 'Related Gem', artists: [{id: '3', name: 'DJ Sim'}], album: {id: '3', title: 'C'}, durationMs: 200000, availability: 'full'};
+  let seenChildId = null;
+  let seenSeedId = null;
+
+  const providers = {
+    auto: {
+      authKind: 'none',
+      defaultSections: {
+        two: {stream: 'daily', trending: 'charts', featured: 'charts', radio: 'simi'},
+      },
+      getTrack: async (id) => (String(id) === '101' ? trk1 : trk2),
+      listFeeds: async () => [
+        {id: 'daily', title: '每日推荐', kind: 'tracks', auth: 'none'},
+        {id: 'charts', title: '多榜单合集', kind: 'collections', auth: 'none'},
+        {id: 'simi', title: '相似推荐', kind: 'tracks', auth: 'none', requiresSeed: true},
+      ],
+      readFeed: async (feedId, {childId, seedTrack}) => {
+        if (feedId === 'daily') return {items: [trk1], total: 1};
+        if (feedId === 'charts') {
+          if (childId) {
+            seenChildId = childId;
+            return {items: [trk2], total: 1};
+          }
+          return {
+            items: [
+              {id: 'hot-chart', title: '热歌榜', trackCount: 1},
+              {id: 'edm-chart', title: '电音榜', trackCount: 1},
+            ],
+            total: 2,
+          };
+        }
+        if (feedId === 'simi') {
+          seenSeedId = seedTrack?.rawId;
+          return {items: [trk3], total: 1};
+        }
+        return {items: [], total: 0};
+      },
+      searchTracks: async () => ({items: [trk1], total: 1}),
+      resolvePlayback: async () => ({url: 'http://127.0.0.1:1/x.mp3'}),
+    },
+  };
+
+  const services = createServices('generic', {stateDir: path.join(dir, 'state'), providers});
+  defer(() => services.close());
+  const handler = createSoundCloudGateway({services, providerName: 'auto', audioDir: path.join(dir, 'audio')});
+  const server = http.createServer((req, res) => {
+    req._bridgeClient = 'djay';
+    return handler(req, res);
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  defer(() => new Promise((r) => { server.close(r); server.closeAllConnections?.(); }));
+  const base = 'http://127.0.0.1:' + server.address().port;
+
+  // 1) /me/stream 同时携带 origin / track / item 及顶层 ARCSoundCloudTrack 字段
+  const st = await reqJson(base + '/me/stream');
+  assert.equal(st.status, 200);
+  assert.equal(st.body.collection[0].origin.title, 'Auto Daily');
+  assert.equal(st.body.collection[0].title, 'Auto Daily');
+
+  // 2) djay 硬编码 Demo 歌单 ID 961512502 / 961442758 自动映射到 featured 的第 1、2 个合集并支持 childId 钻取
+  const demoMeta = await reqJson(base + '/playlists/961442758');
+  assert.equal(demoMeta.status, 200);
+  assert.equal(demoMeta.body.title, '电音榜');
+  assert.equal(seenChildId, 'edm-chart');
+  const demoTracks = await reqJson(base + '/playlists/961442758/tracks');
+  assert.equal(demoTracks.status, 200);
+  assert.equal(demoTracks.body.collection[0].title, 'Chart Club');
+
+  // 3) /trending 给 djay 返回 categories.music，/trending/music?genre=... 按分类名钻取
+  const trCat = await reqJson(base + '/trending');
+  assert.deepEqual(trCat.body.categories.music, ['热歌榜', '电音榜']);
+  const trMusic = await reqJson(base + '/trending/music?genre=' + encodeURIComponent('soundcloud:genre:电音榜'));
+  assert.equal(trMusic.body.collection[0].title, 'Chart Club');
+
+  // 4) /tracks/:id/related 自动触发 radio Feed 并传入 seedTrack.rawId
+  const seedClientNum = st.body.collection[0].origin.id;
+  const rel = await reqJson(base + '/tracks/' + seedClientNum + '/related');
+  assert.equal(rel.status, 200);
+  assert.equal(seenSeedId, '101');
+  assert.equal(rel.body.collection[0].title, 'Related Gem');
 });
