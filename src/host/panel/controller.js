@@ -3,7 +3,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const {randomUUID} = require('node:crypto');
-const {execFile, spawn} = require('node:child_process');
+const childProcess = require('node:child_process');
+const os = require('node:os');
 const {discoverEntryModules} = require('../entries');
 const {startPluginHost} = require('../index');
 const {installedPlugins, loadPlugin, buildRegistry, resolvePluginFile, installPluginBuffer} = require('../plugins');
@@ -15,7 +16,7 @@ const {createPlaylistOrderStore} = require('../catalog/playlist-order');
 const {createStandalonePluginsStore} = require('../standalone-plugins');
 const {collectPlaylistSnapshot} = require('../catalog/cache');
 const {createRecoveryEngine} = require('../system/recovery');
-const {createPlatformIntegration} = require('../system/integration');
+const {createPlatformIntegration, winSystemPath} = require('../system/integration');
 const {createClientPathsStore} = require('../system/client-paths');
 const {createMacHelperClient} = require('../system/macos-helper');
 const {createPanelServer} = require('./server');
@@ -130,9 +131,14 @@ function flags(argv) {
 }
 
 function openPanel(url) {
-  const cmd = process.platform === 'darwin' ? '/usr/bin/open' : process.platform === 'win32' ? 'rundll32' : 'xdg-open';
-  const args = process.platform === 'win32' ? ['url.dll,FileProtocolHandler', url] : [url];
-  execFile(cmd, args, {windowsHide: true}, () => {}).on('error', () => {});
+  const platform = os.platform();
+  const cmd = platform === 'win32' ? winSystemPath('rundll32.exe')
+    : platform === 'darwin' ? '/usr/bin/open' : 'xdg-open';
+  const args = platform === 'win32' ? ['url.dll,FileProtocolHandler', url] : [url];
+  childProcess.execFile(cmd, args, {windowsHide: true}, (error) => {
+    // 原始错误包含一次性面板链接，只记录错误码。
+    if (error) console.error('打开控制面板失败（' + error.code + '），请检查默认浏览器后从串流桥菜单重试。');
+  });
 }
 
 function openFolder(dir) {
@@ -141,13 +147,13 @@ function openFolder(dir) {
     const winDir = path.win32.resolve(dir);
     const explorer = path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'explorer.exe');
     const cmd = fs.existsSync(explorer) ? explorer : 'explorer.exe';
-    const child = spawn(cmd, [winDir], {detached: true, stdio: 'ignore', windowsHide: false});
+    const child = childProcess.spawn(cmd, [winDir], {detached: true, stdio: 'ignore', windowsHide: false});
     child.on('error', () => {});
     child.unref();
     return;
   }
   const cmd = process.platform === 'darwin' ? '/usr/bin/open' : 'xdg-open';
-  const child = spawn(cmd, [dir], {detached: true, stdio: 'ignore'});
+  const child = childProcess.spawn(cmd, [dir], {detached: true, stdio: 'ignore'});
   child.on('error', () => {});
   child.unref();
 }
@@ -793,4 +799,4 @@ async function runMaintenance(argv) {
   return panel;
 }
 
-module.exports = {start, runMaintenance, resolveSharedDir, autoBindInstalledPlugin, auxSlotFor};
+module.exports = {start, runMaintenance, openPanel, resolveSharedDir, autoBindInstalledPlugin, auxSlotFor};

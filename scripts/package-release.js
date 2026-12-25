@@ -325,6 +325,8 @@ function writeWinEmergencyRestore(dest) {
   // Pure Batch + PowerShell (no UTF-8 BOM so cmd.exe parses @echo off cleanly; zero Node/exe dependency!)
   const lines = [
     '@echo off',
+    'setlocal',
+    'set "PATH=%SystemRoot%\\System32;%SystemRoot%\\System32\\WindowsPowerShell\\v1.0;%PATH%"',
     'chcp 65001 >nul',
     'title DJ Streaming Bridge - 紧急还原系统网络',
     'net session >nul 2>nul',

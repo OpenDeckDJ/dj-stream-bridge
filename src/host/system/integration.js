@@ -20,7 +20,10 @@ const PROXY_PORT = 7890;
 const NO_DOMAINS = {status: 'skipped', code: 'NO_DOMAINS', message: '未配置需要接管的域名'};
 const DISPLAY_NAMES = {djay: 'djay Pro', serato: 'Serato DJ', rekordbox: 'Rekordbox', virtualdj: 'VirtualDJ', traktor: 'Traktor Pro'};
 
-const winPs = () => path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+const winSystemPath = (...parts) => path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', ...parts);
+const winPs = () => winSystemPath('WindowsPowerShell', 'v1.0', 'powershell.exe');
+const winCertutil = winSystemPath('certutil.exe');
+const winIpconfig = winSystemPath('ipconfig.exe');
 const pluginFileName = () => (process.platform === 'win32' ? 'DJMusicBridge.dll' : 'DJMusicBridge.bundle');
 
 function expandWinEnvVars(raw, env = process.env) {
@@ -309,7 +312,7 @@ async function replaceWindowsFile(staged, target) {
     '$dir=[IO.Path]::GetDirectoryName($t); if($dir -and -not (Test-Path -LiteralPath $dir)){[IO.Directory]::CreateDirectory($dir)|Out-Null}',
     '$it=Get-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue; if($it -and $it.IsReadOnly){$it.IsReadOnly=$false}',
     '[IO.File]::WriteAllBytes($t,[IO.File]::ReadAllBytes($s))',
-    'ipconfig /flushdns | Out-Null',
+    '& "$env:SystemRoot\\System32\\ipconfig.exe" /flushdns | Out-Null',
   ].join('; ');
   await runWinElevatedPowerShell(writeCmd, 180000);
 }
@@ -366,7 +369,7 @@ async function applyWindowsHosts(hostsFile, markerFile, domains, {includeIpv6} =
   try {
     await fsp.writeFile(staged, next, {mode: 0o644});
     await replaceWindowsFile(staged, target);
-    await execFileAsync('ipconfig', ['/flushdns'], {windowsHide: true, timeout: 5000}).catch(() => {});
+    await execFileAsync(winIpconfig, ['/flushdns'], {windowsHide: true, timeout: 5000}).catch(() => {});
     return session;
   } catch (e) {
     await fsp.rm(markerFile, {force: true}).catch(() => {});
@@ -593,8 +596,8 @@ function createPlatformIntegration({stateDir, rootDir, sharedDir, installDir = p
     if (process.platform === 'win32') {
       const hasCrl = fs.existsSync(paths.caCrl);
       try {
-        await execFileAsync('certutil', ['-addstore', 'Root', certPath], {windowsHide: true, timeout: 180000});
-        if (hasCrl) await execFileAsync('certutil', ['-addstore', 'CA', paths.caCrl], {windowsHide: true, timeout: 60000}).catch(() => {});
+        await execFileAsync(winCertutil, ['-addstore', 'Root', certPath], {windowsHide: true, timeout: 180000});
+        if (hasCrl) await execFileAsync(winCertutil, ['-addstore', 'CA', paths.caCrl], {windowsHide: true, timeout: 60000}).catch(() => {});
         return;
       } catch {}
       const escapedCert = certPath.replace(/'/g, "''");
@@ -602,9 +605,9 @@ function createPlatformIntegration({stateDir, rootDir, sharedDir, installDir = p
       const psCmd = [
         "$ErrorActionPreference='Stop'",
         `$c='${escapedCert}'`,
-        '& certutil.exe -addstore Root $c | Out-Null',
+        '& "$env:SystemRoot\\System32\\certutil.exe" -addstore Root $c | Out-Null',
         'if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }',
-        ...(hasCrl ? ["$ErrorActionPreference='SilentlyContinue'", `$crl='${escapedCrl}'; if (Test-Path -LiteralPath $crl) { & certutil.exe -addstore CA $crl | Out-Null }`, 'exit 0'] : []),
+        ...(hasCrl ? ["$ErrorActionPreference='SilentlyContinue'", `$crl='${escapedCrl}'; if (Test-Path -LiteralPath $crl) { & "$env:SystemRoot\\System32\\certutil.exe" -addstore CA $crl | Out-Null }`, 'exit 0'] : []),
       ].join('; ');
       try {
         return await runWinElevatedPowerShell(psCmd, 180000);
@@ -642,24 +645,24 @@ function createPlatformIntegration({stateDir, rootDir, sharedDir, installDir = p
       const crlSha1 = fs.existsSync(paths.caCrl)
         ? crypto.createHash('sha1').update(fs.readFileSync(paths.caCrl)).digest('hex').toUpperCase()
         : null;
-      await execFileAsync('certutil', ['-user', '-delstore', 'Root', sha1], {windowsHide: true, timeout: 60000}).catch(() => {});
-      if (crlSha1) await execFileAsync('certutil', ['-user', '-delstore', 'CA', crlSha1], {windowsHide: true, timeout: 60000}).catch(() => {});
+      await execFileAsync(winCertutil, ['-user', '-delstore', 'Root', sha1], {windowsHide: true, timeout: 60000}).catch(() => {});
+      if (crlSha1) await execFileAsync(winCertutil, ['-user', '-delstore', 'CA', crlSha1], {windowsHide: true, timeout: 60000}).catch(() => {});
       const checkCmd = "$ErrorActionPreference='SilentlyContinue'; $tp=$env:DJ_CA_TP; "
         + "if(@(Get-ChildItem Cert:\\LocalMachine\\Root | Where-Object { $_.Thumbprint -eq $tp }).Count -gt 0){'YES'}else{'NO'}";
       const hasMachine = await execFileAsync(winPs(), ['-NoProfile', '-NonInteractive', '-Command', checkCmd],
         {env: {...process.env, DJ_CA_TP: sha1}, windowsHide: true, timeout: 8000}).then((r) => String(r.stdout || '').trim() === 'YES', () => true);
       if (!hasMachine) return;
       try {
-        await execFileAsync('certutil', ['-delstore', 'Root', sha1], {windowsHide: true, timeout: 60000});
-        if (crlSha1) await execFileAsync('certutil', ['-delstore', 'CA', crlSha1], {windowsHide: true, timeout: 60000}).catch(() => {});
+        await execFileAsync(winCertutil, ['-delstore', 'Root', sha1], {windowsHide: true, timeout: 60000});
+        if (crlSha1) await execFileAsync(winCertutil, ['-delstore', 'CA', crlSha1], {windowsHide: true, timeout: 60000}).catch(() => {});
         return;
       } catch {}
       const psCmd = [
         "$ErrorActionPreference='Stop'",
         `$tp='${sha1}'`,
-        '& certutil.exe -delstore Root $tp | Out-Null',
+        '& "$env:SystemRoot\\System32\\certutil.exe" -delstore Root $tp | Out-Null',
         'if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }',
-        ...(crlSha1 ? ["$ErrorActionPreference='SilentlyContinue'", `& certutil.exe -delstore CA '${crlSha1}' | Out-Null`, 'exit 0'] : []),
+        ...(crlSha1 ? ["$ErrorActionPreference='SilentlyContinue'", `& "$env:SystemRoot\\System32\\certutil.exe" -delstore CA '${crlSha1}' | Out-Null`, 'exit 0'] : []),
       ].join('; ');
       await runWinElevatedPowerShell(psCmd, 180000);
     }
@@ -722,7 +725,7 @@ function createPlatformIntegration({stateDir, rootDir, sharedDir, installDir = p
           } finally { fs.rmSync(dir, {recursive: true, force: true}); }
         }
         await fsp.rm(paths.hostsMarker, {force: true});
-        await execFileAsync('ipconfig', ['/flushdns'], {windowsHide: true, timeout: 5000}).catch(() => {});
+        await execFileAsync(winIpconfig, ['/flushdns'], {windowsHide: true, timeout: 5000}).catch(() => {});
         return;
       }
       require(paths.hostsRollback).rollback(paths.hostsFile, paths.hostsMarker);
@@ -909,7 +912,7 @@ function createPlatformIntegration({stateDir, rootDir, sharedDir, installDir = p
     if (!fs.existsSync(paths.caCrl)) return false;
     try {
       const crlSha1 = crypto.createHash('sha1').update(fs.readFileSync(paths.caCrl)).digest('hex').toLowerCase();
-      const {stdout} = await execFileAsync('certutil', ['-store', 'CA'], {windowsHide: true, timeout: 8000});
+      const {stdout} = await execFileAsync(winCertutil, ['-store', 'CA'], {windowsHide: true, timeout: 8000});
       const text = String(stdout || '').toLowerCase();
       return text.includes(crlSha1) || text.includes('dj-music-bridge-local-ca');
     } catch { return false; }
@@ -963,6 +966,7 @@ function createPlatformIntegration({stateDir, rootDir, sharedDir, installDir = p
 
 module.exports = {
   createPlatformIntegration,
+  winSystemPath,
   DEPLOYMENT_VERSION,
   normalizeAppVersion,
   summarizeClientEntries,

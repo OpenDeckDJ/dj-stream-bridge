@@ -20,6 +20,7 @@ const {
   createClientPathsStore,
 } = require('../../src/host/system/client-paths');
 const {resolveVirtualDjPluginDir} = require('../../src/host/system/integration');
+const {openPanel} = require('../../src/host/panel/controller');
 const {createPanelServer} = require('../../src/host/panel/server');
 const {buildDiagnosticZip} = require('../../src/host/panel/desktop-log');
 
@@ -68,6 +69,32 @@ function readZipEntries(buf) {
   }
   return out;
 }
+
+test('Windows 的 Path 缺少 System32 时，控制面板仍从实际系统目录调用浏览器', (t) => {
+  t.mock.method(os, 'platform', () => 'win32');
+  const env = process.env;
+  t.after(() => { process.env = env; });
+  process.env = {SystemRoot: 'D:\\Windows', PATH: 'E:\\DJ Tools'};
+  const launch = t.mock.method(require('node:child_process'), 'execFile', () => {});
+  const url = 'http://127.0.0.1:54321/?token=panel-test';
+  openPanel(url);
+  const [exe, args, options] = launch.mock.calls[0].arguments;
+  assert.equal(exe, 'D:\\Windows\\System32\\rundll32.exe');
+  assert.deepEqual(args, ['url.dll,FileProtocolHandler', url]);
+  assert.deepEqual(options, {windowsHide: true});
+  assert.equal(process.env.PATH, 'E:\\DJ Tools');
+});
+
+test('浏览器打开失败时记录错误码并隐去一次性面板链接', (t) => {
+  const log = t.mock.method(console, 'error', () => {});
+  t.mock.method(require('node:child_process'), 'execFile', (exe, args, options, done) => {
+    done(Object.assign(new Error('spawn ' + args.join(' ')), {code: 'ENOENT'}));
+  });
+  openPanel('http://127.0.0.1:54321/?token=panel-test');
+  const message = log.mock.calls[0].arguments.join(' ');
+  assert.match(message, /ENOENT/);
+  assert.doesNotMatch(message, /127\.0\.0\.1|panel-test/);
+});
 
 test('collectWindowsRegistryCandidates 支持 Virtual DJ 空格名称、virtualdj8.exe 并过滤安装器路径', () => {
   const records = [
