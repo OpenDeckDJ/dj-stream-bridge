@@ -128,7 +128,7 @@ test('安装清单可独立读取', {skip: !supported}, async () => {
   const entries = JSON.parse(stdout);
   assert.ok(Array.isArray(entries));
   for (const {profile, file} of entries) {
-    assert.ok(['djay', 'serato', 'rekordbox', 'virtualdj'].includes(profile));
+    assert.ok(['djay', 'serato', 'rekordbox', 'virtualdj', 'crossdj'].includes(profile));
     assert.ok(path.isAbsolute(file));
     assert.ok((await fs.stat(file)).isFile());
   }

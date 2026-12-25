@@ -13,7 +13,7 @@ const {createPlaylistOrderStore} = require('../catalog/playlist-order');
 const {createClientPathsStore} = require('../system/client-paths');
 const {recordDiagnostic, readDiagnostics} = require('../diagnostics');
 const {writeDesktopLog} = require('./desktop-log');
-const {version: APP_VERSION = '1.0.7'} = require('../../../package.json');
+const {version: APP_VERSION = '1.0.8'} = require('../../../package.json');
 
 const BODY_LIMIT = 64 * 1024;
 const PLUGIN_UPLOAD_LIMIT = 2 * 1024 * 1024;
@@ -512,8 +512,9 @@ function createPanelServer(options = {}) {
           status: s.status ?? slotStatus(entry.client, s),
         });
       }
-      entry.slots = catalogSlots;
-      for (const slot of ['one', 'two']) if (!entry.slots.some((s) => s.slot === slot)) entry.slots.push({slot, providerId: null});
+      const supportedSlots = registry.slotsForClient?.(entry.client) || ['one', 'two'];
+      entry.slots = catalogSlots.filter((s) => s.providerId || supportedSlots.includes(s.slot));
+      for (const slot of supportedSlots) if (!entry.slots.some((s) => s.slot === slot)) entry.slots.push({slot, providerId: null});
       entry.slots.sort((a, b) => a.slot.localeCompare(b.slot));
       const slotMeta = bindings.slotMeta?.(entry.client) || registry.slotMetaFor(entry.client);
       for (const s of entry.slots) {

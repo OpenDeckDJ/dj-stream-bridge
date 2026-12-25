@@ -8,7 +8,7 @@ const {promisify} = require('node:util');
 const {peerBinary} = require('../../native/routepeer/location');
 
 const execute = promisify(execFile);
-const profiles = new Set(['djay', 'rekordbox', 'serato', 'traktor', 'virtualdj']);
+const profiles = new Set(['djay', 'rekordbox', 'serato', 'traktor', 'virtualdj', 'crossdj']);
 
 function pathKey(file) {
   // Windows can report the 8.3 spelling of a path used to launch a client.

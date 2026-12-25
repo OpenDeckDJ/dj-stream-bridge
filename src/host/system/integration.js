@@ -18,7 +18,7 @@ const DEFAULT_CRL_URL = 'http://127.0.0.1:17650/ca.crl';
 const DEPLOYMENT_VERSION = 2;
 const PROXY_PORT = 7890;
 const NO_DOMAINS = {status: 'skipped', code: 'NO_DOMAINS', message: '未配置需要接管的域名'};
-const DISPLAY_NAMES = {djay: 'djay Pro', serato: 'Serato DJ', rekordbox: 'Rekordbox', virtualdj: 'VirtualDJ', traktor: 'Traktor Pro'};
+const DISPLAY_NAMES = {djay: 'djay Pro', serato: 'Serato DJ', rekordbox: 'Rekordbox', virtualdj: 'VirtualDJ', traktor: 'Traktor Pro', crossdj: 'Cross DJ'};
 
 const winSystemPath = (...parts) => path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', ...parts);
 const winPs = () => winSystemPath('WindowsPowerShell', 'v1.0', 'powershell.exe');

@@ -5,7 +5,7 @@ const path = require('node:path');
 const {execFileSync} = require('node:child_process');
 const {sharedStateDir} = require('../transport');
 
-const CLIENT_PROFILES = ['djay', 'serato', 'rekordbox', 'virtualdj'];
+const CLIENT_PROFILES = ['djay', 'serato', 'rekordbox', 'virtualdj', 'crossdj'];
 const PROFILE_SET = new Set(CLIENT_PROFILES);
 
 const WIN_EXE_CANDIDATES = {
@@ -13,6 +13,7 @@ const WIN_EXE_CANDIDATES = {
   rekordbox: ['rekordbox.exe'],
   serato: ['Serato DJ Pro.exe', 'Serato DJ Lite.exe', 'Serato DJ.exe'],
   djay: ['djayApp.exe', 'djay.exe', 'djay Pro.exe'],
+  crossdj: ['CrossDJ.exe', 'Cross DJ.exe', 'Cross DJ 4.exe'],
 };
 
 const WIN_EXE_PATTERNS = {
@@ -20,6 +21,7 @@ const WIN_EXE_PATTERNS = {
   rekordbox: /^rekordbox\.exe$/i,
   serato: /^serato\s*dj(?:\s*(?:pro|lite))?\.exe$/i,
   djay: /^djay(?:app|\s*pro)?\.exe$/i,
+  crossdj: /^cross\s*dj.*\.exe$/i,
 };
 
 const MAC_APP_PATTERNS = {
@@ -27,6 +29,7 @@ const MAC_APP_PATTERNS = {
   rekordbox: /rekordbox/i,
   serato: /serato\s*dj/i,
   djay: /djay/i,
+  crossdj: /cross\s*dj/i,
 };
 
 function stripPathQuotes(value) {
@@ -119,6 +122,7 @@ function findWinExeInDir(profile, dir, {statSync, readdirSync}) {
     else if (profile === 'serato' && /^serato/i.test(sub)) nestedMatches.push(p.join(dir, sub));
     else if (profile === 'virtualdj' && /^virtual\s*dj/i.test(sub)) nestedMatches.push(p.join(dir, sub));
     else if (profile === 'djay' && /^djay/i.test(sub)) nestedMatches.push(p.join(dir, sub));
+    else if (profile === 'crossdj' && /^(?:cross\s*dj|mixvibes)/i.test(sub)) nestedMatches.push(p.join(dir, sub));
   }
   nestedMatches.sort((a, b) => b.localeCompare(a, undefined, {numeric: true, sensitivity: 'base'}));
   for (const subDir of nestedMatches) {

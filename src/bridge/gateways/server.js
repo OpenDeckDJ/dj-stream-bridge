@@ -19,7 +19,7 @@ const SERATO_HOSTS = /(^|\.)(serato\.com|sera\.to)$/i;
 const TOKEN_EXCHANGE_PATH = /^\/(?:v\d+\/)?(?:oauth2?|auth)\/token\/?$/i;
 const OAUTH_AUTHORIZE_PATH = /\/(?:(?:v\d+\/)?(?:oauth2?\/)?(?:authorize|connect)|signup|login\/tidal\/return)\/?$/i;
 const LOOPBACK_REDIRECT = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(\/|$)/i;
-const KNOWN_APPS = ['rekordbox', 'serato', 'djay', 'virtualdj', 'traktor'];
+const KNOWN_APPS = ['rekordbox', 'serato', 'djay', 'virtualdj', 'traktor', 'crossdj'];
 const LOCAL_HOST = /^(localhost|127\.0\.0\.1|\[::1\])$/i;
 const defaultRegistry = discoverEntryModules();
 
@@ -32,9 +32,11 @@ function clientFromOAuthParams(redirect, clientId) {
   if (/^seratodj(?:pro|lite)?:/i.test(redir)) return 'serato';
   if (/^(?:algoriddim[-a-z0-9]*|djay[-a-z0-9]*):/i.test(redir)) return 'djay';
   if (/^virtualdj:/i.test(redir)) return 'virtualdj';
+  if (/^com\.mixvibes\.crossdj|^https?:\/\/auth\.mixvibes\.com\/soundcloud\b/i.test(redir)) return 'crossdj';
   const cid = String(clientId || '');
   if (cid === '0HFiQe7aBoPqOzTxVedh8TAX2c84Pmmn') return 'serato';
   if (cid === 'deGNU9GBMB2wuCz049XUmLXbG0sc2uvY' || cid === 'nnLgaNMrZEK4o7kR') return 'djay';
+  if (cid === 'hHcbbIzMmJe9TLOnrY8BAi66H2v3YMsN') return 'crossdj';
   return null;
 }
 
@@ -62,6 +64,7 @@ function detectClientFromRequest(req, {allowEmptyUa = true} = {}) {
     const hit = clientFromOAuthParams(q.get('redirect_uri') || q.get('redirect'), q.get('client_id'))
       || extractClientFromToken(q.get('code'))
       || extractClientFromToken(q.get('refresh_token'))
+      || (/applicationID=com\.mixvibes\.CrossDJ|applicationFriendlyName=CrossDJ/i.test(String(q.get('state') || '')) ? 'crossdj' : null)
       || (q.has('client_unique_key') ? 'rekordbox' : null);
     if (hit) return hit;
   } catch {}
@@ -70,6 +73,7 @@ function detectClientFromRequest(req, {allowEmptyUa = true} = {}) {
   if (/djay/i.test(ua)) return 'djay';
   if (/serato/i.test(ua)) return 'serato';
   if (/virtualdj|\bvdj\b/i.test(ua)) return 'virtualdj';
+  if (/cross\s*dj/i.test(ua)) return 'crossdj';
   if (/(^|\.)(rekordbox\.com|pioneerdj\.com)$|^cloud\.kuvo\.com$/i.test(host)) return 'rekordbox';
   if (allowEmptyUa && !ua.trim()) {
     const pathname = String(req.url || '').split('?')[0];
@@ -131,7 +135,8 @@ function parseBindingsFlag(raw) {
 
 function clientFromExecPath(execPath) {
   const lower = String(execPath || '').toLowerCase();
-  return KNOWN_APPS.find((app) => lower.includes(app)) || null;
+  const compact = lower.replace(/\s+/g, '');
+  return KNOWN_APPS.find((app) => lower.includes(app) || compact.includes(app)) || null;
 }
 
 function splitSlotBindings(raw, {defaultTidal, defaultSoundcloud} = {}) {
@@ -340,7 +345,8 @@ function createEntryHandler({
     if (/(^|\.)tidal\.com$/i.test(host) || SOUNDCLOUD_HOSTS.test(host)) {
       const cover = /^\/images\/(n[12]_.+?)(?:\/(?:(\d+)x\d+|origin)\.[a-z0-9]+|\/)?$/i.exec(pathname);
       if (cover) {
-        const size = cover[2] ? Number(cover[2]) : undefined;
+        const scSize = /-t(\d+)x\d+\.[a-z0-9]+$/i.exec(cover[1]);
+        const size = cover[2] ? Number(cover[2]) : (scSize ? Number(scSize[1]) : undefined);
         return proxyCover(res, cover[1], () => { appendLog('[cover-404] ' + pathname); sendJson(res, 404, {error: 'no image'}); }, 0, 0, {method: req.method, size, log: appendLog});
       }
     }

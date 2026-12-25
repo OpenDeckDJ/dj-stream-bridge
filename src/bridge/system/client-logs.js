@@ -127,6 +127,21 @@ function clientLogSources(clientId, {platform = os.platform(), home = os.homedir
       ];
     }
   }
+  if (clientId === 'crossdj') {
+    if (platform === 'darwin') {
+      return [
+        {dir: path.join(home, 'Library', 'Containers', 'com.mixvibes.CrossDJiPhone', 'Data', 'Library', 'Logs'), maxFiles: 3},
+        {dir: path.join(home, 'Library', 'Logs', 'Mixvibes'), maxFiles: 3},
+        {dir: path.join(home, 'Library', 'Logs', 'CrossDJ'), maxFiles: 3},
+      ];
+    }
+    if (platform === 'win32') {
+      return [
+        {dir: path.join(appData, 'Mixvibes', 'Cross DJ', 'Logs'), maxFiles: 3},
+        {dir: path.join(localAppData, 'Mixvibes', 'Cross DJ', 'Logs'), maxFiles: 3},
+      ];
+    }
+  }
   return [];
 }
 

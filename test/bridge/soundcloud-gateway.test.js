@@ -648,3 +648,145 @@ test('rekordbox progressive MP3 剥离 ID3v2/ID3v1 标签并保留原始采样�
   assert.notEqual(out.subarray(out.length - 128, out.length - 125).toString('latin1'), 'TAG');
   assert.equal(inspectMp3(out)?.sampleRate, 48000);
 });
+
+test('Cross DJ SoundCloud 适配：直跳 URL Scheme、Go+ 权益、歌单顶层数组、me/stream、trending、.json 与 http_hq 渐进播放', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-sc-crossdj-'));
+  const audioBytes = mp3(320, 44100);
+  let downloads = 0;
+  let ffmpegInvoked = 0;
+  const audioSrv = http.createServer((_req, res) => {
+    downloads++;
+    res.writeHead(200, {'Content-Type': 'audio/mpeg', 'Content-Length': String(audioBytes.length)});
+    res.end(audioBytes);
+  });
+  await new Promise((r) => audioSrv.listen(0, '127.0.0.1', r));
+  const audioUrl = 'http://127.0.0.1:' + audioSrv.address().port + '/cross.mp3';
+
+  const sampleTrack = {
+    id: 'cdj-1', title: 'Cross Track',
+    artists: [{id: 'a1', name: 'DJ Cross'}],
+    album: {title: 'Club Pack', cover: 'https://p1.music.126.net/cover.jpg'},
+    durationMs: 210000, bpm: 128, year: 2025,
+  };
+  const provider = {
+    chartPlaylistId: 'chart-1',
+    getTrack: (id) => ({...sampleTrack, id}),
+    getUserPlaylists: () => ({items: [{id: 'pl-1', title: 'Cross Set', trackCount: 1, owned: true}], total: 1}),
+    getPlaylist: (id) => {
+      if (id === '999999') throw Object.assign(new Error('not found'), {code: 'NOT_FOUND', status: 404});
+      return {id, title: 'Cross Set', trackCount: 1, owned: true};
+    },
+    getPlaylistTracks: (id) => {
+      if (id === '999999') throw Object.assign(new Error('not found'), {code: 'NOT_FOUND', status: 404});
+      return {items: [sampleTrack], total: 1};
+    },
+    getLikedTracks: () => ({items: [sampleTrack], total: 1}),
+    searchTracks: () => ({items: [sampleTrack], total: 1}),
+    resolvePlayback: () => ({url: audioUrl, mimeType: 'audio/mpeg', format: 'mp3', bitrate: 320000}),
+  };
+  const services = createServices('crossdj', {stateDir: path.join(dir, 'state'), providers: {amber: provider}});
+  services.accounts.saveProvider('amber', {uid: '88', cookie: 'uin=88'});
+  const handler = createSoundCloudGateway({
+    services,
+    providerName: 'amber',
+    audioDir: path.join(dir, 'audio'),
+    spawnImpl: scriptedSpawn(() => { ffmpegInvoked++; throw new Error('Cross DJ native MP3 should not invoke ffmpeg'); }),
+  });
+  const server = http.createServer((req, res) => {
+    if (req.headers['x-test-client']) req._bridgeClient = req.headers['x-test-client'];
+    return handler(req, res);
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(async () => {
+    await new Promise((r) => { server.close(r); server.closeAllConnections?.(); });
+    await new Promise((r) => { audioSrv.close(r); audioSrv.closeAllConnections?.(); });
+    services.close();
+    fs.rmSync(dir, {recursive: true, force: true});
+  });
+  const base = 'http://127.0.0.1:' + server.address().port;
+  const cdjHeaders = {'x-test-client': 'crossdj', authorization: 'OAuth dj-music-bridge-soundcloud.crossdj'};
+
+  // 1) /authorize with auth.mixvibes.com redirect directly 302s to Cross DJ custom URL scheme even with text/html Accept
+  const state = encodeURIComponent('applicationID=com.mixvibes.CrossDJiPhone&applicationFriendlyName=CrossDJ&serviceName=SoundCloud Go+');
+  const authRes = await fetch(base + '/authorize?client_id=hHcbbIzMmJe9TLOnrY8BAi66H2v3YMsN&redirect_uri=' + encodeURIComponent('https://auth.mixvibes.com/soundcloud/') + '&response_type=code&state=' + state, {
+    redirect: 'manual',
+    headers: {accept: 'text/html', 'x-test-client': 'crossdj'},
+  });
+  assert.equal(authRes.status, 302);
+  assert.equal(authRes.headers.get('location'), 'com.mixvibes.CrossDJiPhone://auth/soundcloud/?code=dj-music-bridge-soundcloud.crossdj&serviceName=SoundCloudGo');
+
+  // 2) /oauth/token exchanges authorization_code for .crossdj token
+  const tokenRes = await req(base + '/oauth/token', {
+    method: 'POST',
+    headers: {'content-type': 'application/x-www-form-urlencoded', 'x-test-client': 'crossdj'},
+    body: 'grant_type=authorization_code&code=dj-music-bridge-soundcloud.crossdj&client_id=hHcbbIzMmJe9TLOnrY8BAi66H2v3YMsN',
+  });
+  assert.equal(tokenRes.status, 200);
+  assert.equal(tokenRes.body.access_token, 'dj-music-bridge-soundcloud.crossdj');
+
+  // 3) /me includes likes_count and /me/features grants content_high_tier
+  const meRes = await req(base + '/me', {headers: cdjHeaders});
+  assert.equal(meRes.status, 200);
+  assert.equal(typeof meRes.body.likes_count, 'number');
+  const featRes = await req(base + '/me/features', {headers: cdjHeaders});
+  assert.equal(featRes.status, 200);
+  assert.equal(featRes.body.features.content_high_tier, true);
+
+  // 4) /users/me/playlists returns collection; /playlists/soundcloud:playlists:<id>/tracks returns top-level array for Cross DJ
+  const plsRes = await req(base + '/users/me/playlists?limit=50&offset=0', {headers: cdjHeaders});
+  assert.equal(plsRes.status, 200);
+  assert.equal(plsRes.body.collection.length, 1);
+  const plNumId = plsRes.body.collection[0].id;
+
+  const tracksArrRes = await req(base + '/playlists/soundcloud:playlists:' + plNumId + '/tracks?limit=50&offset=0', {headers: cdjHeaders});
+  assert.equal(tracksArrRes.status, 200);
+  assert.equal(Array.isArray(tracksArrRes.body), true);
+  assert.equal(tracksArrRes.body.length, 1);
+  assert.equal(tracksArrRes.body[0].title, 'Cross Track');
+  assert.equal(tracksArrRes.body[0].release_year, 2025);
+  const trackNumId = tracksArrRes.body[0].id;
+  assert.equal(tracksArrRes.body[0].stream_url, 'https://api.soundcloud.com/tracks/' + trackNumId + '/stream');
+
+  // Non-Cross DJ client still gets {collection: [...]} and /v2/ stream_url
+  const otherClientRes = await req(base + '/playlists/soundcloud:playlists:' + plNumId + '/tracks?limit=50&offset=0', {headers: {'x-test-client': 'serato'}});
+  assert.equal(otherClientRes.status, 200);
+  assert.equal(Array.isArray(otherClientRes.body.collection), true);
+  assert.equal(otherClientRes.body.collection[0].stream_url, 'https://api.soundcloud.com/v2/tracks/' + trackNumId + '/stream');
+
+  // Missing playlist tracks returns [] for Cross DJ
+  const missingPlRes = await req(base + '/playlists/soundcloud:playlists:999999/tracks', {headers: cdjHeaders});
+  assert.equal(missingPlRes.status, 200);
+  assert.deepEqual(missingPlRes.body, []);
+
+  // 5) /me/stream wraps tracks in {collection: [{item: ...}]}
+  const streamTabRes = await req(base + '/me/stream?limit=25&offset=0', {headers: cdjHeaders});
+  assert.equal(streamTabRes.status, 200);
+  assert.equal(streamTabRes.body.collection[0].item.title, 'Cross Track');
+
+  // 6) /trending provides categories.music and /trending/music returns tracks
+  const trendRes = await req(base + '/trending', {headers: cdjHeaders});
+  assert.equal(trendRes.status, 200);
+  assert.equal(Array.isArray(trendRes.body.categories?.music), true);
+  const trendMusicRes = await req(base + '/trending/music?genres=Trending', {headers: cdjHeaders});
+  assert.equal(trendMusicRes.status, 200);
+  assert.equal(trendMusicRes.body.collection.length, 1);
+
+  // 7) /tracks/<id>.json resolves numeric track ID
+  const detailRes = await req(base + '/tracks/' + trackNumId + '.json', {headers: cdjHeaders});
+  assert.equal(detailRes.status, 200);
+  assert.equal(detailRes.body.id, trackNumId);
+
+  // 8) /play prewarms progressive MP3 and populates both http and http_hq without invoking ffmpeg
+  const playRes = await req(base + '/tracks/soundcloud:tracks:' + trackNumId + '/play', {headers: cdjHeaders});
+  assert.equal(playRes.status, 200);
+  assert.match(playRes.body.media.http_hq, /\/stream\.mp3$/);
+  assert.equal(playRes.body.media.http, playRes.body.media.http_hq);
+  assert.equal(downloads, 1);
+  assert.equal(ffmpegInvoked, 0);
+
+  const streamPath = new URL(playRes.body.media.http_hq).pathname;
+  const rangeRes = await fetch(base + streamPath, {headers: {...cdjHeaders, range: 'bytes=0-127'}});
+  assert.equal(rangeRes.status, 206);
+  assert.deepEqual(Buffer.from(await rangeRes.arrayBuffer()), audioBytes.subarray(0, 128));
+  assert.equal(downloads, 1);
+});

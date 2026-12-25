@@ -20,6 +20,7 @@ const {
   createClientPathsStore,
 } = require('../../src/host/system/client-paths');
 const {resolveVirtualDjPluginDir} = require('../../src/host/system/integration');
+const {createEntryModuleRegistry} = require('../../src/host/entries');
 const {openPanel} = require('../../src/host/panel/controller');
 const {createPanelServer} = require('../../src/host/panel/server');
 const {buildDiagnosticZip} = require('../../src/host/panel/desktop-log');
@@ -394,4 +395,87 @@ test('面板手动路径接口可保存、扫描识别、调用文件选择器�
   assert.equal(delRes.json.data.removed, true);
   assert.deepEqual(delRes.json.data.paths, {});
   assert.deepEqual(delRes.json.data.scan.clients, []);
+});
+
+test('Cross DJ 支持 Windows 发现、手动路径解析与面板仅暴露支持的槽位', async (t) => {
+  const regHits = collectWindowsRegistryCandidates([
+    {name: 'Cross DJ 4', dir: 'C:\\Program Files\\Mixvibes\\Cross DJ 4', icon: 'C:\\Program Files\\Mixvibes\\Cross DJ 4\\Cross DJ 4.exe,0'},
+  ], ['crossdj']);
+  assert.equal(regHits.some(([p, file]) => p === 'crossdj' && file.endsWith('Cross DJ 4.exe')), true);
+
+  const pathHits = collectWindowsPathCandidates([
+    'D:\\Apps\\CrossDJ\\CrossDJ.exe',
+    'D:\\Downloads\\CrossDJ_setup.exe',
+  ], ['crossdj']);
+  assert.deepEqual(pathHits, [['crossdj', 'D:\\Apps\\CrossDJ\\CrossDJ.exe']]);
+
+  const winFiles = new Set(['d:\\mixvibes\\cross dj 4\\cross dj 4.exe']);
+  const winDirs = new Map([
+    ['d:\\mixvibes', [{name: 'Cross DJ 4', isDirectory: () => true}]],
+    ['d:\\mixvibes\\cross dj 4', [{name: 'Cross DJ 4.exe', isDirectory: () => false}]],
+  ]);
+  assert.equal(resolveManualClientExecutable('crossdj', 'D:\\Mixvibes', {
+    platform: 'win32',
+    statSync: (p) => {
+      const k = String(p).toLowerCase();
+      if (winFiles.has(k)) return {isFile: () => true, isDirectory: () => false};
+      if (winDirs.has(k)) return {isFile: () => false, isDirectory: () => true};
+      return undefined;
+    },
+    readdirSync: (p) => winDirs.get(String(p).toLowerCase()) || [],
+    realpathSync: (p) => p,
+  }), 'D:\\Mixvibes\\Cross DJ 4\\Cross DJ 4.exe');
+
+  const dir = tempDir('dj-panel-crossdj-');
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const stateDir = path.join(dir, '.state', 'recovery');
+  const sharedDir = path.join(dir, 'shared');
+  fs.mkdirSync(stateDir, {recursive: true});
+  fs.mkdirSync(sharedDir, {recursive: true});
+
+  const registry = createEntryModuleRegistry([
+    {id: 'one', slot: 'one', domains: () => [], supportsClient: (c) => c !== 'crossdj', slotMeta: () => ({label: '入口一'})},
+    {id: 'two', slot: 'two', domains: () => [], slotMeta: () => ({label: '入口二'})},
+  ]);
+
+  const panel = await createPanelServer({
+    stateDir, rootDir: dir, sharedDir, registry,
+    integration: {
+      async inspect() {
+        return {
+          clients: [{
+            clientId: 'crossdj',
+            installationId: '/Applications/CrossDJ.app/Contents/MacOS/CrossDJ',
+            displayName: 'Cross DJ',
+            version: '5.5.0',
+            installCount: 1,
+            running: false,
+            pluginState: 'not_tested',
+            availableModes: ['managed'],
+          }],
+          ports: {17650: 'listen', 443: 'closed', 3000: 'closed'},
+        };
+      },
+    },
+  });
+  t.after(() => panel.close());
+
+  const opened = await request(panel.port, {path: '/?token=' + encodeURIComponent(panel.token)});
+  const cookie = String(opened.headers['set-cookie']).split(';')[0];
+  const boot = await request(panel.port, {path: '/panel/v1/bootstrap', headers: {cookie}});
+  const headers = {
+    cookie,
+    host: '127.0.0.1:' + panel.port,
+    origin: 'http://127.0.0.1:' + panel.port,
+    'sec-fetch-site': 'same-origin',
+    'x-panel-csrf': boot.json.data.csrfToken,
+    'content-type': 'application/json',
+  };
+  await request(panel.port, {method: 'POST', path: '/panel/v1/discovery/scan', headers, body: '{}'});
+  const bindRes = await request(panel.port, {path: '/panel/v1/bindings', headers: {cookie}});
+  assert.equal(bindRes.status, 200);
+  const crossRow = bindRes.json.data.clients.find((c) => c.client === 'crossdj');
+  assert.ok(crossRow);
+  assert.deepEqual(crossRow.slots.map((s) => s.slot), ['two']);
+  assert.equal(crossRow.slots[0].label, '入口二');
 });

@@ -113,8 +113,20 @@ test('client detection helpers identify Serato, djay, rekordbox, VirtualDJ and p
   assert.equal(detectClientFromRequest({headers: {'user-agent': 'djay Pro/6.0'}, url: '/v1/me'}), 'djay');
   assert.equal(detectClientFromRequest({headers: {host: 'login.tidal.com', 'user-agent': 'Mozilla/5.0 AppleWebKit/605.1.15'}, url: '/authorize?redirect_uri=djay-mac-2://tidal-oauth-callback&client_id=nnLgaNMrZEK4o7kR'}), 'djay');
   assert.equal(detectClientFromRequest({headers: {host: 'login.tidal.com', 'user-agent': 'Mozilla/5.0'}, url: '/authorize?client_id=nnLgaNMrZEK4o7kR'}), 'djay');
+  assert.equal(detectClientFromRequest({headers: {host: 'secure.soundcloud.com', 'user-agent': 'Mozilla/5.0'}, url: '/authorize?client_id=hHcbbIzMmJe9TLOnrY8BAi66H2v3YMsN&redirect_uri=https://auth.mixvibes.com/soundcloud/'}), 'crossdj');
+  assert.equal(detectClientFromRequest({headers: {host: 'secure.soundcloud.com', 'user-agent': 'Mozilla/5.0'}, url: '/authorize?state=applicationID%3Dcom.mixvibes.CrossDJiPhone%26applicationFriendlyName%3DCrossDJ'}), 'crossdj');
+  assert.equal(detectClientFromRequest({headers: {host: 'api-partners.soundcloud.com', authorization: 'OAuth dj-music-bridge-soundcloud.crossdj'}, url: '/users/me/playlists'}), 'crossdj');
   assert.equal(clientFromExecPath('/Applications/Serato DJ Pro.app/Contents/MacOS/Serato DJ Pro'), 'serato');
+  assert.equal(clientFromExecPath('/Applications/CrossDJ.app/Contents/MacOS/CrossDJ'), 'crossdj');
+  assert.equal(clientFromExecPath('C:\\Program Files\\Mixvibes\\Cross DJ 4\\Cross DJ 4.exe'), 'crossdj');
   assert.equal(clientFromExecPath('/usr/bin/helper'), null);
+
+  const {discoverEntryModules} = require('../../src/host/entries');
+  const reg = discoverEntryModules();
+  assert.deepEqual(reg.slotsForClient('crossdj'), ['two']);
+  assert.deepEqual(reg.slotsForClient('djay'), ['one', 'two']);
+  const crossPlan = reg.networkPlan([{client: 'crossdj', slots: {two: 'netease'}}]);
+  assert.deepEqual(crossPlan.interceptDomains, ['api-partners.soundcloud.com', 'api.soundcloud.com', 'secure.soundcloud.com']);
 
   const split = splitSlotBindings('rekordbox=alpha,djay:soundcloud=beta,virtualdj=null,default:soundcloud=null', {
     defaultTidal: 'alpha', defaultSoundcloud: 'beta',

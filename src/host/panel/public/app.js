@@ -18,6 +18,7 @@ const MANUAL_CLIENT_OPTIONS = [
   ['rekordbox', 'Rekordbox'],
   ['serato', 'Serato DJ'],
   ['djay', 'djay Pro'],
+  ['crossdj', 'Cross DJ'],
 ];
 const PL_COLLATOR = new Intl.Collator('zh-Hans-CN', {numeric: true, sensitivity: 'base'});
 const state = {
@@ -570,7 +571,7 @@ function paint(move = false) {
 }
 
 function appMark(client) {
-  const initials = {djay: 'dj', rekordbox: 'rb', serato: 'S', virtualdj: 'V', traktor: 'T'};
+  const initials = {djay: 'dj', rekordbox: 'rb', serato: 'S', virtualdj: 'V', traktor: 'T', crossdj: 'C'};
   return el('span', {class: 'mark ' + client.client, 'aria-hidden': 'true'}, [initials[client.client] || icon('disc')]);
 }
 
@@ -2210,7 +2211,7 @@ function renderPlaylists() {
   const header = el('div', {class: 'page-head page-head-stack'}, [
     el('div', {}, [
       title('歌单排序与置顶'),
-      muted('自定义排序与置顶会直接透传给 djay Pro、Serato DJ、Rekordbox 和 VirtualDJ；调整完在 DJ 软件里刷新歌单即可生效。'),
+      muted('自定义排序与置顶会直接透传给 djay Pro、Serato DJ、Rekordbox、Cross DJ 和 VirtualDJ；调整完在 DJ 软件里刷新歌单即可生效。'),
     ]),
     (pl.provider || state.providers.length) ? actions(
       pl.provider ? button('从流媒体拉取最新歌单', () => loadPlaylistsOrder({provider: pl.provider, refresh: true}), 'btn-tool', 'rescan') : null,
@@ -2275,7 +2276,7 @@ function renderPlaylists() {
     }),
     '给全部歌单名加序号前缀（让所有按名称排序的 DJ 软件都严格按上方顺序排列）',
   ]);
-  const sortHint = muted('说明：Rekordbox 会强制按歌单标题字母排序，置顶与自定义排序会自动为其加前缀使其立即生效；djay Pro 与 VirtualDJ 自动跟随此处顺序；如在 Serato DJ 中发现仍按名称排序，勾选上方选项即可。');
+  const sortHint = muted('说明：Rekordbox 会强制按歌单标题字母排序，置顶与自定义排序会自动为其加前缀使其立即生效；djay Pro、Cross DJ 与 VirtualDJ 自动跟随此处顺序；如在 Serato DJ 中发现仍按名称排序，勾选上方选项即可。');
 
   view.replaceChildren(
     header,
@@ -2433,7 +2434,7 @@ function gatewayOptions() {
         el('strong', {}, ['曲库网关（443）']),
         pill(gwStatusTone, gwStatusText),
       ]),
-      muted('在本机 443 端口把 TIDAL / SoundCloud 入口流量转接到本机曲库，供 Serato DJ、Rekordbox、djay Pro 使用（会临时托管对应域名的 hosts，停止网关或退出串流桥后自动还原）。'),
+      muted('在本机 443 端口把 TIDAL / SoundCloud 入口流量转接到本机曲库，供 Serato DJ、Rekordbox、djay Pro、Cross DJ 使用（会临时托管对应域名的 hosts，停止网关或退出串流桥后自动还原）。'),
     ]),
     helperCard,
     gw.needsGateway ? el('div', {class: 'service-item'}, [

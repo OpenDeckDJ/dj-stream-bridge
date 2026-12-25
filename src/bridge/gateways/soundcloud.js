@@ -120,11 +120,11 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     return applyUnavailablePolicy(track, unavailablePolicy.get(), matchState, {allowHide});
   }
 
-  function mapTracks(items) {
+  function mapTracks(items, trackOpts = {}) {
     const out = [];
     for (const row of Array.isArray(items) ? items : []) {
       const next = applyTrack(row, {allowHide: true});
-      if (next) out.push(trackBody(next));
+      if (next) out.push(trackBody(next, trackOpts));
     }
     return out;
   }
@@ -267,7 +267,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     return resolved ? PARTNER_HOST + '/images/n2_' + Buffer.from(resolved, 'utf8').toString('hex') + '-large.jpg' : null;
   }
 
-  function trackBody(track) {
+  function trackBody(track, {crossdj = false} = {}) {
     const numeric = numericId(String(track.id), 'track');
     const duration = Number(track.durationMs ?? track.duration ?? 0);
     const hls = PARTNER_HOST + '/v2/tracks/' + numeric + '/p/' + encodeURIComponent(primary) + '/hls.m3u8';
@@ -281,10 +281,15 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       duration, full_duration: duration, created_at: '2020-01-01T00:00:00Z', display_date: '2020-01-01T00:00:00Z',
       user: {id: artistId, kind: 'user', urn: 'soundcloud:users:' + artistId, username: artistName, permalink_url: 'https://soundcloud.com/bridge'},
       artists: (Array.isArray(track.artists) ? track.artists : []).map((a) => ({id: a?.id != null ? String(a.id) : null, name: a?.name ? String(a.name) : ''})),
-      ...meta, artwork_url: artworkUrl(track.album?.cover),
+      ...meta, release_year: meta.year,
+      key_signature: typeof track.keySignature === 'string' ? track.keySignature : '',
+      artwork_url: artworkUrl(track.album?.cover),
       waveform_url: PARTNER_HOST + '/v2/tracks/' + numeric + '/waveform',
       genre: track.album?.title || '', tag_list: '', hls_hq: hls, hls_sq: hls,
-      stream_url: 'https://api.soundcloud.com/v2/tracks/' + numeric + '/stream',
+      // Cross DJ 通过匹配 https://api.soundcloud.com/tracks/<id>/stream（无 /v2）来调用 /play 并拿到带 .mp3 后缀的直链。
+      stream_url: crossdj
+        ? 'https://api.soundcloud.com/tracks/' + numeric + '/stream'
+        : 'https://api.soundcloud.com/v2/tracks/' + numeric + '/stream',
       media_href: PARTNER_HOST + '/tracks/' + urn + '/play',
       policy: meta.availability === 'unavailable' ? 'BLOCK' : 'ALLOW', access: meta.availability === 'unavailable' ? 'blocked' : (meta.availability === 'preview' ? 'preview' : 'playable'),
       monetization_model: 'SUB_HIGH_TIER', track_authorization: 'local',
@@ -304,7 +309,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     return best;
   }
 
-  function playlistBody(row, tracks, {fixedNumeric, sharing, omitTracks = false} = {}) {
+  function playlistBody(row, tracks, {fixedNumeric, sharing, omitTracks = false, crossdj = false} = {}) {
     const numeric = fixedNumeric ?? numericId(String(row.id), 'playlist');
     const meUid = String(uidOf());
     const meId = safeInt31User(meUid);
@@ -312,7 +317,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     const isOwned = row.owned === true || (row.owned !== false && !row.favorited && (row.creator?.id == null || String(row.creator.id) === meUid));
     const creatorId = isOwned ? meId : hashId('creator:' + (row.creator?.id || row.creator?.name || 'unknown'));
     const creatorName = row.creator?.name || (isOwned ? (account.nickname || account.nick || account.name || '本地桥') : '本地桥');
-    const mapped = Array.isArray(tracks) ? mapTracks(tracks) : [];
+    const mapped = Array.isArray(tracks) ? mapTracks(tracks, {crossdj}) : [];
     const hiddenDelta = Array.isArray(tracks) ? tracks.length - mapped.length : 0;
     const rawCount = row.trackCount ?? mapped.length;
     const effectiveCount = hiddenDelta > 0 && Array.isArray(tracks) && tracks.length >= rawCount ? mapped.length : rawCount;
@@ -588,7 +593,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     return {
       id: meId, kind: 'user', urn: 'soundcloud:users:' + meId, username: name, permalink: name,
       permalink_url: 'https://soundcloud.com/' + meId, full_name: name, first_name: name, last_name: '',
-      country: 'CN', country_code: 'CN', avatar_url: '', description: '',
+      country: 'CN', country_code: 'CN', avatar_url: '', description: '', likes_count: 0,
       created_at: '2020-01-01T00:00:00Z', last_modified: '2020-01-01T00:00:00Z',
       verified: true, primary_email_confirmed: true, plan: 'go_plus',
       subscription: {plan: 'go_plus', tier: 'high', product}, subscriptions: [{product}],
@@ -681,10 +686,12 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     if (/serato/i.test(ua)) return 'serato';
     if (/djay/i.test(ua)) return 'djay';
     if (/virtualdj/i.test(ua)) return 'virtualdj';
+    if (/cross\s*dj/i.test(ua)) return 'crossdj';
     return null;
   };
   const djayClient = req => requestClient(req) === 'djay';
   const seratoClient = req => requestClient(req) === 'serato';
+  const crossdjClient = req => requestClient(req) === 'crossdj';
   const djayPath = item => item.mediaName === 'stream.mp3' ? '/djay.m3u8' : '/djay.aac.m3u8';
 
   async function serveStream(req, res, numeric, forceMp3 = false) {
@@ -913,7 +920,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     const parts = String(pathname || '/').split('/').filter(Boolean).slice(0, 6);
     return '/' + parts.map((seg, idx) => {
       if (idx === 0 && /^v\d+$/i.test(seg)) return seg;
-      if (/^(tracks|playlists|users|me|me\.json|oauth2?|token|authorize|connect|features|feature_flags|capabilities|licenses|subscriptions|mypage|media|hls|progressive|play|beacons|search|catalog|experiences|home|library|liked_songs|genres|collections|recommendations|pinned|recent|played|recently-played|likes|uploads|trending|images|p|stream|stream\.mp3|hls\.m3u8|djay\.m3u8|djay\.aac\.m3u8|stream\.m4s|stream-aac\.m4s|stream-djay\.m4s|segment|waveform|__version|__login)$/i.test(seg)) return seg;
+      if (/^(tracks|playlists|users|me|me\.json|oauth2?|token|authorize|connect|features|feature_flags|capabilities|licenses|subscriptions|mypage|media|hls|progressive|play|beacons|search|catalog|experiences|home|library|liked_songs|genres|collections|recommendations|pinned|recent|played|recently-played|likes|uploads|trending|music|images|p|stream|stream\.mp3|hls\.m3u8|djay\.m3u8|djay\.aac\.m3u8|stream\.m4s|stream-aac\.m4s|stream-djay\.m4s|segment|waveform|resolve\.json|__version|__login)$/i.test(seg)) return seg;
       return '*';
     }).join('/');
   }
@@ -950,6 +957,20 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       const state = q.get('state') || '', client = normalizeBridgeClient(req._bridgeClient);
       const code = client ? LOCAL_TOKEN + '.' + client : LOCAL_TOKEN;
       const target = redirect + (redirect.includes('?') ? '&' : '?') + 'code=' + code + (state ? '&state=' + encodeURIComponent(state) : '');
+      if (/^https?:\/\/auth\.mixvibes\.com\/soundcloud(?:\/|$|\?)/i.test(redirect)) {
+        // Cross DJ 使用 ASWebAuthenticationSession + auth.mixvibes.com 中转页；直接 302 到其 URL Scheme，免外网依赖且一步完成授权。
+        let directTarget = null;
+        if (state) {
+          try {
+            const appId = (new URLSearchParams(state).get('applicationID') || '').trim();
+            if (/^[a-z][a-z0-9.+_-]*$/i.test(appId)) {
+              directTarget = appId + '://auth/soundcloud/?code=' + encodeURIComponent(code) + '&serviceName=SoundCloudGo';
+            }
+          } catch {}
+        }
+        res.writeHead(302, {Location: directTarget || target, 'Cache-Control': 'no-store'});
+        return res.end();
+      }
       const ua = String(req.headers['user-agent'] || '');
       const isLoopback = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(\/|$)/i.test(redirect);
       if (/text\/html/.test(req.headers.accept || '') && !/djay/i.test(ua) && !isLoopback) {
@@ -1003,14 +1024,16 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
       if (checked.blocked) return json(res, 403, {error: '曲目不可播放', code: 'playback_unavailable'});
       const ua = String(req.headers['user-agent'] || '');
       const isRekordbox = req._bridgeClient ? req._bridgeClient === 'rekordbox' : /rekordbox/i.test(ua);
+      const isCrossDj = crossdjClient(req);
       const isDjay = djayClient(req);
       const prefix = PARTNER_HOST + '/v2/tracks/' + numeric + '/p/' + encodeURIComponent(primary);
       const streamUrl = prefix + '/stream.mp3';
       const beaconUrl = PARTNER_HOST + '/tracks/' + numeric + '/play/beacons';
       const beacons = {play: beaconUrl, pause: beaconUrl, stop: beaconUrl, checkpoint: beaconUrl};
-      if (isRekordbox) {
+      if (isRekordbox || isCrossDj) {
         // rekordbox SoundCloudStream 打开 stream.mp3 时仅有 4000ms 超时，而 /play 接口超时为 10000ms；
-        // 在 /play 内预先下载并落盘缓存（最多等待 8500ms），避免冷源 >4s 时客户端直接报 StatusCode=-1，且复用缓存消除重复下载。
+        // Cross DJ 同样直接播放 media.http_hq / media.http 渐进式流而不走 HLS；
+        // 在 /play 内预先下载并落盘缓存（最多等待 8500ms），避免冷源超时，且复用缓存消除重复下载与无用 HLS 转码。
         const opts = playbackOpts();
         const waitMs = Number(process.env.BRIDGE_RB_SC_PREWARM_MS || 8500);
         const prep = prepareMedia(raw, opts, 'progressive', 'play', checked);
@@ -1030,7 +1053,18 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
           record('source', 'failed', {error, httpStatus: mapped.status});
           return json(res, mapped.status, {error: mapped.error, code: mapped.code});
         }
-        return json(res, 200, {media: {http: streamUrl, hls: '', rtmp: '', http_hq: '', preview_mp3_128_url: streamUrl, hls_hq: '', hls_sq: ''}, beacons});
+        return json(res, 200, {
+          media: {
+            http: streamUrl,
+            hls: '',
+            rtmp: '',
+            http_hq: isCrossDj ? streamUrl : '',
+            preview_mp3_128_url: streamUrl,
+            hls_hq: '',
+            hls_sq: '',
+          },
+          beacons,
+        });
       }
       const opts = playbackOpts();
       try {
@@ -1114,7 +1148,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
         const page = await gw.cachedRead('search', '', limit, offset, (wantsPl ? 'playlists:' : 'tracks:') + query,
           () => gw.runWithAccount(() => catalog.search(wantsPl ? '/search/playlists' : '/search/tracks', new URLSearchParams({query, limit: String(limit), offset: String(offset)}))),
           requestSignal(req, res));
-        const rows = wantsPl ? page.items.map((row) => playlistBody(row)) : mapTracks(page.items);
+        const rows = wantsPl ? page.items.map((row) => playlistBody(row)) : mapTracks(page.items, {crossdj: crossdjClient(req)});
         return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, pageTotal(page), page.items.length)});
       } catch { return json(res, 200, {collection: [], next_href: null}); }
     }
@@ -1132,7 +1166,7 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
           return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, pageTotal(page), rows.length)});
         }
         const page = await gw.cachedLikedWindow(uid, limit, offset, requestSignal(req, res));
-        const rows = mapTracks(page.items);
+        const rows = mapTracks(page.items, {crossdj: crossdjClient(req)});
         return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, pageTotal(page), page.items.length)});
       } catch (error) { return sendFailure(res, error); }
     }
@@ -1141,24 +1175,27 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
     if (match) {
       if (!readOnly) return json(res, 405, {error: '不支持该请求方法', code: 'method_not_allowed'});
       const refNum = parseRef(match[1]).id, raw = rawId(refNum, 'playlist'), sig = requestSignal(req, res);
+      const isCrossDj = crossdjClient(req);
       try {
         if (match[2]) {
-          const page = await gw.cachedPlaylistWindow(raw, limit, offset, sig, {withAccount: true});
-          const rows = mapTracks(page.items);
+          const page = await gw.cachedPlaylistWindow(raw, limit, offset, sig, {withAccount: true, prefetchAhead: isCrossDj ? 4 : 0});
+          const rows = mapTracks(page.items, {crossdj: isCrossDj});
+          // Cross DJ 对 /playlists/soundcloud:playlists:<id>/tracks 直接按顶层 JSON 数组解析，不用 {collection: [...]}。
+          if (isCrossDj) return json(res, 200, rows);
           return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, pageTotal(page), page.items.length)});
         }
         const [row, page] = await Promise.all([
           gw.cachedRead('playlist', raw, 1, 0, 'meta', () => gw.runWithPlaylistOwner(raw, () => catalog.playlist(raw)), sig),
           gw.cachedPlaylistWindow(raw, 500, 0, sig, {withAccount: true}),
         ]);
-        return json(res, 200, playlistBody(row, page.items));
+        return json(res, 200, playlistBody(row, page.items, {crossdj: isCrossDj}));
       } catch (error) {
-        // Serato/djay 本地缓存里可能残留失效歌单 URN；仅对确定性不存在返回良性空结果，避免弹“无法连接服务器”横幅。
+        // Serato/djay/Cross DJ 本地缓存里可能残留失效歌单 URN；仅对确定性不存在返回良性空结果，避免弹“无法连接服务器”横幅。
         if (error?.code === 'NOT_FOUND' || error?.code === 'not_found' || error?.status === 404) {
-          if (match[2]) return json(res, 200, {collection: [], next_href: null});
+          if (match[2]) return json(res, 200, isCrossDj ? [] : {collection: [], next_href: null});
           const reqId = Number(normalizeSignedId(refNum));
           const fixedNumeric = Number.isSafeInteger(reqId) && reqId > 0 ? reqId : hashId('stale:' + refNum);
-          return json(res, 200, playlistBody({id: raw, title: '歌单', trackCount: 0}, [], {fixedNumeric}));
+          return json(res, 200, playlistBody({id: raw, title: '歌单', trackCount: 0}, [], {fixedNumeric, crossdj: isCrossDj}));
         }
         return sendFailure(res, error);
       }
@@ -1181,7 +1218,20 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
         if (!uid) throw Object.assign(new Error('未登录'), {status: 401, code: 'login_required'});
         if (typeof catalog.likedTracks !== 'function') return json(res, 501, {error: '当前曲库不支持该功能', code: 'unsupported'});
         const page = await gw.cachedLikedWindow(uid, limit, offset, requestSignal(req, res));
-        const rows = mapTracks(page.items);
+        const rows = mapTracks(page.items, {crossdj: crossdjClient(req)});
+        return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, pageTotal(page), page.items.length)});
+      } catch (error) { return sendFailure(res, error); }
+    }
+    if (path === '/me/stream') {
+      if (!readOnly) return json(res, 501, {error: '当前曲库不支持该功能', code: 'unsupported'});
+      try {
+        const uid = gw.accountUid();
+        if (!uid) throw Object.assign(new Error('未登录'), {status: 401, code: 'login_required'});
+        let page = {items: [], totalNumberOfItems: 0};
+        if (typeof catalog.likedTracks === 'function') {
+          page = await gw.cachedLikedWindow(uid, limit, offset, requestSignal(req, res));
+        }
+        const rows = mapTracks(page.items, {crossdj: crossdjClient(req)}).map((item) => ({type: 'track', item}));
         return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, pageTotal(page), page.items.length)});
       } catch (error) { return sendFailure(res, error); }
     }
@@ -1205,22 +1255,31 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
 
     if (path === '/trending' || path.startsWith('/trending/')) {
       const chartId = typeof services.chartIdOf === 'function' ? services.chartIdOf(primary) : (provider.chartPlaylistId || null);
+      const isCrossDj = crossdjClient(req);
+      const trendingExtra = path === '/trending' && isCrossDj ? {categories: {music: ['Trending']}} : {};
       try {
-        if (!chartId) return json(res, 200, {collection: [], next_href: null});
+        if (!chartId) return json(res, 200, {...trendingExtra, collection: [], next_href: null});
         const page = await gw.runWithAccount(() => catalog.playlistTracks(chartId, {limit, offset}));
-        return json(res, 200, {collection: mapTracks(page.items), next_href: null});
-      } catch { return json(res, 200, {collection: [], next_href: null}); }
+        return json(res, 200, {...trendingExtra, collection: mapTracks(page.items, {crossdj: isCrossDj}), next_href: nextHref(url, limit, offset, pageTotal(page), page.items.length)});
+      } catch { return json(res, 200, {...trendingExtra, collection: [], next_href: null}); }
     }
 
-    match = /^\/tracks\/([^/]+)((?:\/p\/[^/]+)?\/stream(?:\.mp3)?)?$/.exec(path);
+    match = /^\/tracks\/([^/]+?)(?:\.json)?((?:\/p\/[^/]+)?\/stream(?:\.mp3)?)?$/.exec(path);
     if (match) {
       const ref = parseRef(match[1]);
       if (match[2]) return serveStream(req, res, ref.id, match[2].endsWith('.mp3'));
-      return json(res, 200, trackBody(applyTrack(await gw.runWithAccount(() => catalog.track(rawId(ref.id))), {allowHide: false})));
+      return json(res, 200, trackBody(applyTrack(await gw.runWithAccount(() => catalog.track(rawId(ref.id))), {allowHide: false}), {crossdj: crossdjClient(req)}));
     }
 
     match = /\/images\/([^/]+)/.exec(path);
-    if (match) return proxyCover(res, match[1], () => json(res, 404, {error: 'no image'}));
+    if (match) {
+      const sizeMatch = /-t(\d+)x\d+\.[a-z0-9]+$/i.exec(match[1]);
+      return proxyCover(res, match[1], () => json(res, 404, {error: 'no image'}), 0, 0, {
+        method: req.method,
+        size: sizeMatch ? Number(sizeMatch[1]) : undefined,
+        log,
+      });
+    }
     if (!readOnly) return json(res, 501, {error: '当前曲库不支持该功能', code: 'unsupported'});
     return json(res, 200, {collection: [], next_href: null});
   }

@@ -4,15 +4,27 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {profiles} = require('./router');
 
-// Each module declares {id, slot, domains, slotMeta?, allowedHosts?}.
+// Each module declares {id, slot, domains, slotMeta?, allowedHosts?, supportsClient?}.
 // domains and allowedHosts receive only clients bound to the module's slot.
 function createEntryModuleRegistry(modules = []) {
-  function slotMetaFor(client) {
-    const meta = {
-      one: {label: '槽位 1', detail: ''},
-      two: {label: '槽位 2', detail: ''},
-    };
+  const supports = (mod, client) => (typeof mod.supportsClient === 'function' ? mod.supportsClient(client) !== false : true);
+
+  function slotsForClient(client) {
+    if (!modules.length) return ['one', 'two'];
+    const slots = [];
     for (const mod of modules) {
+      if (supports(mod, client) && !slots.includes(mod.slot)) slots.push(mod.slot);
+    }
+    return slots.length ? slots : ['one', 'two'];
+  }
+
+  function slotMetaFor(client) {
+    const meta = {};
+    for (const slot of slotsForClient(client)) {
+      meta[slot] = {label: slot === 'one' ? '槽位 1' : slot === 'two' ? '槽位 2' : slot, detail: ''};
+    }
+    for (const mod of modules) {
+      if (!supports(mod, client)) continue;
       const info = mod.slotMeta?.(client);
       if (info) meta[mod.slot] = info;
     }
@@ -30,9 +42,9 @@ function createEntryModuleRegistry(modules = []) {
     const selected = clients && new Set(clients);
     for (const mod of modules) {
       const bound = rows
-        ? rows.filter(({client, slots}) => (!selected || selected.has(client)) && hasSlot(slots, mod.slot))
+        ? rows.filter(({client, slots}) => (!selected || selected.has(client)) && supports(mod, client) && hasSlot(slots, mod.slot))
           .map((row) => row.client)
-        : [...(selected || profiles)].filter((client) => !bindings || bindings.get(client, mod.slot));
+        : [...(selected || profiles)].filter((client) => supports(mod, client) && (!bindings || bindings.get(client, mod.slot)));
       if (bound.length) yield [mod, {bindings, clients: bound}];
     }
   }
@@ -86,7 +98,7 @@ function createEntryModuleRegistry(modules = []) {
   }
 
   return {
-    networkPlan, permittedDomains, slotMetaFor, slotForHost,
+    networkPlan, permittedDomains, slotMetaFor, slotsForClient, slotForHost,
     hasSlot: (slot) => modules.some((mod) => mod.slot === slot),
     hasEntry: (id) => modules.some((mod) => mod.id === id),
   };

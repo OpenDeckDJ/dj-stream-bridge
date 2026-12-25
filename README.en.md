@@ -4,7 +4,7 @@
 
 # DJ Streaming Bridge
 
-**Connect djay Pro, Serato DJ Pro, rekordbox, and VirtualDJ to pluggable online music libraries — cleanly and natively.**
+**Connect djay Pro, Serato DJ Pro, rekordbox, Cross DJ, and VirtualDJ to pluggable online music libraries — cleanly and natively.**
 
 [![语言: 简体中文](https://img.shields.io/badge/语言-简体中文-31384a?style=flat-square)](README.md)
 [![Language: English](https://img.shields.io/badge/Language-English-e2a34a?style=flat-square)](README.en.md)
@@ -30,6 +30,7 @@
 | **djay Pro** | Local `:443` Gateway | ✅ | Lossless FLAC / 320k passthrough | ✅ | ✅ |
 | **Serato DJ Pro** | Local `:443` Gateway | ✅ | Auto LC-AAC / HLS adaptation | ✅ | ✅ |
 | **rekordbox 7** | Local `:443` Gateway | ✅ | FLAC / MP3 passthrough | ✅ | ✅ |
+| **Cross DJ** | Local `:443` Gateway (SoundCloud slot) | Single slot | 320k MP3 progressive | ✅ | ✅ |
 | **VirtualDJ Pro** | **Native C++ Plugin** (no CA cert, no `hosts` edit) | ✅ | Native Range streaming | ✅ | ✅ |
 
 ---
@@ -78,7 +79,7 @@ The guide takes you through choosing an app, picking a library, connecting it an
 ### 2. Find a track in your DJ app
 
 - **VirtualDJ** uses a native plugin and skips certificate and gateway setup. Restart VirtualDJ after installing it. Select **Online Music → DJMusicBridge** in the sidebar. Even if you see `0 Songs`, type a title or artist in the search field above the track list. Drag a result onto a deck and press Play.
-- **djay, Serato and rekordbox** require one more step on first use. Open the TIDAL or SoundCloud entry you chose and select **Log in** in the DJ app. Each entry can use a different library. Home shows which one to open.
+- **djay, Serato, rekordbox and Cross DJ** require one more step on first use. Open the TIDAL or SoundCloud entry you chose and select **Log in** in the DJ app. Cross DJ uses the SoundCloud entry; the other three can bind a different library to each entry. Home shows which one to open.
 
 Once you have saved a connection, the panel opens on Home (首页). Select an app to see its libraries, accounts and next action. Use 更改曲库 to change its libraries. If a plugin is missing, add it back and select 重新加载曲库 to reuse the saved connection.
 

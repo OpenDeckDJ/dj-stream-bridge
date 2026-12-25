@@ -6,8 +6,9 @@ const path = require('node:path');
 const {execFileSync} = require('node:child_process');
 const {createClientPathsStore, defaultClientPathsFile} = require('./client-paths');
 
-const discoverable = ['djay', 'serato', 'rekordbox', 'virtualdj'];
+const discoverable = ['djay', 'serato', 'rekordbox', 'virtualdj', 'crossdj'];
 const VIRTUALDJ_EXE_NAMES = ['virtualdj.exe', 'virtualdj8.exe', 'virtualdj_64.exe', 'virtualdj_32.exe'];
+const CROSSDJ_EXE_NAMES = ['CrossDJ.exe', 'Cross DJ.exe', 'Cross DJ 4.exe'];
 const WIN_DRIVE_LETTERS = ['C:', 'D:', 'E:', 'F:', 'G:', 'H:'];
 
 function normalizeWinPath(value) {
@@ -80,6 +81,11 @@ function collectWindowsRegistryCandidates(records, requested = discoverable) {
       if (dir) {
         for (const exe of VIRTUALDJ_EXE_NAMES) out.push(['virtualdj', path.win32.join(dir, exe)]);
       }
+    } else if (requested.includes('crossdj') && /cross\s*dj/i.test(name)) {
+      if (/\.exe$/i.test(icon) && !isInstallerExecutable(icon, rec)) out.push(['crossdj', icon]);
+      if (dir) {
+        for (const exe of CROSSDJ_EXE_NAMES) out.push(['crossdj', path.win32.join(dir, exe)]);
+      }
     }
   }
   return out;
@@ -100,6 +106,8 @@ function collectWindowsPathCandidates(paths, requested = discoverable) {
       out.push(['serato', cleaned]);
     } else if (requested.includes('djay') && /^djay(?:app|\s*pro)?\.exe$/i.test(base)) {
       out.push(['djay', cleaned]);
+    } else if (requested.includes('crossdj') && /^cross\s*dj.*\.exe$/i.test(base)) {
+      out.push(['crossdj', cleaned]);
     }
   }
   return out;
@@ -163,6 +171,7 @@ function installedClients(requested = discoverable, options = {}) {
       serato: ['com.serato.seratodj', 'com.serato.seratodjlite'],
       rekordbox: ['com.pioneerdj.rekordboxdj'],
       virtualdj: ['com.atomixproductions.virtualdj'],
+      crossdj: ['com.mixvibes.CrossDJiPhone', 'com.mixvibes.CrossDJ', 'com.mixvibes.crossdj'],
     };
     const bundleIds = requested.flatMap(p => ids[p] || []);
     const script = `ObjC.import('AppKit');
@@ -247,6 +256,19 @@ function installedClients(requested = discoverable, options = {}) {
         addVirtualDjInDir(path.join(root, 'Atomix Productions', 'Virtual DJ'));
       }
     }
+    if (requested.includes('crossdj')) {
+      for (const root of roots) {
+        for (const sub of [
+          path.join(root, 'Mixvibes', 'Cross DJ'),
+          path.join(root, 'Mixvibes', 'CrossDJ'),
+          path.join(root, 'Mixvibes', 'Cross DJ 4'),
+          path.join(root, 'Cross DJ'),
+          path.join(root, 'CrossDJ'),
+        ]) {
+          for (const exe of CROSSDJ_EXE_NAMES) add('crossdj', path.join(sub, exe));
+        }
+      }
+    }
 
     // Tier 2: Fast native reg.exe queries for App Paths and VirtualDJ registry keys (no PowerShell cold start).
     const regTargets = [];
@@ -275,6 +297,14 @@ function installedClients(requested = discoverable, options = {}) {
         ['serato', 'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\Serato DJ Lite.exe'],
       );
     }
+    if (requested.includes('crossdj')) {
+      regTargets.push(
+        ['crossdj', 'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\CrossDJ.exe'],
+        ['crossdj', 'HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\CrossDJ.exe'],
+        ['crossdj', 'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\Cross DJ 4.exe'],
+        ['crossdj', 'HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\Cross DJ 4.exe'],
+      );
+    }
     for (const [profile, key] of regTargets) {
       for (const item of queryRegKey(key)) {
         if (!/^(?:\(Default\)|Path|ProgramFolder|InstallDir|InstallPath|ExePath|ApplicationPath)$/i.test(item.name)) continue;
@@ -289,12 +319,14 @@ function installedClients(requested = discoverable, options = {}) {
         } else if (profile === 'serato') {
           addSerato(path.join(expanded, 'Serato DJ Pro.exe'));
           addSerato(path.join(expanded, 'Serato DJ Lite.exe'));
+        } else if (profile === 'crossdj') {
+          for (const exe of CROSSDJ_EXE_NAMES) add('crossdj', path.join(expanded, exe));
         }
       }
     }
 
     // Tier 3: Single combined PowerShell pass (15s timeout) for running processes, shortcuts, Uninstall hives, and djay Appx.
-    const wantDesktop = requested.some(p => p === 'serato' || p === 'rekordbox' || p === 'virtualdj');
+    const wantDesktop = requested.some(p => p === 'serato' || p === 'rekordbox' || p === 'virtualdj' || p === 'crossdj');
     const wantDjay = requested.includes('djay');
     if (wantDesktop || wantDjay) {
       const psScript = `$ErrorActionPreference = 'SilentlyContinue'
@@ -303,7 +335,7 @@ function installedClients(requested = discoverable, options = {}) {
         $paths = @()
         $djay = @()
         if ($env:DJ_SCAN_DESKTOP -eq '1') {
-          foreach ($proc in @(Get-Process | Where-Object { $_.ProcessName -match 'virtual|rekordbox|serato|djay' })) {
+          foreach ($proc in @(Get-Process | Where-Object { $_.ProcessName -match 'virtual|rekordbox|serato|djay|cross' })) {
             try { if ($proc.Path) { $paths += [string]$proc.Path } } catch {}
           }
           $lnkRoots = @(
@@ -317,7 +349,7 @@ function installedClients(requested = discoverable, options = {}) {
           if ($ws) {
             foreach ($r in $lnkRoots) {
               foreach ($lnk in @(Get-ChildItem -LiteralPath $r -Filter '*.lnk' -Recurse -Depth 2)) {
-                if ($lnk.Name -notmatch 'virtual\\s*dj|rekordbox|serato|djay') { continue }
+                if ($lnk.Name -notmatch 'virtual\\s*dj|rekordbox|serato|djay|cross\\s*dj') { continue }
                 try {
                   $target = [string]$ws.CreateShortcut($lnk.FullName).TargetPath
                   if ($target) { $paths += $target }
@@ -331,7 +363,7 @@ function installedClients(requested = discoverable, options = {}) {
             'HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'
           )
           foreach ($k in $keys) {
-            foreach ($item in @(Get-ItemProperty $k | Where-Object { $_.DisplayName -match 'Serato\\s*DJ|rekordbox|Virtual\\s*DJ' })) {
+            foreach ($item in @(Get-ItemProperty $k | Where-Object { $_.DisplayName -match 'Serato\\s*DJ|rekordbox|Virtual\\s*DJ|Cross\\s*DJ' })) {
               $records += @{
                 name = [string]$item.DisplayName
                 dir = [string]$item.InstallLocation

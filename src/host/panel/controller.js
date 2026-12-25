@@ -23,7 +23,7 @@ const {createPanelServer} = require('./server');
 const {recordDiagnostic} = require('../diagnostics');
 const {bundledMediaTool} = require('../catalog/media-tools');
 
-const CLIENTS = ['djay', 'rekordbox', 'serato', 'traktor', 'virtualdj'];
+const CLIENTS = ['djay', 'rekordbox', 'serato', 'traktor', 'virtualdj', 'crossdj'];
 const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
 const tryRequire = (id) => { try { return require(id); } catch { return null; } };
 const AUX_SLOT = /^(?:vhost|ext)-/;
@@ -33,7 +33,7 @@ function auxSlotFor(prefix, id) {
   return (prefix + '-' + clean).slice(0, 32).replace(/-+$/, '');
 }
 
-async function autoBindInstalledPlugin({bindings, plugin, candidates = [], focusClient = null, standalonePlugins = null} = {}) {
+async function autoBindInstalledPlugin({bindings, plugin, candidates = [], focusClient = null, standalonePlugins = null, registry = null} = {}) {
   if (!plugin?.id) return {bound: [], alreadyBound: false};
   const current = bindings && typeof bindings.current === 'function' ? bindings.current() : null;
   if (current) {
@@ -83,12 +83,14 @@ async function autoBindInstalledPlugin({bindings, plugin, candidates = [], focus
     return {bound: [{client: target, slot, kind: 'virtual-host'}], alreadyBound: false};
   }
 
+  const entryRegistry = registry || discoverEntryModules();
   const planned = [];
   for (const client of uniqueClients) {
-    const one = current.hasClient(client) ? current.get(client, 'one') : null;
-    const two = current.hasClient(client) ? current.get(client, 'two') : null;
-    if (!one) planned.push({client, slot: 'one', kind: 'catalog'});
-    else if (!two && one.provider !== plugin.id) planned.push({client, slot: 'two', kind: 'catalog'});
+    const supported = entryRegistry?.slotsForClient?.(client) || ['one', 'two'];
+    const existing = supported.map((slot) => ({slot, bound: current.hasClient(client) ? current.get(client, slot) : null}));
+    if (existing.some((item) => item.bound?.provider === plugin.id)) continue;
+    const free = existing.find((item) => !item.bound);
+    if (free) planned.push({client, slot: free.slot, kind: 'catalog'});
   }
 
   const bound = [];
@@ -580,6 +582,7 @@ async function runMaintenance(argv) {
         candidates: discoverClientIds(installOpts?.clients),
         focusClient: installOpts?.focusClient || null,
         standalonePlugins,
+        registry,
       });
       autoBound = boundResult.bound || [];
       alreadyBound = Boolean(boundResult.alreadyBound);
@@ -621,6 +624,7 @@ async function runMaintenance(argv) {
         candidates: discoverClientIds(clients),
         focusClient,
         standalonePlugins,
+        registry,
       });
       changed.push(...(res.bound || []));
       if (changed.some((b) => b.client === null) && typeof host?.ensurePlugin === 'function') {

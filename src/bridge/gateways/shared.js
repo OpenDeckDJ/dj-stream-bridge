@@ -14,11 +14,43 @@ const {bundledMediaTool} = require('../../host/catalog/media-tools');
 const {recordDiagnostic} = require('../../host/diagnostics');
 
 const AVAILABILITY = new Set(['full', 'preview', 'unavailable', 'unknown']);
-const KNOWN_CLIENTS = new Set(['rekordbox', 'serato', 'djay', 'virtualdj', 'traktor']);
+const KNOWN_CLIENTS = new Set(['rekordbox', 'serato', 'djay', 'virtualdj', 'traktor', 'crossdj']);
 const encoderCache = new Map();
 const sharedHeadProbes = new WeakMap();
-const coverHttpAgent = new http.Agent({keepAlive: true, maxSockets: 16});
-const coverHttpsAgent = new https.Agent({keepAlive: true, maxSockets: 16});
+const coverHttpAgent = new http.Agent({keepAlive: true, maxSockets: 64});
+const coverHttpsAgent = new https.Agent({keepAlive: true, maxSockets: 64});
+const COVER_CACHE_MAX_ITEMS = 512;
+const COVER_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+const COVER_CACHE_SINGLE_MAX = 512 * 1024;
+const coverCache = new Map();
+const coverInflight = new Map();
+let coverCacheBytes = 0;
+
+function readCoverCache(key) {
+  const hit = coverCache.get(key);
+  if (!hit) return null;
+  coverCache.delete(key);
+  coverCache.set(key, hit);
+  return hit;
+}
+
+function writeCoverCache(key, entry) {
+  if (!entry?.body || entry.body.length === 0 || entry.body.length > COVER_CACHE_SINGLE_MAX) return;
+  const prev = coverCache.get(key);
+  if (prev) {
+    coverCacheBytes -= prev.body.length;
+    coverCache.delete(key);
+  }
+  coverCache.set(key, entry);
+  coverCacheBytes += entry.body.length;
+  while (coverCache.size > COVER_CACHE_MAX_ITEMS || coverCacheBytes > COVER_CACHE_MAX_BYTES) {
+    const oldestKey = coverCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = coverCache.get(oldestKey);
+    coverCacheBytes -= oldest?.body?.length || 0;
+    coverCache.delete(oldestKey);
+  }
+}
 
 function defaultUserCacheDir(baseName) {
   const uid = process.platform !== 'win32' && typeof process.getuid === 'function' ? process.getuid() : 0;
@@ -121,12 +153,104 @@ function sniffImageMime(chunk, fallback) {
   return fallback;
 }
 
+function writeCachedCover(res, hit, headOnly, options) {
+  if (res.writableEnded || res.destroyed) return;
+  res.writeHead(200, {
+    'Content-Type': hit.type,
+    'Content-Length': String(hit.body.length),
+    'Cache-Control': 'public, max-age=86400',
+  });
+  if (headOnly) res.end();
+  else res.end(hit.body);
+  options?.log?.('[cover] ' + (headOnly ? 'HEAD ' : '') + '200 ' + hit.type + ' ' + hit.body.length + 'B 0ms cache=hit');
+}
+
+function fetchCoverBuffer(target, redirects = 0, attempt = 0) {
+  return new Promise((resolve, reject) => {
+    const isHttp = target.startsWith('http:');
+    const req = (isHttp ? http : https).get(target, {
+      agent: isHttp ? coverHttpAgent : coverHttpsAgent,
+      headers: coverRequestHeaders(target),
+      timeout: 10000,
+    }, (r) => {
+      const status = r.statusCode || 200;
+      if ([301, 302, 303, 307, 308].includes(status) && r.headers.location && redirects < 3) {
+        r.resume();
+        try { return fetchCoverBuffer(new URL(r.headers.location, target).href, redirects + 1, 0).then(resolve, reject); }
+        catch (err) { return reject(err); }
+      }
+      const rawType = String(r.headers['content-type'] || 'image/jpeg').trim();
+      const baseType = /^(?:image\/jpg|application\/octet-stream)\b/i.test(rawType) ? 'image/jpeg' : rawType;
+      const chunks = [];
+      let total = 0;
+      let tooLarge = false;
+      r.on('data', (chunk) => {
+        total += chunk.length;
+        if (total > COVER_CACHE_SINGLE_MAX * 8) {
+          tooLarge = true;
+          r.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      r.on('end', () => {
+        if (tooLarge) return reject(new Error('cover too large'));
+        const body = Buffer.concat(chunks);
+        const ok = status >= 200 && status < 300;
+        const type = ok && body.length ? sniffImageMime(body, baseType) : baseType;
+        resolve({status, ok, type, body});
+      });
+      r.on('error', reject);
+    });
+    req.on('timeout', () => req.destroy(new Error('cover timeout')));
+    req.on('error', (err) => {
+      if (attempt < 1) return fetchCoverBuffer(target, redirects, attempt + 1).then(resolve, reject);
+      reject(err);
+    });
+  });
+}
+
 function proxyCover(res, encoded, notFound = () => sendJson(res, 404, {error: 'no image'}), redirects = 0, attempt = 0, options = {}) {
   const rawTarget = coverUrl(encoded);
   if (!rawTarget) return notFound();
   const target = normalizeCoverTarget(rawTarget, options?.size);
   const headOnly = options?.method === 'HEAD';
+  const cached = readCoverCache(target);
+  if (cached) {
+    writeCachedCover(res, cached, headOnly, options);
+    return null;
+  }
   const started = Date.now();
+  if (!headOnly && redirects === 0 && attempt === 0) {
+    let job = coverInflight.get(target);
+    if (!job) {
+      job = fetchCoverBuffer(target, 0, 0).then((result) => {
+        if (result.ok) writeCoverCache(target, {type: result.type, body: result.body});
+        return result;
+      }).finally(() => {
+        if (coverInflight.get(target) === job) coverInflight.delete(target);
+      });
+      coverInflight.set(target, job);
+    }
+    job.then((result) => {
+      if (res.writableEnded || res.destroyed) return;
+      if (!result.ok) options?.log?.('[cover-err] status=' + result.status);
+      if (!res.headersSent) {
+        res.writeHead(result.status, {
+          'Content-Type': result.type,
+          'Content-Length': String(result.body.length),
+          'Cache-Control': result.ok ? 'public, max-age=86400' : 'no-store',
+        });
+      }
+      res.end(result.body);
+      if (result.ok) options?.log?.('[cover] ' + result.status + ' ' + result.type + ' ' + result.body.length + 'B ' + (Date.now() - started) + 'ms');
+    }, (err) => {
+      options?.log?.('[cover-err] ' + (err?.code || err?.message || 'network'));
+      if (!res.headersSent) res.writeHead(502, {'Cache-Control': 'no-store'});
+      if (!res.writableEnded) res.end();
+    });
+    return null;
+  }
   const isHttp = target.startsWith('http:');
   const req = (isHttp ? http : https).get(target, {
     agent: isHttp ? coverHttpAgent : coverHttpsAgent,
@@ -338,6 +462,7 @@ function appLabelForRedirect(redirect) {
   if (/^seratodj(?:pro|lite)?:/i.test(redirect)) return 'Serato DJ';
   if (/^(?:algoriddim[-a-z0-9]*|djay[-a-z0-9]*):/i.test(redirect)) return 'djay Pro';
   if (/^virtualdj:/i.test(redirect)) return 'VirtualDJ';
+  if (/^com\.mixvibes\.crossdj|^https?:\/\/auth\.mixvibes\.com\/soundcloud\b/i.test(redirect)) return 'Cross DJ';
   return 'DJ 软件';
 }
 
@@ -728,7 +853,7 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
       return toPage(fresh || snap);
     });
   };
-  const cachedPlaylistWindow = async (id, limit, offset, signal, {withAccount = false, fallbackQuery = 'tracks'} = {}) => {
+  const cachedPlaylistWindow = async (id, limit, offset, signal, {withAccount = false, fallbackQuery = 'tracks', prefetchAhead = 0} = {}) => {
     const WINDOW = 500;
     const owner = services.resolvePlaylistOwner?.(primary, id);
     const useAcct = withAccount || Boolean(owner) || Boolean(policy()?.hasOverride);
@@ -738,6 +863,19 @@ function createGatewayHelpers({services, primary, catalog, libraryCache, cacheSc
     const relOffset = offset - winOffset;
     if (limit <= WINDOW && relOffset + limit <= WINDOW) {
       const win = await cachedRead('playlist', id, WINDOW, winOffset, ownerTag + 'win', () => fetch({limit: WINDOW, offset: winOffset}), signal);
+      if (prefetchAhead > 0 && libraryCache && typeof libraryCache.read === 'function') {
+        const items = Array.isArray(win?.items) ? win.items : [];
+        const total = Number(win?.totalNumberOfItems ?? win?.total ?? 0);
+        const hasMore = (Number.isFinite(total) && total > winOffset + WINDOW) || (total === 0 && items.length >= WINDOW);
+        if (hasMore) {
+          const maxEnd = Number.isFinite(total) && total > 0 ? total : (winOffset + WINDOW * (prefetchAhead + 1));
+          for (let step = 1; step <= prefetchAhead; step += 1) {
+            const nextOffset = winOffset + step * WINDOW;
+            if (nextOffset >= maxEnd) break;
+            cachedRead('playlist', id, WINDOW, nextOffset, ownerTag + 'win', () => fetch({limit: WINDOW, offset: nextOffset}), undefined).catch(() => {});
+          }
+        }
+      }
       return {...win, limit, offset, items: (Array.isArray(win.items) ? win.items : []).slice(relOffset, relOffset + limit)};
     }
     return cachedRead('playlist', id, limit, offset, ownerTag + fallbackQuery, () => fetch({limit, offset}), signal);

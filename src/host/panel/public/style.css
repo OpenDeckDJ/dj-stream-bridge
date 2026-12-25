@@ -465,6 +465,7 @@ dialog.plugin-dialog h2 { margin: 0; font-size: 20px; }
 .mark.djay { background: linear-gradient(135deg, #b060ad, #684096); }
 .mark.rekordbox { background: linear-gradient(135deg, #3088c5, #254f8e); }
 .mark.serato { background: linear-gradient(135deg, #414750, #12161d); }
+.mark.crossdj { background: linear-gradient(135deg, #ff7a18, #d9480f); }
 .client-name { display: grid; gap: 4px; min-width: 0; }
 .client-name strong { font-size: 16px; line-height: 1.35; }
 .client-name small { font-weight: 450; }

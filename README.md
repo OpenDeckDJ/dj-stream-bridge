@@ -4,7 +4,7 @@
 
 # DJ 串流桥（DJ Streaming Bridge）
 
-**在 djay Pro / Serato DJ Pro / rekordbox / VirtualDJ 中，无缝接入可插拔的自有在线曲库**
+**在 djay Pro / Serato DJ Pro / rekordbox / Cross DJ / VirtualDJ 中，无缝接入可插拔的自有在线曲库**
 
 [![语言: 简体中文](https://img.shields.io/badge/语言-简体中文-e2a34a?style=flat-square)](README.md)
 [![Language: English](https://img.shields.io/badge/Language-English-31384a?style=flat-square)](README.en.md)
@@ -30,6 +30,7 @@
 | **djay Pro** | 本机 443 通道 | ✅ | 无损 FLAC / 320k 直通 | ✅ | ✅ |
 | **Serato DJ Pro** | 本机 443 通道 | ✅ | 自动适配 LC-AAC / HLS | ✅ | ✅ |
 | **rekordbox 7** | 本机 443 通道 | ✅ | FLAC / MP3 直通 | ✅ | ✅ |
+| **Cross DJ** | 本机 443 通道（SoundCloud 槽位） | 单槽 | 320k MP3 直通 | ✅ | ✅ |
 | **VirtualDJ Pro** | **原生 C++ 插件**（免证书、免改 `hosts`） | ✅ | 原生 Range 直拉 | ✅ | ✅ |
 
 ---
@@ -78,7 +79,7 @@
 ### 2. 在 DJ 软件里搜歌
 
 - **VirtualDJ** 使用原生插件，跳过证书和网关设置。刚装完插件时重启一次 VirtualDJ。在左侧打开「网络曲库 → DJMusicBridge」。即使列表显示 `0 Songs`，也可以在右上角输入歌名或歌手。把搜索结果拖到卡座，按播放键试听。
-- **djay、Serato 和 rekordbox** 首次还要在 DJ 软件里找到所选的 TIDAL 或 SoundCloud 入口，点「登录」。两个入口可以各用一个曲库。首页会显示对应关系。
+- **djay、Serato、rekordbox 和 Cross DJ** 首次还要在 DJ 软件里找到所选的 TIDAL 或 SoundCloud 入口，点「登录」。Cross DJ 使用 SoundCloud 入口；其余三款的两个入口可以各用一个曲库。首页会显示对应关系。
 
 已有配置时，面板直接打开首页。选中一款软件就能看到曲库、使用的账号和下一步操作。想换平台时点「更改曲库」。缺少插件时按提示补回，点「重新加载曲库」即可沿用原配置。
 
