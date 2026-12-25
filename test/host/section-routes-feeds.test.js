@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
+const {pathToFileURL} = require('node:url');
 const {test} = require('node:test');
 
 const {createSectionRoutesStore} = require('../../src/host/section-routes');
@@ -18,10 +19,20 @@ const {createPanelServer} = require('../../src/host/panel/server');
 const {createSeratoIds} = require('../../src/host/catalog/serato-ids');
 const ids = require('../../src/host/catalog/source-ids');
 
-function tempDir(t, prefix = 'dj-sec-') {
+function createTempScope(t, prefix = 'dj-sec-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
-  return dir;
+  const closers = [];
+  t.after(async () => {
+    for (const fn of closers.reverse()) {
+      try { await fn(); } catch {}
+    }
+    fs.rmSync(dir, {recursive: true, force: true, maxRetries: 5, retryDelay: 50});
+  });
+  return {dir, defer: (fn) => closers.push(fn)};
+}
+
+function tempDir(t, prefix = 'dj-sec-') {
+  return createTempScope(t, prefix).dir;
 }
 
 function makeMinimalMp3(bitrateKbps = 320, frames = 8) {
@@ -98,7 +109,7 @@ test('本地音频文件直读经过完整性与码率校验，且绝不删除�
   fs.writeFileSync(srcFile, mp3Buf);
 
   assert.equal(resolveLocalAudioPath({localFile: srcFile}).file, srcFile);
-  assert.equal(resolveLocalAudioPath({url: 'file://' + srcFile}).file, srcFile);
+  assert.equal(resolveLocalAudioPath({url: pathToFileURL(srcFile).href}).file, srcFile);
   assert.equal(resolveLocalAudioPath({localFile: srcFile, trial: true}), null);
 
   let seen = null;
@@ -123,9 +134,9 @@ test('本地音频文件直读经过完整性与码率校验，且绝不删除�
 });
 
 test('SQLite 持久化元数据预匹配引擎锁定精确结果、跳过二次搜索并支持清空重匹配', async (t) => {
-  const dir = tempDir(t);
+  const {dir, defer} = createTempScope(t);
   const matcher = createFeedMatcher({dbPath: path.join(dir, 'feed-matches.sqlite')});
-  t.after(() => matcher.close());
+  defer(() => matcher.close());
 
   let searches = 0;
   const targetProvider = {
@@ -170,10 +181,10 @@ test('SQLite 持久化元数据预匹配引擎锁定精确结果、跳过二次�
 });
 
 test('Feed 组合器支持 builtin 源、单源、首页锁定 fallback、有界去重 merge 与 subfolders 虚拟歌单', async (t) => {
-  const dir = tempDir(t);
+  const {dir, defer} = createTempScope(t);
   const matcher = createFeedMatcher({dbPath: path.join(dir, 'fm.sqlite')});
   const routes = createSectionRoutesStore(path.join(dir, 'routes.json'));
-  t.after(() => matcher.close());
+  defer(() => matcher.close());
 
   const makeTrack = (provider, id, title, artist = 'DJ A') => ({
     provider, id, title, artists: [{id: '1', name: artist}], album: {id: '1', title: 'Alb'}, durationMs: 200000, availability: 'full',
@@ -273,7 +284,7 @@ test('Feed 组合器支持 builtin 源、单源、首页锁定 fallback、有界
 });
 
 test('示例插件 local-folder-plugin 与 custom-feed-plugin 通过宿主校验，且 serato-ids 与 source-ids 扩展正常', async (t) => {
-  const dir = tempDir(t);
+  const {dir, defer} = createTempScope(t);
   const musicDir = path.join(dir, 'music');
   const subDir = path.join(musicDir, 'House');
   fs.mkdirSync(subDir, {recursive: true});
@@ -282,7 +293,7 @@ test('示例插件 local-folder-plugin 与 custom-feed-plugin 通过宿主校验
 
   const prevEnv = process.env.DJ_LOCAL_MUSIC_DIR;
   process.env.DJ_LOCAL_MUSIC_DIR = musicDir;
-  t.after(() => {
+  defer(() => {
     if (prevEnv === undefined) delete process.env.DJ_LOCAL_MUSIC_DIR;
     else process.env.DJ_LOCAL_MUSIC_DIR = prevEnv;
   });
@@ -306,7 +317,7 @@ test('示例插件 local-folder-plugin 与 custom-feed-plugin 通过宿主校验
 
   // serato-ids lookup across providers
   const idMap = createSeratoIds(path.join(dir, 'ids'));
-  t.after(() => idMap.close());
+  defer(() => idMap.close());
   const idA = idMap.clientId('alpha', '42');
   const idB = idMap.clientId('beta', '42');
   assert.notEqual(idA, idB);
@@ -319,7 +330,7 @@ test('示例插件 local-folder-plugin 与 custom-feed-plugin 通过宿主校验
 });
 
 test('控制面板板块编排接口支持查询、保存、实时试读预览、重置与清空匹配缓存', async (t) => {
-  const dir = tempDir(t);
+  const {dir, defer} = createTempScope(t);
   const stateDir = path.join(dir, '.state', 'recovery');
   const sharedDir = path.join(dir, 'shared');
   const pluginsDir = path.join(dir, 'plugins');
@@ -330,7 +341,7 @@ test('控制面板板块编排接口支持查询、保存、实时试读预览�
 
   const sectionRoutes = createSectionRoutesStore(path.join(sharedDir, 'section-routes.json'));
   const feedMatcher = createFeedMatcher({dbPath: path.join(sharedDir, 'feed-matches.sqlite')});
-  t.after(() => feedMatcher.close());
+  defer(() => feedMatcher.close());
 
   const customProv = buildRegistry([loadPlugin(path.join(pluginsDir, 'custom-feed-demo.js'), {fresh: true})], {})['custom-feed-demo'];
   const mockServices = {
@@ -355,7 +366,7 @@ test('控制面板板块编排接口支持查询、保存、实时试读预览�
     stateDir, rootDir: dir, sharedDir, pluginsDir, registry, sectionRoutes, feedEngine, feedMatcher,
     integration: {async inspect() { return {clients: [], ports: {17650: 'listen', 443: 'closed', 3000: 'closed'}}; }},
   });
-  t.after(() => panel.close());
+  defer(() => panel.close());
 
   const opened = await panelReq(panel.port, {route: '/?token=' + encodeURIComponent(panel.token)});
   const cookie = String(opened.headers['set-cookie']).split(';')[0];

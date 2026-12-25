@@ -14,10 +14,16 @@ const {createOnlineSource} = require('../../src/host/catalog/online-source');
 const {createPlaybackTable} = require('../../src/host/catalog/playback');
 const ids = require('../../src/host/catalog/source-ids');
 
-function tempDir(t, prefix = 'dj-gw-sec-') {
+function createTempScope(t, prefix = 'dj-gw-sec-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
-  return dir;
+  const closers = [];
+  t.after(async () => {
+    for (const fn of closers.reverse()) {
+      try { await fn(); } catch {}
+    }
+    fs.rmSync(dir, {recursive: true, force: true, maxRetries: 5, retryDelay: 50});
+  });
+  return {dir, defer: (fn) => closers.push(fn)};
 }
 
 function makeMp3(bitrateKbps = 320, fillByte = 0x55, frames = 10) {
@@ -40,7 +46,7 @@ async function reqJson(url, opts = {}) {
 }
 
 test('SoundCloud 网关支持跨平台 ID 隔离播放、本地文件插件、多候选板块与只读虚拟歌单写保护', async (t) => {
-  const dir = tempDir(t);
+  const {dir, defer} = createTempScope(t);
   const mp3A = makeMp3(320, 0x11, 10);
   const mp3B = makeMp3(320, 0x22, 10);
   const localMp3Path = path.join(dir, 'local-edit.mp3');
@@ -53,7 +59,7 @@ test('SoundCloud 网关支持跨平台 ID 隔离播放、本地文件插件、�
     res.end(buf);
   });
   await new Promise((r) => audioSrv.listen(0, '127.0.0.1', r));
-  t.after(() => new Promise((r) => { audioSrv.close(r); audioSrv.closeAllConnections?.(); }));
+  defer(() => new Promise((r) => { audioSrv.close(r); audioSrv.closeAllConnections?.(); }));
   const audioBase = 'http://127.0.0.1:' + audioSrv.address().port;
 
   let aPlayCalls = 0, bPlayCalls = 0, localPlayCalls = 0;
@@ -103,7 +109,7 @@ test('SoundCloud 网关支持跨平台 ID 隔离播放、本地文件插件、�
   };
 
   const services = createServices('crossdj', {stateDir: path.join(dir, 'state'), providers});
-  t.after(() => services.close());
+  defer(() => services.close());
   services.accounts.saveProvider('alpha', {uid: '100', cookie: 'uin=100'});
 
   // 配置全套板块编排
@@ -132,7 +138,7 @@ test('SoundCloud 网关支持跨平台 ID 隔离播放、本地文件插件、�
     return handler(req, res);
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  t.after(() => new Promise((r) => { server.close(r); server.closeAllConnections?.(); }));
+  defer(() => new Promise((r) => { server.close(r); server.closeAllConnections?.(); }));
   const base = 'http://127.0.0.1:' + server.address().port;
 
   // 1) /me/stream 合并 alpha:42 与 beta:42，分配不同数值 ID 且各自路由到正确插件播放
@@ -190,7 +196,7 @@ test('SoundCloud 网关支持跨平台 ID 隔离播放、本地文件插件、�
 });
 
 test('TIDAL 网关支持 Rising 元数据预匹配无损播放、本地音频、Featured/Albums/Artists/Radio 及 VirtualDJ 跨插件文件夹', async (t) => {
-  const dir = tempDir(t);
+  const {dir, defer} = createTempScope(t);
   const mp3Alpha = makeMp3(320, 0x44, 10);
   const localMp3Path = path.join(dir, 'tidal-local.mp3');
   const mp3Local = makeMp3(320, 0x66, 10);
@@ -201,7 +207,7 @@ test('TIDAL 网关支持 Rising 元数据预匹配无损播放、本地音频、
     res.end(mp3Alpha);
   });
   await new Promise((r) => audioSrv.listen(0, '127.0.0.1', r));
-  t.after(() => new Promise((r) => { audioSrv.close(r); audioSrv.closeAllConnections?.(); }));
+  defer(() => new Promise((r) => { audioSrv.close(r); audioSrv.closeAllConnections?.(); }));
   const audioUrl = 'http://127.0.0.1:' + audioSrv.address().port + '/alpha.mp3';
 
   let alphaSearches = 0, seenRadioSeed = null;
@@ -240,7 +246,7 @@ test('TIDAL 网关支持 Rising 元数据预匹配无损播放、本地音频、
   };
 
   const services = createServices('generic', {stateDir: path.join(dir, 'state'), providers});
-  t.after(() => services.close());
+  defer(() => services.close());
   services.accounts.saveProvider('alpha', {uid: '77', cookie: 'uin=77'});
 
   services.sectionRoutes.set('*', 'one', 'rising', {
@@ -268,7 +274,7 @@ test('TIDAL 网关支持 Rising 元数据预匹配无损播放、本地音频、
     return tidalGw(req, res);
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  t.after(() => new Promise((r) => { server.close(r); server.closeAllConnections?.(); }));
+  defer(() => new Promise((r) => { server.close(r); server.closeAllConnections?.(); }));
   const base = 'http://127.0.0.1:' + server.address().port;
 
   // 1) /v1/rising/new/tracks 触发元数据预匹配并持久化，二次访问零搜索，且可直接播放
@@ -319,7 +325,7 @@ test('TIDAL 网关支持 Rising 元数据预匹配无损播放、本地音频、
   // 4) VirtualDJ OnlineSource 自定义跨插件文件夹 + 跨插件本地文件播放
   const online = createOnlineSource();
   const playback = createPlaybackTable();
-  t.after(() => playback.close());
+  defer(() => playback.close());
   const vdjSrv = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     const json = (status, body) => { res.writeHead(status, {'Content-Type': 'application/json'}); res.end(JSON.stringify(body)); };
@@ -336,7 +342,7 @@ test('TIDAL 网关支持 Rising 元数据预匹配无损播放、本地音频、
     }
   });
   await new Promise((r) => vdjSrv.listen(0, '127.0.0.1', r));
-  t.after(() => new Promise((r) => { vdjSrv.close(r); vdjSrv.closeAllConnections?.(); }));
+  defer(() => new Promise((r) => { vdjSrv.close(r); vdjSrv.closeAllConnections?.(); }));
   const vdjBase = 'http://127.0.0.1:' + vdjSrv.address().port;
 
   const foldersRes = await reqJson(vdjBase + '/folders');

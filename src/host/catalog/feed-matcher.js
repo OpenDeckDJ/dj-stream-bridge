@@ -9,70 +9,82 @@ const DEFAULT_MAX_RESOLVE = 25;
 const UNMATCHED_RETRY_MS = 24 * 3600 * 1000;
 
 function createFeedMatcher({dbPath = null, now = Date.now} = {}) {
-  const {DatabaseSync} = require('node:sqlite');
   const resolved = dbPath || ':memory:';
-  if (dbPath) fs.mkdirSync(path.dirname(dbPath), {recursive: true, mode: 0o700});
-  const db = new DatabaseSync(resolved);
-  if (dbPath && typeof process.getuid === 'function' && process.getuid() === 0) {
-    try {
-      const owner = fs.statSync(path.dirname(dbPath));
-      fs.chownSync(dbPath, owner.uid, owner.gid);
-    } catch {}
+  let db = null;
+  let stmts = null;
+
+  function ensureDb(createIfMissing = false) {
+    if (db) return stmts;
+    if (dbPath && !createIfMissing && !fs.existsSync(dbPath)) return null;
+    const {DatabaseSync} = require('node:sqlite');
+    if (dbPath) fs.mkdirSync(path.dirname(dbPath), {recursive: true, mode: 0o700});
+    db = new DatabaseSync(resolved);
+    if (dbPath && typeof process.getuid === 'function' && process.getuid() === 0) {
+      try {
+        const owner = fs.statSync(path.dirname(dbPath));
+        fs.chownSync(dbPath, owner.uid, owner.gid);
+      } catch {}
+    }
+
+    db.exec(`PRAGMA busy_timeout = 5000;
+      CREATE TABLE IF NOT EXISTS feed_matches (
+        source_provider TEXT NOT NULL,
+        source_raw_id   TEXT NOT NULL,
+        target_provider TEXT NOT NULL,
+        status          TEXT NOT NULL,
+        target_raw_id   TEXT,
+        confidence      REAL,
+        matched_title   TEXT,
+        matched_artist  TEXT,
+        matched_album   TEXT,
+        matched_cover   TEXT,
+        matched_ms      INTEGER,
+        updated_at      INTEGER NOT NULL,
+        PRIMARY KEY (source_provider, source_raw_id, target_provider)
+      )`);
+
+    stmts = {
+      qGet: db.prepare(`
+        SELECT status, target_raw_id, confidence, matched_title, matched_artist, matched_album, matched_cover, matched_ms, updated_at
+        FROM feed_matches
+        WHERE source_provider = ? AND source_raw_id = ? AND target_provider = ?
+      `),
+      qUpsert: db.prepare(`
+        INSERT INTO feed_matches (
+          source_provider, source_raw_id, target_provider, status,
+          target_raw_id, confidence, matched_title, matched_artist, matched_album, matched_cover, matched_ms, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (source_provider, source_raw_id, target_provider) DO UPDATE SET
+          status = excluded.status,
+          target_raw_id = excluded.target_raw_id,
+          confidence = excluded.confidence,
+          matched_title = excluded.matched_title,
+          matched_artist = excluded.matched_artist,
+          matched_album = excluded.matched_album,
+          matched_cover = excluded.matched_cover,
+          matched_ms = excluded.matched_ms,
+          updated_at = excluded.updated_at
+      `),
+      qClearAll: db.prepare('DELETE FROM feed_matches'),
+      qClearSource: db.prepare('DELETE FROM feed_matches WHERE source_provider = ?'),
+      qClearPair: db.prepare('DELETE FROM feed_matches WHERE source_provider = ? AND target_provider = ?'),
+      qClearOne: db.prepare('DELETE FROM feed_matches WHERE source_provider = ? AND source_raw_id = ? AND target_provider = ?'),
+      qStats: db.prepare(`
+        SELECT source_provider, target_provider, status, COUNT(*) AS count
+        FROM feed_matches
+        GROUP BY source_provider, target_provider, status
+      `),
+    };
+    return stmts;
   }
-
-  db.exec(`PRAGMA busy_timeout = 5000;
-    CREATE TABLE IF NOT EXISTS feed_matches (
-      source_provider TEXT NOT NULL,
-      source_raw_id   TEXT NOT NULL,
-      target_provider TEXT NOT NULL,
-      status          TEXT NOT NULL,
-      target_raw_id   TEXT,
-      confidence      REAL,
-      matched_title   TEXT,
-      matched_artist  TEXT,
-      matched_album   TEXT,
-      matched_cover   TEXT,
-      matched_ms      INTEGER,
-      updated_at      INTEGER NOT NULL,
-      PRIMARY KEY (source_provider, source_raw_id, target_provider)
-    )`);
-
-  const qGet = db.prepare(`
-    SELECT status, target_raw_id, confidence, matched_title, matched_artist, matched_album, matched_cover, matched_ms, updated_at
-    FROM feed_matches
-    WHERE source_provider = ? AND source_raw_id = ? AND target_provider = ?
-  `);
-  const qUpsert = db.prepare(`
-    INSERT INTO feed_matches (
-      source_provider, source_raw_id, target_provider, status,
-      target_raw_id, confidence, matched_title, matched_artist, matched_album, matched_cover, matched_ms, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT (source_provider, source_raw_id, target_provider) DO UPDATE SET
-      status = excluded.status,
-      target_raw_id = excluded.target_raw_id,
-      confidence = excluded.confidence,
-      matched_title = excluded.matched_title,
-      matched_artist = excluded.matched_artist,
-      matched_album = excluded.matched_album,
-      matched_cover = excluded.matched_cover,
-      matched_ms = excluded.matched_ms,
-      updated_at = excluded.updated_at
-  `);
-  const qClearAll = db.prepare('DELETE FROM feed_matches');
-  const qClearSource = db.prepare('DELETE FROM feed_matches WHERE source_provider = ?');
-  const qClearPair = db.prepare('DELETE FROM feed_matches WHERE source_provider = ? AND target_provider = ?');
-  const qClearOne = db.prepare('DELETE FROM feed_matches WHERE source_provider = ? AND source_raw_id = ? AND target_provider = ?');
-  const qStats = db.prepare(`
-    SELECT source_provider, target_provider, status, COUNT(*) AS count
-    FROM feed_matches
-    GROUP BY source_provider, target_provider, status
-  `);
 
   const inflight = new Map();
 
   function lookup(sourceProvider, sourceRawId, targetProvider) {
     if (!sourceProvider || !sourceRawId || !targetProvider) return null;
-    const row = qGet.get(String(sourceProvider), String(sourceRawId), String(targetProvider));
+    const s = ensureDb(false);
+    if (!s) return null;
+    const row = s.qGet.get(String(sourceProvider), String(sourceRawId), String(targetProvider));
     if (!row) return null;
     if (row.status === 'unmatched' && now() - Number(row.updated_at) > UNMATCHED_RETRY_MS) return null;
     return {
@@ -89,18 +101,20 @@ function createFeedMatcher({dbPath = null, now = Date.now} = {}) {
   }
 
   function persistMatched(sourceProvider, sourceRawId, targetProvider, candidate, confidence) {
+    const s = ensureDb(true);
     const artist = extractArtists(candidate).join(', ');
     const album = typeof candidate.album === 'string' ? candidate.album : (candidate.album?.title || '');
     const cover = typeof candidate.album === 'object' && candidate.album?.cover ? candidate.album.cover : (candidate.cover || '');
     const ms = Number.isFinite(candidate.durationMs) ? Math.round(candidate.durationMs) : 0;
-    qUpsert.run(
+    s.qUpsert.run(
       String(sourceProvider), String(sourceRawId), String(targetProvider), 'matched',
       String(candidate.id), confidence, String(candidate.title || ''), artist, album, cover, ms, now(),
     );
   }
 
   function persistUnmatched(sourceProvider, sourceRawId, targetProvider) {
-    qUpsert.run(
+    const s = ensureDb(true);
+    s.qUpsert.run(
       String(sourceProvider), String(sourceRawId), String(targetProvider), 'unmatched',
       null, 0, '', '', '', '', 0, now(),
     );
@@ -268,20 +282,24 @@ function createFeedMatcher({dbPath = null, now = Date.now} = {}) {
   }
 
   function clear({sourceProvider = null, targetProvider = null, sourceRawId = null} = {}) {
+    const s = ensureDb(false);
+    if (!s) return {deleted: 0};
     if (sourceProvider && sourceRawId && targetProvider) {
-      return {deleted: qClearOne.run(String(sourceProvider), String(sourceRawId), String(targetProvider)).changes};
+      return {deleted: s.qClearOne.run(String(sourceProvider), String(sourceRawId), String(targetProvider)).changes};
     }
     if (sourceProvider && targetProvider) {
-      return {deleted: qClearPair.run(String(sourceProvider), String(targetProvider)).changes};
+      return {deleted: s.qClearPair.run(String(sourceProvider), String(targetProvider)).changes};
     }
     if (sourceProvider) {
-      return {deleted: qClearSource.run(String(sourceProvider)).changes};
+      return {deleted: s.qClearSource.run(String(sourceProvider)).changes};
     }
-    return {deleted: qClearAll.run().changes};
+    return {deleted: s.qClearAll.run().changes};
   }
 
   function stats() {
-    const rows = qStats.all();
+    const s = ensureDb(false);
+    if (!s) return {matched: 0, unmatched: 0, pairs: []};
+    const rows = s.qStats.all();
     const byPair = {};
     let matched = 0, unmatched = 0;
     for (const row of rows) {
@@ -300,7 +318,13 @@ function createFeedMatcher({dbPath = null, now = Date.now} = {}) {
     resolveTrackBatch,
     clear,
     stats,
-    close: () => { try { db.close(); } catch {} },
+    close: () => {
+      if (!db) return;
+      const cur = db;
+      db = null;
+      stmts = null;
+      try { cur.close(); } catch {}
+    },
   };
 }
 
