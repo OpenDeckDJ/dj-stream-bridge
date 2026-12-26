@@ -2257,11 +2257,80 @@ function secRouteKey(client, slot, sectionId) {
   return `${client}:${slot}:${sectionId}`;
 }
 
-function defaultFeedIdForSection(providerId, slot, sectionId) {
+function normalizeUiDefaultSources(rawSources, providerId) {
+  const out = [];
+  for (const item of Array.isArray(rawSources) ? rawSources : []) {
+    if (typeof item === 'string' && item.trim()) {
+      out.push({provider: providerId, feed: item.trim(), label: ''});
+      continue;
+    }
+    if (item && typeof item === 'object' && typeof item.feed === 'string' && item.feed.trim()) {
+      out.push({
+        provider: item.provider || providerId,
+        feed: item.feed.trim(),
+        label: item.label ? String(item.label) : '',
+      });
+    }
+  }
+  return out;
+}
+
+function defaultRouteSpecForSection(providerId, client, slot, sectionId) {
   const map = state.sec.defaults?.[providerId];
-  if (!map || typeof map !== 'object') return '';
-  const bySlot = slot && map[slot] && typeof map[slot] === 'object' ? map[slot][sectionId] : '';
-  return typeof bySlot === 'string' && bySlot ? bySlot : (typeof map[sectionId] === 'string' ? map[sectionId] : '');
+  if (!map || typeof map !== 'object' || !sectionId) return null;
+  let rawSpec;
+  const effClient = client && client !== '*' ? client : null;
+  if (effClient && map.clients && typeof map.clients === 'object' && map.clients[effClient] && typeof map.clients[effClient] === 'object') {
+    const clientMap = map.clients[effClient];
+    const byClientSlot = slot && clientMap[slot] && typeof clientMap[slot] === 'object' ? clientMap[slot][sectionId] : undefined;
+    const picked = byClientSlot !== undefined ? byClientSlot : clientMap[sectionId];
+    if (picked === null || picked === false || picked === '') return null;
+    if (picked !== undefined) rawSpec = picked;
+  }
+  if (rawSpec === undefined) {
+    const bySlot = slot && map[slot] && typeof map[slot] === 'object' ? map[slot][sectionId] : undefined;
+    const picked = bySlot !== undefined ? bySlot : map[sectionId];
+    if (picked === null || picked === false || picked === '') return null;
+    rawSpec = picked;
+  }
+  if (typeof rawSpec === 'string' && rawSpec.trim()) {
+    return {
+      mode: 'single',
+      dedupe: true,
+      labelPrefix: false,
+      limitPerSource: 150,
+      matchProvider: '',
+      sources: [{provider: providerId, feed: rawSpec.trim(), label: ''}],
+    };
+  }
+  if (Array.isArray(rawSpec)) {
+    const sources = normalizeUiDefaultSources(rawSpec, providerId);
+    if (!sources.length) return null;
+    return {
+      mode: 'subfolders',
+      dedupe: true,
+      labelPrefix: false,
+      limitPerSource: 100,
+      matchProvider: '',
+      sources,
+    };
+  }
+  if (rawSpec && typeof rawSpec === 'object' && Array.isArray(rawSpec.sources)) {
+    const sources = normalizeUiDefaultSources(rawSpec.sources, providerId);
+    if (!sources.length) return null;
+    const mode = ['single', 'fallback', 'subfolders', 'merge'].includes(rawSpec.mode)
+      ? rawSpec.mode
+      : (sources.length > 1 ? 'subfolders' : 'single');
+    return {
+      mode,
+      dedupe: rawSpec.dedupe !== false,
+      labelPrefix: rawSpec.labelPrefix === true,
+      limitPerSource: Number.isFinite(rawSpec.limitPerSource) ? rawSpec.limitPerSource : 150,
+      matchProvider: rawSpec.matchProvider || '',
+      sources,
+    };
+  }
+  return null;
 }
 
 function getSectionDraft(client, slot, sectionDef, boundProviderId = '') {
@@ -2282,11 +2351,23 @@ function getSectionDraft(client, slot, sectionDef, boundProviderId = '') {
   const firstProvider = (boundProviderId && state.sec.providers.some((p) => p.id === boundProviderId))
     ? boundProviderId
     : (state.sec.providers[0]?.id || '');
-  const defFeed = firstProvider ? defaultFeedIdForSection(firstProvider, slot, sectionDef.id) : '';
-  const firstFeed = defFeed && (state.sec.feeds[firstProvider] || []).some((f) => f.id === defFeed)
-    ? defFeed
-    : (firstProvider ? defaultFeedForProvider(firstProvider, sectionDef.kind) : '');
-  const defaultMode = defFeed ? 'single' : (sectionDef.modes?.[0] || (sectionDef.kind === 'collections' ? 'subfolders' : 'single'));
+  const defRoute = firstProvider ? defaultRouteSpecForSection(firstProvider, client, slot, sectionDef.id) : null;
+  if (defRoute && defRoute.sources.length) {
+    const validSources = defRoute.sources.filter((s) => (state.sec.feeds[s.provider] || []).some((f) => f.id === s.feed));
+    if (validSources.length) {
+      state.sec.drafts[key] = {
+        mode: defRoute.mode,
+        dedupe: defRoute.dedupe !== false,
+        labelPrefix: defRoute.labelPrefix === true,
+        limitPerSource: defRoute.limitPerSource || 150,
+        matchProvider: defRoute.matchProvider || '',
+        sources: validSources.map((s) => ({provider: s.provider, feed: s.feed, label: s.label || ''})),
+      };
+      return state.sec.drafts[key];
+    }
+  }
+  const firstFeed = firstProvider ? defaultFeedForProvider(firstProvider, sectionDef.kind) : '';
+  const defaultMode = sectionDef.modes?.[0] || (sectionDef.kind === 'collections' ? 'subfolders' : 'single');
   state.sec.drafts[key] = {
     mode: defaultMode,
     dedupe: true,
@@ -2384,15 +2465,17 @@ function renderSections() {
     const saved = sec.routes[key] || null;
     const inherited = !saved && targetObj.client !== '*' ? (sec.routes[wildKey] || null) : null;
     const isOpen = sec.openSection === key;
-    const defFeedId = !saved && !inherited && slotObj.providerId
-      ? defaultFeedIdForSection(slotObj.providerId, slotObj.slot, sectionDef.id)
-      : '';
-    const defFeedMeta = defFeedId ? feedDescriptorOf(slotObj.providerId, defFeedId) : null;
+    const defRoute = !saved && !inherited && slotObj.providerId
+      ? defaultRouteSpecForSection(slotObj.providerId, targetObj.client, slotObj.slot, sectionDef.id)
+      : null;
+    const defTitles = (defRoute?.sources || [])
+      .map((s) => s.label || feedDescriptorOf(s.provider, s.feed)?.title || s.feed)
+      .filter(Boolean);
     const statusBadge = saved
       ? pill('pass', `已自定义（${saved.sources.length} 源 / ${saved.mode}）`)
       : inherited
         ? pill('warn', `继承全局（${inherited.sources.length} 源 / ${inherited.mode}）`)
-        : pill('', defFeedMeta ? `默认：${defFeedMeta.title}` : '默认');
+        : pill('', defTitles.length ? `默认：${defTitles.join(' + ')}` : '默认');
 
     const head = el('div', {class: 'sec-head'}, [
       el('div', {}, [

@@ -48,6 +48,7 @@ function normalizeFeedDescriptor(raw, providerName, {builtin = false} = {}) {
     group: typeof raw.group === 'string' && raw.group.trim() ? raw.group.trim().slice(0, 32) : (builtin ? '内置' : '扩展'),
     description: typeof raw.description === 'string' ? raw.description.trim().slice(0, 160) : '',
     auth,
+    trackCount: Number.isFinite(raw.trackCount) && raw.trackCount > 0 ? Math.round(raw.trackCount) : 0,
     metadataOnly: raw.metadataOnly === true,
     requiresSeed: raw.requiresSeed === true,
     builtin: Boolean(builtin),
@@ -462,7 +463,7 @@ function createFeedEngine({services, feedMatcher = null, sectionRoutes = null} =
               title: src.label || meta?.title || src.feed,
               description: meta?.description || '',
               cover: '',
-              trackCount: 0,
+              trackCount: meta?.trackCount || 0,
               readonly: true,
               owned: false,
               editable: false,
@@ -553,33 +554,104 @@ function createFeedEngine({services, feedMatcher = null, sectionRoutes = null} =
     return raw;
   }
 
-  function defaultFeedForSection(providerName, slot, section) {
+  function isDefaultOptOut(value) {
+    return value === null || value === false || value === '';
+  }
+
+  function normalizeDefaultSources(rawSources, providerName) {
+    const sources = [];
+    for (const item of Array.isArray(rawSources) ? rawSources : []) {
+      if (typeof item === 'string') {
+        if (FEED_ID_RE.test(item)) sources.push({provider: providerName, feed: item});
+        continue;
+      }
+      if (!item || typeof item !== 'object') continue;
+      const feed = item.feed;
+      if (typeof feed !== 'string' || !FEED_ID_RE.test(feed)) continue;
+      sources.push({
+        provider: item.provider || providerName,
+        feed,
+        ...(item.label ? {label: String(item.label)} : {}),
+      });
+    }
+    return sources;
+  }
+
+  function defaultRouteForSection(providerName, slot, section, {client = null} = {}) {
     const map = defaultSectionMapFor(providerName);
     if (!map || !section) return null;
-    const bySlot = slot && map[slot] && typeof map[slot] === 'object' ? map[slot][section] : undefined;
-    const picked = typeof bySlot === 'string' ? bySlot : (typeof map[section] === 'string' ? map[section] : '');
-    return FEED_ID_RE.test(picked) ? picked : null;
+    let rawSpec;
+    if (client && map.clients && typeof map.clients === 'object' && map.clients[client] && typeof map.clients[client] === 'object') {
+      const clientMap = map.clients[client];
+      const byClientSlot = slot && clientMap[slot] && typeof clientMap[slot] === 'object' ? clientMap[slot][section] : undefined;
+      const picked = byClientSlot !== undefined ? byClientSlot : clientMap[section];
+      if (isDefaultOptOut(picked)) return null;
+      if (picked !== undefined) rawSpec = picked;
+    }
+    if (rawSpec === undefined) {
+      const bySlot = slot && map[slot] && typeof map[slot] === 'object' ? map[slot][section] : undefined;
+      const picked = bySlot !== undefined ? bySlot : map[section];
+      if (isDefaultOptOut(picked)) return null;
+      rawSpec = picked;
+    }
+    if (typeof rawSpec === 'string') {
+      if (!FEED_ID_RE.test(rawSpec)) return null;
+      return {
+        mode: 'single',
+        dedupe: true,
+        labelPrefix: false,
+        limitPerSource: 150,
+        matchProvider: null,
+        sources: [{provider: providerName, feed: rawSpec}],
+      };
+    }
+    if (Array.isArray(rawSpec)) {
+      const sources = normalizeDefaultSources(rawSpec, providerName);
+      if (!sources.length) return null;
+      return {
+        mode: 'subfolders',
+        dedupe: true,
+        labelPrefix: false,
+        limitPerSource: 100,
+        matchProvider: null,
+        sources,
+      };
+    }
+    if (rawSpec && typeof rawSpec === 'object' && Array.isArray(rawSpec.sources)) {
+      const sources = normalizeDefaultSources(rawSpec.sources, providerName);
+      if (!sources.length) return null;
+      const mode = ['single', 'fallback', 'subfolders', 'merge'].includes(rawSpec.mode)
+        ? rawSpec.mode
+        : (sources.length > 1 ? 'subfolders' : 'single');
+      return {
+        mode,
+        dedupe: rawSpec.dedupe !== false,
+        labelPrefix: Boolean(rawSpec.labelPrefix),
+        limitPerSource: Number.isFinite(rawSpec.limitPerSource) ? rawSpec.limitPerSource : 150,
+        matchProvider: rawSpec.matchProvider || null,
+        sources,
+      };
+    }
+    return null;
+  }
+
+  function defaultFeedForSection(providerName, slot, section, client = null) {
+    const route = defaultRouteForSection(providerName, slot, section, {client});
+    return route?.sources?.[0]?.feed || null;
   }
 
   function resolveRoute(client, slot, section, {primaryProvider = null} = {}) {
     const explicit = sectionRoutes ? sectionRoutes.resolve(client, slot, section) : null;
     if (explicit) return explicit;
     if (primaryProvider) {
-      const defFeed = defaultFeedForSection(primaryProvider, slot, section);
-      if (defFeed) {
+      const defRoute = defaultRouteForSection(primaryProvider, slot, section, {client});
+      if (defRoute) {
         return {
-          key: `default:${slot}:${section}`,
+          key: 'default:' + (client || '*') + ':' + (slot || '*') + ':' + section,
           revision: 0,
           wildcard: true,
           isDefault: true,
-          route: {
-            mode: 'single',
-            dedupe: true,
-            labelPrefix: false,
-            limitPerSource: 150,
-            matchProvider: null,
-            sources: [{provider: primaryProvider, feed: defFeed}],
-          },
+          route: defRoute,
         };
       }
     }
@@ -650,6 +722,7 @@ function createFeedEngine({services, feedMatcher = null, sectionRoutes = null} =
     listFeedsForProvider,
     listAllFeeds,
     listAllDefaults,
+    defaultRouteForSection,
     defaultFeedForSection,
     readSingleFeed,
     readVirtualCollectionTracks,

@@ -347,17 +347,17 @@ test('uncached FLAC relay enforces audio/flac Content-Type, reuses resolved sour
 test('editorial UUID playlists map uniquely to curatedPlaylistIds and return 404 beyond available charts', async (t) => {
   // Single chartPlaylistId only -> first editorial UUID returns 200, second returns 404 (no duplicate charts)
   const single = await startGw(t);
-  const s1 = await req(single.base + '/v1/playlists/b425db02-07e5-4628-bbb8-b4b1cfeef57f');
-  const s2 = await req(single.base + '/v1/playlists/3dd419f2-ab69-4c94-b418-9e8f7595c684');
+  const s1 = await req(single.base + '/v1/playlists/2a943025-3673-4599-b62b-12c9614c0c05');
+  const s2 = await req(single.base + '/v1/playlists/8c20978f-74eb-4a27-b28c-3dcda62ef51a');
   assert.equal(s1.status, 200);
   assert.equal(s1.body.uuid, 'pl_amber:chart-1');
   assert.equal(s2.status, 404);
 
   // Multiple curatedPlaylistIds -> distinct playlists per editorial UUID, extras 404
   const multi = await startGw(t, {provider: {curatedPlaylistIds: ['hot-1', 'edm-2']}});
-  const m1 = await req(multi.base + '/v1/playlists/b425db02-07e5-4628-bbb8-b4b1cfeef57f');
-  const m2 = await req(multi.base + '/v1/playlists/3dd419f2-ab69-4c94-b418-9e8f7595c684');
-  const m3 = await req(multi.base + '/v1/playlists/2a943025-3673-4599-b62b-12c9614c0c05');
+  const m1 = await req(multi.base + '/v1/playlists/2a943025-3673-4599-b62b-12c9614c0c05');
+  const m2 = await req(multi.base + '/v1/playlists/8c20978f-74eb-4a27-b28c-3dcda62ef51a');
+  const m3 = await req(multi.base + '/v1/playlists/406948b1-a8d4-493d-9672-90df47580540');
   assert.equal(m1.status, 200);
   assert.equal(m1.body.uuid, 'pl_amber:hot-1');
   assert.equal(m2.status, 200);

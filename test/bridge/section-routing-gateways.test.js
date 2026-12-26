@@ -495,3 +495,267 @@ test('零配置 defaultSections 自动点亮 djay SoundCloud Demo 精选歌单�
   assert.equal(seenSeedId, '101');
   assert.equal(rel.body.collection[0].title, 'Related Gem');
 });
+
+test('Serato 与 rekordbox 7.3 的 SoundCloud 空文件夹映射、分页与 Artist Recommend 协议对齐', async (t) => {
+  const {dir, defer} = createTempScope(t);
+  const featTrack = {provider: 'alpha', id: 'f1', title: 'Featured Cut', artists: [{id: 'art-9', name: 'DJ Feat'}], album: {id: '1', title: 'F'}, durationMs: 180000, availability: 'full'};
+  const albumTrack = {provider: 'alpha', id: 'a1', title: 'Album Cut', artists: [{id: 'art-2', name: 'Album Artist'}], album: {id: '2', title: 'LP'}, durationMs: 190000, availability: 'full'};
+  const histTrack = {provider: 'alpha', id: 'h1', title: 'History Cut', artists: [{id: 'art-3', name: 'Hist'}], album: {id: '3', title: 'H'}, durationMs: 170000, availability: 'full'};
+  const artTrack = {provider: 'alpha', id: 'r1', title: 'Artist Rec Cut', artists: [{id: 'art-9', name: 'DJ Feat'}], album: {id: '9', title: 'R'}, durationMs: 200000, availability: 'full'};
+  const extraTrack = {provider: 'alpha', id: 'e1', title: 'Extra Cut', artists: [{id: 'art-4', name: 'Extra'}], album: {id: '4', title: 'E'}, durationMs: 160000, availability: 'full'};
+
+  const providers = {
+    alpha: {
+      authKind: 'cookie',
+      getTrack: async (id) => (String(id) === 'f1' ? featTrack : albumTrack),
+      getLikedTracks: async () => ({items: [featTrack], total: 1}),
+      getUserPlaylists: async () => ({items: [{id: 'pl-real', title: 'Real Playlist', trackCount: 1, owned: true}], total: 1}),
+      getPlaylist: async () => ({id: 'pl-real', title: 'Real Playlist', trackCount: 1, owned: true}),
+      getPlaylistTracks: async () => ({items: [featTrack, extraTrack], total: 2}),
+      searchTracks: async () => ({items: [artTrack], total: 1}),
+      listFeeds: async () => [
+        {id: 'feat-cols', title: '精选合集', kind: 'collections', auth: 'none'},
+        {id: 'alb-cols', title: '专辑合集', kind: 'collections', auth: 'none'},
+        {id: 'fol-cols', title: '关注合集', kind: 'collections', auth: 'none'},
+        {id: 'hist', title: '历史', kind: 'tracks', auth: 'none'},
+        {id: 'trend-cols', title: '曲风合集', kind: 'collections', auth: 'none'},
+        {id: 'extra-cols', title: '附加歌单', kind: 'collections', auth: 'none'},
+        {id: 'artists', title: '艺人曲目', kind: 'collections', auth: 'none'},
+      ],
+      readFeed: async (feedId, {childId, itemId}) => {
+        const child = childId || itemId;
+        if (feedId === 'feat-cols') {
+          if (child === 'feat-a') return {items: [featTrack], total: 1};
+          if (child === 'feat-b') return {items: [extraTrack], total: 1};
+          return {items: [
+            {id: 'feat-a', title: 'Feat A', trackCount: 0},
+            {id: 'feat-b', title: 'Feat B', trackCount: 1},
+          ], total: 2};
+        }
+        if (feedId === 'alb-cols') {
+          if (child === 'alb-1') return {items: [albumTrack], total: 1};
+          return {items: [{id: 'alb-1', title: 'Night LP', description: 'Album Artist', trackCount: 0, isAlbum: true}], total: 1};
+        }
+        if (feedId === 'fol-cols') {
+          if (child === 'fol-1') return {items: [artTrack], total: 1};
+          return {items: [{id: 'fol-1', title: 'Follow DJ', trackCount: 1, isArtist: true}], total: 1};
+        }
+        if (feedId === 'hist') return {items: [histTrack], total: 1};
+        if (feedId === 'trend-cols') {
+          if (child) return {items: [featTrack], total: 1};
+          return {items: [{id: 'g-house', title: 'House', trackCount: 1}], total: 1};
+        }
+        if (feedId === 'extra-cols') {
+          if (child === 'ex-1') return {items: [extraTrack], total: 1};
+          return {items: [{id: 'ex-1', title: 'Pinned Extra', trackCount: 1}], total: 1};
+        }
+        if (feedId === 'artists') {
+          if (child === 'art-9') return {items: [artTrack], total: 1};
+          return {items: [{id: 'art-9', title: 'DJ Feat', trackCount: 1, isArtist: true}], total: 1};
+        }
+        return {items: [], total: 0};
+      },
+      resolvePlayback: async () => ({url: 'http://127.0.0.1:1/x.mp3'}),
+    },
+  };
+
+  const services = createServices('generic', {stateDir: path.join(dir, 'state'), providers});
+  defer(() => services.close());
+  services.accounts.saveProvider('alpha', {uid: '100', cookie: 'uin=100'});
+  services.sectionRoutes.set('*', 'two', 'featured', {mode: 'subfolders', sources: [{provider: 'alpha', feed: 'feat-cols'}]});
+  services.sectionRoutes.set('*', 'two', 'albums', {mode: 'subfolders', sources: [{provider: 'alpha', feed: 'alb-cols'}]});
+  services.sectionRoutes.set('*', 'two', 'following', {mode: 'subfolders', sources: [{provider: 'alpha', feed: 'fol-cols'}]});
+  services.sectionRoutes.set('*', 'two', 'history', {mode: 'single', sources: [{provider: 'alpha', feed: 'hist'}]});
+  services.sectionRoutes.set('*', 'two', 'trending', {mode: 'subfolders', sources: [{provider: 'alpha', feed: 'trend-cols'}]});
+  services.sectionRoutes.set('*', 'two', 'playlists_extra', {mode: 'subfolders', sources: [{provider: 'alpha', feed: 'extra-cols'}]});
+  services.sectionRoutes.set('*', 'two', 'liked', {mode: 'single', sources: [{provider: 'alpha', feed: 'builtin:liked'}]});
+
+  const handler = createSoundCloudGateway({services, providerName: 'alpha', audioDir: path.join(dir, 'audio')});
+  const server = http.createServer((req, res) => {
+    if (req.headers['x-test-client']) req._bridgeClient = req.headers['x-test-client'];
+    return handler(req, res);
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  defer(() => new Promise((r) => { server.close(r); server.closeAllConnections?.(); }));
+  const base = 'http://127.0.0.1:' + server.address().port;
+  const serato = {'x-test-client': 'serato'};
+  const rb = {'x-test-client': 'rekordbox'};
+
+  const likes = await reqJson(base + '/users/soundcloud:users:1/likes/playlists?limit=100&linked_partitioning=true', {headers: serato});
+  assert.equal(likes.status, 200);
+  assert.equal(likes.body.collection.length, 3);
+  assert.equal(likes.body.collection[0].title, 'Feat B');
+  assert.equal(likes.body.collection[0].is_album, false);
+  assert.equal(likes.body.collection[1].title, 'Feat A');
+  assert.ok(likes.body.collection[1].track_count > 0);
+  assert.equal(likes.body.collection[2].is_album, true);
+  assert.equal(likes.body.collection[2].user.username, 'Album Artist');
+  assert.ok(likes.body.collection[2].track_count > 0);
+  const albumTracks = await reqJson(base + '/playlists/' + likes.body.collection[2].id + '/tracks', {headers: serato});
+  assert.equal(albumTracks.body.collection[0].title, 'Album Cut');
+
+  const recent = await reqJson(base + '/recently-played/tracks?client_id=x', {headers: rb});
+  assert.equal(recent.status, 200);
+  assert.equal(Array.isArray(recent.body), true);
+  assert.equal(recent.body[0].urn.startsWith('soundcloud:tracks:'), true);
+  assert.equal(typeof recent.body[0].played_at, 'number');
+
+  const fol = await reqJson(base + '/users/soundcloud:users:100/followings', {headers: rb});
+  assert.equal(fol.body.collection[0].username, 'Follow DJ');
+
+  const liked = await reqJson(base + '/me/likes/tracks', {headers: rb});
+  const artistId = liked.body.collection[0].user.id;
+  const uploads = await reqJson(base + '/users/' + artistId + '/tracks/uploads', {headers: rb});
+  assert.equal(uploads.body.collection[0].title, 'Artist Rec Cut');
+
+  const me = await reqJson(base + '/me', {headers: rb});
+  const meUrn = me.body.urn || ('soundcloud:users:' + me.body.id);
+  const myPls = await reqJson(base + '/users/' + meUrn + '/playlists', {headers: rb});
+  assert.equal(myPls.body.collection[0].title, 'Pinned Extra');
+  assert.equal(myPls.body.collection[1].title, 'Real Playlist');
+  assert.equal(myPls.body.next_href, null);
+
+  const seratoPls = await reqJson(base + '/me/playlists?limit=100&linked_partitioning=true', {headers: serato});
+  assert.equal(seratoPls.body.collection[0].title, 'Real Playlist');
+  assert.equal(seratoPls.body.collection[1].title, 'Pinned Extra');
+  assert.equal(seratoPls.body.next_href, null);
+
+  const trend = await reqJson(base + '/trending', {headers: rb});
+  assert.deepEqual(trend.body.categories.audio, []);
+  assert.equal(trend.body.collection.length, 0);
+  assert.equal(trend.body.categories.music[0], 'House');
+
+  const realList = await reqJson(base + '/users/me/playlists', {headers: rb});
+  const realId = realList.body.collection.find((row) => row.title === 'Real Playlist').id;
+  const paged = await reqJson(base + '/playlists/soundcloud:playlists:' + realId + '?limit=1&offset=0', {headers: rb});
+  assert.equal(paged.status, 200);
+  assert.equal(Array.isArray(paged.body.tracks), true);
+  assert.equal(paged.body.tracks.length, 1);
+  assert.ok(paged.body.next_href);
+
+  const free = await reqJson(base + '/playlists/soundcloud:playlists:424242?limit=1&offset=0', {headers: rb});
+  assert.equal(free.status, 200);
+  assert.equal(free.body.tracks[0].title, 'Featured Cut');
+  assert.ok(Object.prototype.hasOwnProperty.call(free.body, 'next_href'));
+});
+
+test('Serato 与 rekordbox 7.3 的 TIDAL Tidal for DJs、Albums、My Mix、Recommend 与 Featured 协议对齐', async (t) => {
+  const {dir, defer} = createTempScope(t);
+  const featTrack = {provider: 'alpha', id: 'tf1', title: 'Editorial Cut', artists: [{id: '0025NhlN2yWrP4', name: 'Singer Mid'}], album: {id: '1', title: 'E'}, durationMs: 180000, availability: 'full'};
+  const albumTrack = {provider: 'alpha', id: 'ta1', title: 'Album Track', artists: [{id: '0', name: 'ZeroId Artist A'}], album: {id: '2', title: 'LP'}, durationMs: 190000, availability: 'full'};
+  const mixTrack = {provider: 'alpha', id: 'tm1', title: 'Mix Track', artists: [{id: '0', name: 'ZeroId Artist B'}], album: {id: '3', title: 'M'}, durationMs: 200000, availability: 'full'};
+  const recTrack = {provider: 'alpha', id: 'tr1', title: 'Radio Cut', artists: [{id: '13', name: 'Radio Singer'}], album: {id: '4', title: 'R'}, durationMs: 210000, availability: 'full'};
+  const artTrack = {provider: 'alpha', id: 'tt1', title: 'Top Cut', artists: [{id: '0025NhlN2yWrP4', name: 'Singer Mid'}], album: {id: '5', title: 'T'}, durationMs: 170000, availability: 'full'};
+
+  const providers = {
+    alpha: {
+      authKind: 'cookie',
+      getTrack: async () => featTrack,
+      getLikedTracks: async () => ({items: [featTrack], total: 1}),
+      getUserPlaylists: async () => ({items: [], total: 0}),
+      searchTracks: async () => ({items: [artTrack], total: 1}),
+      listFeeds: async () => [
+        {id: 'feat-cols', title: '精选', kind: 'collections', auth: 'none'},
+        {id: 'alb-cols', title: '专辑', kind: 'collections', auth: 'none'},
+        {id: 'mix-cols', title: '混音', kind: 'collections', auth: 'none'},
+        {id: 'radio', title: '电台', kind: 'tracks', auth: 'none'},
+        {id: 'artists', title: '艺人', kind: 'collections', auth: 'none'},
+      ],
+      readFeed: async (feedId, {childId, itemId}) => {
+        const child = childId || itemId;
+        if (feedId === 'feat-cols') {
+          if (child === 'ed-1') return {items: [featTrack], total: 1};
+          if (child === 'ed-2') return {items: [mixTrack], total: 1};
+          return {items: [
+            {id: 'ed-1', title: 'Editorial One', trackCount: 1},
+            {id: 'ed-2', title: 'Editorial Two', trackCount: 1},
+          ], total: 2};
+        }
+        if (feedId === 'alb-cols') {
+          if (child === 'alb-1') return {items: [albumTrack], total: 1};
+          return {items: [{id: 'alb-1', title: 'Cold LP', description: 'Album Singer', trackCount: 0}], total: 1};
+        }
+        if (feedId === 'mix-cols') {
+          if (child === 'mx-1') return {items: [mixTrack], total: 1};
+          return {items: [{id: 'mx-1', title: 'My Mix 1', description: 'Daily blend', trackCount: 1}], total: 1};
+        }
+        if (feedId === 'radio') return {items: [recTrack], total: 1};
+        if (feedId === 'artists') {
+          if (child === '0025NhlN2yWrP4') return {items: [artTrack], total: 1};
+          return {items: [], total: 0};
+        }
+        return {items: [], total: 0};
+      },
+      resolvePlayback: async () => ({url: 'http://127.0.0.1:1/x.mp3'}),
+    },
+  };
+
+  const services = createServices('generic', {stateDir: path.join(dir, 'state'), providers});
+  defer(() => services.close());
+  services.accounts.saveProvider('alpha', {uid: '77', cookie: 'uin=77'});
+  services.sectionRoutes.set('*', 'one', 'featured', {mode: 'subfolders', sources: [{provider: 'alpha', feed: 'feat-cols'}]});
+  services.sectionRoutes.set('*', 'one', 'albums', {mode: 'subfolders', sources: [{provider: 'alpha', feed: 'alb-cols'}]});
+  services.sectionRoutes.set('*', 'one', 'mymix', {mode: 'subfolders', sources: [{provider: 'alpha', feed: 'mix-cols'}]});
+  services.sectionRoutes.set('*', 'one', 'radio', {mode: 'single', sources: [{provider: 'alpha', feed: 'radio'}]});
+  services.sectionRoutes.set('*', 'one', 'liked', {mode: 'single', sources: [{provider: 'alpha', feed: 'builtin:liked'}]});
+
+  const startTidal = async (client) => {
+    const gw = createTidalGateway({services, providerName: 'alpha', audioDir: path.join(dir, 'tidal-audio')});
+    const server = http.createServer((req, res) => {
+      req._bridgeClient = client;
+      return gw(req, res);
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    defer(() => new Promise((r) => { server.close(r); server.closeAllConnections?.(); }));
+    return 'http://127.0.0.1:' + server.address().port;
+  };
+
+  const seratoBase = await startTidal('serato');
+  const ed = await reqJson(seratoBase + '/v1/playlists/2a943025-3673-4599-b62b-12c9614c0c05');
+  assert.equal(ed.status, 200);
+  assert.equal(ed.body.title, 'Editorial One');
+  assert.ok(ed.body.numberOfTracks > 0);
+  const edItems = await reqJson(seratoBase + '/v1/playlists/2a943025-3673-4599-b62b-12c9614c0c05/items');
+  assert.equal(edItems.body.items[0].item.title, 'Editorial Cut');
+  const missing = await reqJson(seratoBase + '/v1/playlists/406948b1-a8d4-493d-9672-90df47580540');
+  assert.equal(missing.status, 404);
+
+  const albFav = await reqJson(seratoBase + '/v1/users/1/favorites/albums');
+  const album = albFav.body.items[0].item;
+  assert.equal(Number.isInteger(album.id) && album.id > 0 && album.id <= 2147483647, true);
+  assert.equal(Number.isInteger(album.numberOfTracks) && album.numberOfTracks > 0, true);
+  assert.equal(album.artist.name, 'Album Singer');
+
+  const coldBase = await startTidal('serato');
+  const coldTracks = await reqJson(coldBase + '/v1/albums/' + album.id + '/tracks');
+  assert.equal(coldTracks.body.items[0].title, 'Album Track');
+
+  const rbBase = await startTidal('rekordbox');
+  const mixes = await reqJson(rbBase + '/v1/mixes/daily/track');
+  assert.equal(Array.isArray(mixes.body), true);
+  assert.equal(mixes.body[0].title, 'My Mix 1');
+  const mixItems = await reqJson(rbBase + '/v1/mixes/' + mixes.body[0].id + '/items');
+  assert.equal(mixItems.body.items[0].item.title, 'Mix Track');
+  const rbAlbTracks = await reqJson(rbBase + '/v1/albums/' + album.id + '/tracks');
+  assert.notEqual(rbAlbTracks.body.items[0].artist.id, mixItems.body.items[0].item.artist.id);
+
+  const liked = await reqJson(rbBase + '/v1/users/1/favorites/tracks');
+  const seedId = liked.body.items[0].item.id;
+  const recs = await reqJson(rbBase + '/v1/tracks/' + seedId + '/recommendations');
+  assert.equal(recs.body.items[0].type, 'track');
+  assert.equal(recs.body.items[0].track.title, 'Radio Cut');
+  assert.equal(recs.body.items[0].item, undefined);
+
+  const artistId = liked.body.items[0].item.artist.id;
+  assert.equal(Number.isInteger(artistId) && artistId > 0, true);
+  const top = await reqJson(rbBase + '/v1/artists/' + artistId + '/toptracks');
+  assert.equal(top.body.items[0].title, 'Top Cut');
+
+  const rbFeat = await reqJson(rbBase + '/v1/featured');
+  assert.equal(rbFeat.body[0].hasPlaylists, false);
+  assert.equal(rbFeat.body[0].hasTracks, true);
+
+  const djayBase = await startTidal('djay');
+  const djayFeat = await reqJson(djayBase + '/v1/featured');
+  assert.equal(djayFeat.body[0].hasPlaylists, true);
+});

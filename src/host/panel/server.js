@@ -14,7 +14,7 @@ const {createSectionRoutesStore, normalizeRoute} = require('../section-routes');
 const {createClientPathsStore} = require('../system/client-paths');
 const {recordDiagnostic, readDiagnostics} = require('../diagnostics');
 const {writeDesktopLog} = require('./desktop-log');
-const {version: APP_VERSION = '1.2.2'} = require('../../../package.json');
+const {version: APP_VERSION = '1.2.3'} = require('../../../package.json');
 
 const BODY_LIMIT = 64 * 1024;
 const PLUGIN_UPLOAD_LIMIT = 2 * 1024 * 1024;

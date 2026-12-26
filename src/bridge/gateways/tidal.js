@@ -32,16 +32,16 @@ const MIME = {flac: 'audio/flac', m4a: 'audio/mp4', mp3: 'audio/mpeg'};
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // 固定顺序的官方精选 UUID 槽位：按插件声明的 curatedPlaylistIds 一一映射，超出部分返回 404，避免 DJ 软件显示多个重复榜单。
 const EDITORIAL_UUIDS = [
-  'b425db02-07e5-4628-bbb8-b4b1cfeef57f',
-  '3dd419f2-ab69-4c94-b418-9e8f7595c684',
   '2a943025-3673-4599-b62b-12c9614c0c05',
-  '406948b1-a8d4-493d-9672-90df47580540',
-  'f618a107-87e1-4af6-b66c-7fb8908508bb',
-  'edf3b7d2-cb42-41d7-93c0-afa2a395521b',
   '8c20978f-74eb-4a27-b28c-3dcda62ef51a',
+  '406948b1-a8d4-493d-9672-90df47580540',
+  '3dd419f2-ab69-4c94-b418-9e8f7595c684',
+  'edf3b7d2-cb42-41d7-93c0-afa2a395521b',
+  'b425db02-07e5-4628-bbb8-b4b1cfeef57f',
   '9412ba5b-4db0-4824-9f35-4f5f930f2738',
-  '4261748a-4287-4758-aaab-6d5be3e99e52',
+  'f618a107-87e1-4af6-b66c-7fb8908508bb',
   'e4d5a592-5957-421c-8106-a28616a5feff',
+  '4261748a-4287-4758-aaab-6d5be3e99e52',
 ];
 const TRACK_EXTRA = {
   audioQuality: 'LOSSLESS', audioModes: ['STEREO'], mediaMetadata: {tags: ['LOSSLESS']},
@@ -68,15 +68,29 @@ function safeInt31(value, fallback = 0) {
   return (h & 0x7fffffff) || 1;
 }
 
+function hasRealArtistId(value) {
+  if (value == null) return false;
+  const s = String(value).trim();
+  return s !== '' && s !== '0';
+}
+
+function normalizeTidalArtist(artist) {
+  if (!artist || typeof artist !== 'object') return artist;
+  const seed = hasRealArtistId(artist.id) ? artist.id : ('art:' + (artist.name || 'unknown'));
+  return {...artist, id: safeInt31(seed, 1)};
+}
+
 function trackBody(track) {
   const album = track.album || {};
   const rawId = String(track.id);
   const meta = trackMeta(track);
+  const artist = normalizeTidalArtist(track.artist);
+  const artists = Array.isArray(track.artists) ? track.artists.map(normalizeTidalArtist) : track.artists;
   return {
     id: /^-?\d+$/.test(rawId) ? Number(rawId) : rawId,
     title: track.title, duration: track.duration,
     trackNumber: track.trackNumber || 1, volumeNumber: track.volumeNumber || 1,
-    version: null, explicit: false, artist: track.artist, artists: track.artists,
+    version: null, explicit: false, artist, artists,
     album: {
       id: safeInt31(album.id, 0), title: album.title || '未知专辑', cover: album.cover || 'none',
       videoCover: null, numberOfTracks: 1, releaseDate: '2020-01-01',
@@ -167,11 +181,44 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
     return entry && entry.item ? {...entry, item: next} : next;
   }
 
+  const knownTidalArtists = new Map();
+  function rememberTrackArtists(rawTrack, formattedTrack, owner = primary) {
+    const raw = rawTrack && rawTrack.item ? rawTrack.item : rawTrack;
+    const formatted = formattedTrack && formattedTrack.item ? formattedTrack.item
+      : (formattedTrack && formattedTrack.track ? formattedTrack.track : formattedTrack);
+    if (!formatted || typeof formatted !== 'object') return;
+    const rawArtists = Array.isArray(raw?.artists) ? raw.artists : (raw?.artist ? [raw.artist] : []);
+    const fmtArtists = Array.isArray(formatted.artists) ? formatted.artists : (formatted.artist ? [formatted.artist] : []);
+    const count = Math.max(rawArtists.length, fmtArtists.length);
+    for (let i = 0; i < count; i += 1) {
+      const rawArt = rawArtists[i] && typeof rawArtists[i] === 'object' ? rawArtists[i] : {};
+      const fmtArt = fmtArtists[i] && typeof fmtArtists[i] === 'object' ? fmtArtists[i] : {};
+      const realRawId = hasRealArtistId(rawArt.id) ? String(rawArt.id).trim() : '';
+      const rec = {
+        rawArtistId: realRawId,
+        name: fmtArt.name || rawArt.name || '',
+        provider: owner,
+      };
+      for (const key of [fmtArt.id, realRawId]) {
+        if (key == null || key === '') continue;
+        const mapKey = String(key);
+        if (knownTidalArtists.size >= 2048 && !knownTidalArtists.has(mapKey)) {
+          knownTidalArtists.delete(knownTidalArtists.keys().next().value);
+        }
+        knownTidalArtists.set(mapKey, rec);
+      }
+    }
+  }
+
   function mapTrackList(items, mapFn) {
     const out = [];
     for (const entry of Array.isArray(items) ? items : []) {
       const next = applyEntryPolicy(entry, {allowHide: true});
-      if (next) out.push(mapFn(next));
+      if (next) {
+        const mapped = mapFn(next);
+        out.push(mapped);
+        rememberTrackArtists(next, mapped, (next && next.item ? next.item.provider : next?.provider) || primary);
+      }
     }
     return out;
   }
@@ -320,7 +367,10 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
       : {...row, id: row.id};
     const matchState = unavailableMatcher.getCachedMatch(owner, String(row.id));
     const next = applyUnavailablePolicy(projected, unavailablePolicy.get(), matchState, {allowHide: true});
-    return next ? trackBody(next) : null;
+    if (!next) return null;
+    const formatted = trackBody(next);
+    rememberTrackArtists(row, formatted, owner);
+    return formatted;
   }
 
   const virtualPlaylists = new Map();
@@ -349,11 +399,14 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
     if (kind === 'artist') {
       return {id: numId, name: col.title || '艺人', picture: cover, type: 'MAIN', url: 'https://listen.tidal.com/artist/' + numId};
     }
+    const artistName = String(col.description || col.artistName || col.artist || col.provider || 'Various Artists').trim() || 'Various Artists';
+    const artistId = safeInt31('art:' + artistName, 1);
+    const count = Number(col.trackCount) > 0 ? Math.round(Number(col.trackCount)) : 20;
     return {
-      id: numId, title: col.title || '专辑', numberOfTracks: col.trackCount || 0, numberOfVolumes: 1,
+      id: numId, title: col.title || '专辑', numberOfTracks: count, numberOfVolumes: 1,
       duration: 0, cover: cover || 'none', videoCover: null, releaseDate: '2020-01-01',
-      artist: {id: 1, name: col.provider || 'bridge', type: 'MAIN'},
-      artists: [{id: 1, name: col.provider || 'bridge', type: 'MAIN'}],
+      artist: {id: artistId, name: artistName, type: 'MAIN'},
+      artists: [{id: artistId, name: artistName, type: 'MAIN'}],
       audioQuality: 'LOSSLESS', allowStreaming: true, streamReady: true,
     };
   }
@@ -1155,7 +1208,7 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
               return {
                 name: col.title,
                 path: pl.uuid,
-                hasPlaylists: true,
+                hasPlaylists: requestClient(req) === 'rekordbox' ? false : true,
                 hasTracks: true,
                 hasAlbums: false,
                 hasArtists: false,
@@ -1220,6 +1273,60 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
     if (['/notifications', '/questionnaires', '/pages', '/filters'].includes(p)
         || /^\/(featured|filters)\//.test(p)) return json(res, 200, emptyPage(limit, offset));
 
+    if (p === '/mixes/daily/track' || p === '/mixes/daily') {
+      try {
+        let sec = await runSection('mymix', {wantKind: 'collections', limit: 50, offset: 0});
+        if (!sec || !sec.items?.length) {
+          sec = await runSection('featured', {wantKind: 'collections', limit: 6, offset: 0});
+        }
+        const mixes = (sec?.items || []).map((col, idx) => {
+          const pl = registerVirtualPlaylist(col, 'mymix');
+          const imgUrl = pl.image ? ('https://resources.tidal.com/images/' + pl.image + '/640x640.jpg') : '';
+          return {
+            id: pl.uuid,
+            title: col.title || ('My Mix ' + (idx + 1)),
+            subTitle: col.description || '',
+            mixNumber: idx + 1,
+            artists: [],
+            images: {S: imgUrl, M: imgUrl, L: imgUrl},
+          };
+        });
+        return json(res, 200, mixes);
+      } catch (error) { return sendStrict(res, error); }
+    }
+    const mixRoute = /^\/mixes\/([^/]+)(?:\/(items|tracks))?$/.exec(p);
+    if (mixRoute && mixRoute[1] !== 'daily') {
+      const id = decodeURIComponent(mixRoute[1]);
+      try {
+        let vpl = virtualPlaylists.get(id.toLowerCase());
+        if (!vpl && feedEngine) {
+          const warmMix = await runSection('mymix', {wantKind: 'collections', limit: 50, offset: 0});
+          if (warmMix?.kind === 'collections') warmMix.items.forEach((col) => registerVirtualPlaylist(col, 'mymix'));
+          vpl = virtualPlaylists.get(id.toLowerCase());
+          if (!vpl) {
+            const warmFeat = await runSection('featured', {wantKind: 'collections', limit: 6, offset: 0});
+            if (warmFeat?.kind === 'collections') warmFeat.items.forEach((col) => registerVirtualPlaylist(col, 'mymix'));
+            vpl = virtualPlaylists.get(id.toLowerCase());
+          }
+        }
+        if (!vpl) {
+          return mixRoute[2]
+            ? json(res, 200, emptyPage(limit, offset))
+            : json(res, 404, {status: 404, userMessage: 'Mix not found'});
+        }
+        if (!mixRoute[2]) return json(res, 200, {id: vpl.uuid, title: vpl.title, subTitle: vpl.description || ''});
+        if (!feedEngine) return json(res, 200, emptyPage(limit, offset));
+        const hit = feedEngine.resolveRoute(requestClient(req), 'one', 'mymix', {primaryProvider: primary})
+          || feedEngine.resolveRoute(requestClient(req), 'one', 'featured', {primaryProvider: primary});
+        const resFeed = await feedEngine.readVirtualCollectionTracks(vpl.id, {
+          client: requestClient(req), slot: 'one', primaryProvider: primary,
+          matchProvider: hit?.route?.matchProvider || primary, limit, offset, signal: requestSignal(req, res),
+        });
+        const items = projectFeedTrackList(resFeed?.items || [], mixRoute[2] !== 'tracks');
+        return json(res, 200, page(items, resFeed?.total ?? items.length, limit, offset));
+      } catch (error) { return sendStrict(res, error); }
+    }
+
     if (p === '/me/tracks' || p === '/me/recent/played/tracks' || p === '/me/recommendations') {
       if (!readOnly) return json(res, 501, {error: '当前曲库不支持该功能', code: 'unsupported'});
       try {
@@ -1239,11 +1346,19 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
     const albumTracks = /^\/albums\/([^/]+)\/(?:tracks|items)$/.exec(p);
     if (albumTracks) {
       const key = decodeURIComponent(albumTracks[1]);
+      if (!virtualEntities.get(key) && feedEngine) {
+        try {
+          const warm = await runSection('albums', {wantKind: 'collections', limit: 100, offset: 0});
+          if (warm?.kind === 'collections') warm.items.forEach((c) => registerVirtualEntity(c, 'album'));
+        } catch {}
+      }
       const ve = virtualEntities.get(key);
       if (ve && feedEngine) {
         try {
+          const hit = feedEngine.resolveRoute(requestClient(req), 'one', 'albums', {primaryProvider: primary});
           const resFeed = await feedEngine.readVirtualCollectionTracks(ve.id, {
-            client: requestClient(req), slot: 'one', primaryProvider: primary, limit, offset, signal: requestSignal(req, res),
+            client: requestClient(req), slot: 'one', primaryProvider: primary,
+            matchProvider: hit?.route?.matchProvider || primary, limit, offset, signal: requestSignal(req, res),
           });
           const wrapped = albumTracks[0].endsWith('/items');
           const items = projectFeedTrackList(resFeed?.items || [], wrapped);
@@ -1255,6 +1370,12 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
     const albumOne = /^\/albums\/([^/]+)$/.exec(p);
     if (albumOne) {
       const key = decodeURIComponent(albumOne[1]);
+      if (!virtualEntities.get(key) && feedEngine) {
+        try {
+          const warm = await runSection('albums', {wantKind: 'collections', limit: 100, offset: 0});
+          if (warm?.kind === 'collections') warm.items.forEach((c) => registerVirtualEntity(c, 'album'));
+        } catch {}
+      }
       const ve = virtualEntities.get(key);
       if (ve) return json(res, 200, registerVirtualEntity(ve, 'album'));
       try { if (typeof catalog.album === 'function') return json(res, 200, await catalog.album(key)); } catch {}
@@ -1263,14 +1384,50 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
     const artistTop = /^\/artists\/([^/]+)\/(?:toptracks|top-tracks)$/.exec(p);
     if (artistTop) {
       const key = decodeURIComponent(artistTop[1]);
-      const ve = virtualEntities.get(key);
+      let ve = virtualEntities.get(key);
+      if (!ve && feedEngine) {
+        try {
+          const warm = await runSection('artists', {wantKind: 'collections', limit: 100, offset: 0});
+          if (warm?.kind === 'collections') warm.items.forEach((c) => registerVirtualEntity(c, 'artist'));
+          ve = virtualEntities.get(key);
+        } catch {}
+      }
       if (ve && feedEngine) {
         try {
+          const hit = feedEngine.resolveRoute(requestClient(req), 'one', 'artists', {primaryProvider: primary});
           const resFeed = await feedEngine.readVirtualCollectionTracks(ve.id, {
-            client: requestClient(req), slot: 'one', primaryProvider: primary, limit, offset, signal: requestSignal(req, res),
+            client: requestClient(req), slot: 'one', primaryProvider: primary,
+            matchProvider: hit?.route?.matchProvider || primary, limit, offset, signal: requestSignal(req, res),
           });
           const items = projectFeedTrackList(resFeed?.items || [], false);
           return json(res, 200, page(items, resFeed?.total ?? items.length, limit, offset));
+        } catch (error) { return sendStrict(res, error); }
+      }
+      const knownArt = knownTidalArtists.get(key);
+      if (knownArt) {
+        try {
+          const t = targetForProvider(knownArt.provider);
+          const sig = requestSignal(req, res);
+          let resArt = null;
+          let fromFeed = false;
+          if (knownArt.rawArtistId && knownArt.rawArtistId !== '0' && typeof t.provider?.readFeed === 'function') {
+            try {
+              resArt = await t.gw.runWithAccount(() => t.provider.readFeed('artists', {
+                uid: t.gw.accountUid() || '', limit, offset, childId: knownArt.rawArtistId, itemId: knownArt.rawArtistId, signal: sig,
+              }));
+              fromFeed = Boolean(resArt && Array.isArray(resArt.items) && resArt.items.length);
+            } catch {}
+          }
+          if ((!resArt || !Array.isArray(resArt.items) || !resArt.items.length) && knownArt.name && knownArt.name !== 'bridge' && knownArt.name !== '未知艺人') {
+            try {
+              resArt = await t.gw.runWithAccount(() => t.catalog.search('/search/tracks', new URLSearchParams({query: knownArt.name, limit: String(limit), offset: String(offset)})));
+              fromFeed = false;
+            } catch {}
+          }
+          const items = fromFeed
+            ? projectFeedTrackList((resArt.items || []).map((r) => ({...r, provider: knownArt.provider})), false)
+            : mapTrackList(resArt?.items || [], unwrapTrack);
+          return json(res, 200, page(items, resArt?.totalNumberOfItems ?? resArt?.total ?? items.length, limit, offset));
         } catch (error) { return sendStrict(res, error); }
       }
       return json(res, 200, emptyPage(limit, offset));
@@ -1282,8 +1439,16 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
     const artistOne = /^\/artists\/([^/]+)$/.exec(p);
     if (artistOne) {
       const key = decodeURIComponent(artistOne[1]);
+      if (!virtualEntities.get(key) && feedEngine) {
+        try {
+          const warm = await runSection('artists', {wantKind: 'collections', limit: 100, offset: 0});
+          if (warm?.kind === 'collections') warm.items.forEach((c) => registerVirtualEntity(c, 'artist'));
+        } catch {}
+      }
       const ve = virtualEntities.get(key);
       if (ve) return json(res, 200, registerVirtualEntity(ve, 'artist'));
+      const knownArt = knownTidalArtists.get(key);
+      if (knownArt) return json(res, 200, {id: safeInt31(key, 1), name: knownArt.name || '艺人', picture: null, type: 'MAIN', url: 'https://listen.tidal.com/artist/' + key});
       try { if (typeof catalog.artist === 'function') return json(res, 200, await catalog.artist(key)); } catch {}
       return json(res, 200, {id: key, name: '', picture: null});
     }
@@ -1505,6 +1670,35 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
     const list = /^\/playlists\/([^/]+)(\/items|\/tracks)?$/.exec(p);
     if (list) {
       const id = decodeURIComponent(list[1]), sub = list[2] || '';
+      const editorialIdx = EDITORIAL_UUIDS.indexOf(id.toLowerCase());
+      if (editorialIdx >= 0 && feedEngine) {
+        try {
+          const featSec = await runSection('featured', {wantKind: 'collections', limit: EDITORIAL_UUIDS.length, offset: 0});
+          if (featSec && featSec.kind === 'collections' && featSec.items.length > 0) {
+            if (editorialIdx >= featSec.items.length) {
+              return json(res, 404, {status: 404, subStatus: 2001, userMessage: 'Playlist not found'});
+            }
+            const col = featSec.items[editorialIdx];
+            if (sub) {
+              const hit = feedEngine.resolveRoute(requestClient(req), 'one', 'featured', {primaryProvider: primary});
+              const resFeed = await feedEngine.readVirtualCollectionTracks(col.id, {
+                client: requestClient(req), slot: 'one', primaryProvider: primary,
+                matchProvider: hit?.route?.matchProvider || primary, limit, offset, signal: requestSignal(req, res),
+              });
+              const items = projectFeedTrackList(resFeed?.items || [], sub !== '/tracks');
+              return json(res, 200, page(items, resFeed?.total ?? items.length, limit, offset));
+            }
+            return json(res, 200, playlistBody({
+              uuid: id.toLowerCase(), title: col.title,
+              numberOfTracks: Number(col.trackCount) > 0 ? Number(col.trackCount) : 50,
+              description: col.description || '',
+              image: col.cover ? 'n2_' + Buffer.from(col.cover, 'utf8').toString('hex') : null,
+              type: 'EDITORIAL', readonly: true, owned: false, editable: false, deletable: false,
+              creator: {id: 2, name: col.provider || 'bridge'},
+            }));
+          }
+        } catch (error) { return sendStrict(res, error); }
+      }
       const vpl = virtualPlaylists.get(id.toLowerCase()) || (id.startsWith('vf:') ? {id, uuid: id, title: '自定义歌单', section: 'playlists_extra'} : null);
       if (vpl && feedEngine) {
         try {
@@ -1567,7 +1761,7 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
       } catch (error) { return sendStrict(res, error); }
     }
 
-    const radioMatch = /^\/tracks\/([^/]+)\/radio$/.exec(p);
+    const radioMatch = /^\/tracks\/([^/]+)\/(radio|recommendations)$/.exec(p);
     if (radioMatch) {
       try {
         let seedTrack = null;
@@ -1576,13 +1770,16 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
           const {rawRow} = await fetchTrackForRef(ref);
           if (rawRow) seedTrack = {...rawRow, id: String(ref.rawId), rawId: String(ref.rawId), provider: ref.provider};
         } catch {}
+        const wrapRadio = (item) => (radioMatch[2] === 'recommendations'
+          ? {track: item, type: 'track'}
+          : {item, type: 'track', cut: null, source: 'radio'});
         const sec = await runSection('radio', {seedTrack, wantKind: 'tracks'});
         if (sec) {
-          const items = projectFeedTrackList(sec.items, false).map((item) => ({item, type: 'track', cut: null, source: 'radio'}));
+          const items = projectFeedTrackList(sec.items, false).map(wrapRadio);
           return json(res, 200, {limit, offset, totalNumberOfItems: sec.total, items});
         }
         const r = chartId ? await catalog.playlistTracks(chartId, {limit, offset}) : emptyPage(limit, offset);
-        const mapped = mapTrackList(r.items, (e) => ({item: unwrapTrack(e), type: 'track', cut: null, source: 'radio'}));
+        const mapped = mapTrackList(r.items, (e) => wrapRadio(unwrapTrack(e)));
         return json(res, 200, {limit, offset, totalNumberOfItems: adjustedTotal(r.items, mapped, r.totalNumberOfItems, offset), items: mapped});
       } catch { return json(res, 200, emptyPage(limit, offset)); }
     }
@@ -1604,7 +1801,11 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
           const ref = resolveAnyTrackRef(tid);
           const {projected} = await fetchTrackForRef(ref);
           const next = applyEntryPolicy(projected, {allowHide: false});
-          if (next) items.push(trackBody(next));
+          if (next) {
+            const body = trackBody(next);
+            rememberTrackArtists(projected, body, ref.provider);
+            items.push(body);
+          }
         } catch {}
       }
       return json(res, 200, page(items, items.length, limit, offset));
@@ -1615,7 +1816,9 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
         const tid = decodeURIComponent(detail[1]);
         const ref = resolveAnyTrackRef(tid);
         const {projected} = await fetchTrackForRef(ref);
-        return json(res, 200, trackBody(applyEntryPolicy(projected, {allowHide: false})));
+        const body = trackBody(applyEntryPolicy(projected, {allowHide: false}));
+        rememberTrackArtists(projected, body, ref.provider);
+        return json(res, 200, body);
       } catch (error) { return sendStrict(res, error); }
     }
 

@@ -329,6 +329,68 @@ test('示例插件 local-folder-plugin 与 custom-feed-plugin 通过宿主校验
   assert.deepEqual(ids.parseFolderPath(fPath), {slot: 'one', provider: 'alpha', kind: 'feed', rawFeedId: 'vf:demo'});
 });
 
+test('defaultSections 支持数组、对象与 clients 覆盖，并保持 defaultFeedForSection 兼容', () => {
+  const providers = {
+    alpha: {
+      defaultSections: {
+        one: {
+          featured: ['daily', 'charts'],
+          liked: 'liked-feed',
+          radio: {
+            mode: 'merge',
+            sources: [{provider: 'alpha', feed: 'simi'}, {feed: 'daily', label: 'Daily'}],
+            limitPerSource: 80,
+            labelPrefix: true,
+          },
+        },
+        two: {featured: 'daily'},
+        global_sec: 'global-feed',
+        clients: {
+          client_a: {two: {featured: ['daily', 'rising']}, client_sec: 'client-feed'},
+          client_b: {one: {liked: false}},
+        },
+      },
+    },
+  };
+  const engine = createFeedEngine({
+    services: {
+      providerNames: ['alpha'],
+      servicesFor: (name) => ({provider: providers[name]}),
+    },
+  });
+
+  assert.equal(engine.defaultFeedForSection('alpha', 'one', 'liked'), 'liked-feed');
+  assert.equal(engine.defaultFeedForSection('alpha', 'one', 'featured'), 'daily');
+  const featured = engine.defaultRouteForSection('alpha', 'one', 'featured');
+  assert.equal(featured.mode, 'subfolders');
+  assert.equal(featured.limitPerSource, 100);
+  assert.deepEqual(featured.sources.map((s) => s.feed), ['daily', 'charts']);
+
+  const radio = engine.defaultRouteForSection('alpha', 'one', 'radio');
+  assert.equal(radio.mode, 'merge');
+  assert.equal(radio.limitPerSource, 80);
+  assert.equal(radio.labelPrefix, true);
+  assert.equal(radio.sources[1].label, 'Daily');
+
+  const clientRoute = engine.resolveRoute('client_a', 'two', 'featured', {primaryProvider: 'alpha'});
+  assert.equal(clientRoute.isDefault, true);
+  assert.equal(clientRoute.route.mode, 'subfolders');
+  assert.deepEqual(clientRoute.route.sources.map((s) => s.feed), ['daily', 'rising']);
+  assert.equal(engine.defaultFeedForSection('alpha', 'two', 'featured', 'client_a'), 'daily');
+
+  assert.equal(engine.defaultRouteForSection('alpha', 'one', 'liked', {client: 'client_b'}), null);
+  assert.equal(engine.resolveRoute('client_b', 'one', 'liked', {primaryProvider: 'alpha'}), null);
+  assert.equal(engine.defaultFeedForSection('alpha', 'one', 'liked', 'client_b'), null);
+
+  const fallback = engine.resolveRoute('client_a', 'one', 'liked', {primaryProvider: 'alpha'});
+  assert.equal(fallback.route.mode, 'single');
+  assert.equal(fallback.route.sources[0].feed, 'liked-feed');
+  assert.equal(fallback.key, 'default:client_a:one:liked');
+
+  assert.equal(engine.defaultFeedForSection('alpha', 'one', 'global_sec'), 'global-feed');
+  assert.equal(engine.defaultFeedForSection('alpha', 'two', 'client_sec', 'client_a'), 'client-feed');
+});
+
 test('控制面板板块编排接口支持查询、保存、实时试读预览、重置与清空匹配缓存', async (t) => {
   const {dir, defer} = createTempScope(t);
   const stateDir = path.join(dir, '.state', 'recovery');
