@@ -88,20 +88,38 @@ function parseTasklistCsv(output, pid) {
 function inspectWindowsProcess(pid) {
   const systemRoot = process.env.SystemRoot || 'C:\\Windows';
   const psExe = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  const psCommand = [
-    '[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false);',
-    `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction SilentlyContinue | Select-Object -First 1;`,
-    'if ($null -eq $p) { \'{"exists":false}\' } else {',
-    '  $ms = $null;',
-    '  if ($null -ne $p.CreationDate) { $ms = ([DateTimeOffset]$p.CreationDate).ToUnixTimeMilliseconds() }',
-    '  @{ exists = $true; name = [string]$p.Name; cmd = [string]$p.CommandLine; startedAtMs = $ms } | ConvertTo-Json -Compress',
+  const psScript = [
+    '[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)',
+    '$r = $null',
+    'try {',
+    `  $s = [wmisearcher]"SELECT Name,CommandLine,CreationDate FROM Win32_Process WHERE ProcessId=${pid}"`,
+    '  foreach ($p in $s.Get()) {',
+    '    $ms = $null',
+    '    if ($null -ne $p["CreationDate"]) {',
+    '      $dt = [Management.ManagementDateTimeConverter]::ToDateTime([string]$p["CreationDate"])',
+    '      $ms = ([DateTimeOffset]$dt).ToUnixTimeMilliseconds()',
+    '    }',
+    '    $r = @{ exists = $true; name = [string]$p["Name"]; cmd = [string]$p["CommandLine"]; startedAtMs = $ms }',
+    '    break',
+    '  }',
+    '  if ($null -eq $r) { $r = @{ exists = $false } }',
+    '} catch {',
+    `  $p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction SilentlyContinue | Select-Object -First 1`,
+    '  if ($null -eq $p) { $r = @{ exists = $false } }',
+    '  else {',
+    '    $ms = $null',
+    '    if ($null -ne $p.CreationDate) { $ms = ([DateTimeOffset]$p.CreationDate).ToUnixTimeMilliseconds() }',
+    '    $r = @{ exists = $true; name = [string]$p.Name; cmd = [string]$p.CommandLine; startedAtMs = $ms }',
+    '  }',
     '}',
-  ].join(' ');
+    '$r | ConvertTo-Json -Compress',
+  ].join('\n');
+  const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
   try {
     const stdout = execFileSync(
       fs.existsSync(psExe) ? psExe : 'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-Command', psCommand],
-      {encoding: 'utf8', timeout: 5000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']},
+      ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+      {encoding: 'utf8', timeout: 12000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']},
     ).trim();
     if (stdout) {
       const parsed = JSON.parse(stdout);

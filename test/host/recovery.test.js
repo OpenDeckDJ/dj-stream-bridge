@@ -519,11 +519,11 @@ test('解析器与当前宿主 inspectLiveProcess 能准确识别带空格路径
   assert.deepEqual(parseTasklistCsv('INFO: No tasks are running.\r\n', 12345), {exists: false});
 
   const selfInfo = inspectLiveProcess(process.pid);
-  assert.equal(selfInfo?.exists, true);
+  assert.equal(selfInfo?.exists, true, JSON.stringify(selfInfo));
   const expectedExec = path.basename(process.execPath).toLowerCase().replace(/\.exe$/, '');
   const actualExec = path.basename(selfInfo.name).toLowerCase().replace(/\.exe$/, '');
-  assert.equal(actualExec, expectedExec);
-  assert.equal(typeof selfInfo.startedAtMs === 'number' && Number.isFinite(selfInfo.startedAtMs), true);
+  assert.equal(actualExec, expectedExec, JSON.stringify(selfInfo));
+  assert.equal(typeof selfInfo.startedAtMs === 'number' && Number.isFinite(selfInfo.startedAtMs), true, JSON.stringify(selfInfo));
   const approxStart = Date.now() - Math.floor(process.uptime() * 1000);
-  assert.ok(Math.abs(selfInfo.startedAtMs - approxStart) < 120_000);
+  assert.ok(Math.abs(selfInfo.startedAtMs - approxStart) < 120_000, JSON.stringify({selfInfo, approxStart}));
 });
