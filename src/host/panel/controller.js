@@ -785,23 +785,38 @@ async function runMaintenance(argv) {
     return closing;
   }
   async function closeResources(reason = 'shutdown') {
-    await panel.notifyShutdown?.(reason);
-    accountsManager.close?.();
-    await panel.close();
+    try { await panel.notifyShutdown?.(reason); } catch {}
+    try { accountsManager.close?.(); } catch {}
+    await panel.close().catch((e) => console.error('关闭控制面板失败：' + e.message));
     await gateway.stop({onlyIfManaged: true}).catch((e) => console.error('停止替换网关失败：' + e.message));
-    await host?.close?.();
+    await Promise.resolve(host?.close?.()).catch((e) => console.error('关闭曲库宿主失败：' + e.message));
     try { services?.close?.(); } catch {}
     const report = await recovery.restore(null, {scope: 'session'});
     await recordDiagnostic(stateDir, {kind: 'panel', action: 'shutdown', status: report.failed.length ? 'fail' : 'pass', failedCount: report.failed.length});
   }
-  const stop = (reason = 'shutdown') => shutdown(typeof reason === 'string' ? reason : 'shutdown').then(() => process.exit(0), (error) => {
-    console.error(error.message);
-    process.exit(1);
-  });
+  let forceExitTimer = null;
+  const stop = (reason = 'shutdown') => {
+    if (!forceExitTimer) {
+      forceExitTimer = setTimeout(() => {
+        console.error('退出清理超时，强制结束后台进程');
+        process.exit(1);
+      }, 10_000);
+      forceExitTimer.unref?.();
+    }
+    return shutdown(typeof reason === 'string' ? reason : 'shutdown').then(() => {
+      clearTimeout(forceExitTimer);
+      process.exit(0);
+    }, (error) => {
+      clearTimeout(forceExitTimer);
+      console.error(error.message);
+      process.exit(1);
+    });
+  };
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
   if (process.env.BRIDGE_APP_MODE === '1' && process.stdin) {
     let buf = '';
+    const onParentClosed = () => stop('parent-closed');
     process.stdin.setEncoding('utf8');
     process.stdin.on('data', (chunk) => {
       buf += chunk;
@@ -830,7 +845,9 @@ async function runMaintenance(argv) {
         } else if (cmd === 'shutdown') stop();
       }
     });
-    process.stdin.on('end', () => stop());
+    process.stdin.once('end', onParentClosed);
+    process.stdin.once('close', onParentClosed);
+    process.stdin.on('error', onParentClosed);
     process.stdin.resume();
   }
   console.log('控制面板 ' + (options.open ? panel.url.split('?')[0] : panel.url));

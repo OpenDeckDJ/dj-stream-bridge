@@ -5,7 +5,13 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const {test} = require('node:test');
-const {createRecoveryEngine} = require('../../src/host/system/recovery');
+const {
+  createRecoveryEngine,
+  hasActiveSessionWork,
+  inspectLiveProcess,
+  parsePsCommLine,
+  parseTasklistCsv,
+} = require('../../src/host/system/recovery');
 const {createPlatformIntegration} = require('../../src/host/system/integration');
 
 function tempDir() {
@@ -201,4 +207,323 @@ test('回执拒绝保存登录机密，并且不会把机密写入磁盘', async
   for (const name of dumped) {
     assert.equal(fs.readFileSync(path.join(root, String(name)), 'utf8').includes(sentinel), false);
   }
+});
+
+test('会话恢复后遗留安装期回执会释放归属，不误报 INSTANCE_ACTIVE 且仍可卸载', async (t) => {
+  const root = tempDir();
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  const dir = path.join(root, 'files');
+  fs.mkdirSync(dir);
+
+  const first = createRecoveryEngine({
+    stateDir: root,
+    handlers: fileHandlers(dir),
+    pid: 51001,
+    isAlive: () => true,
+    mode: 'managed',
+  });
+  await writeResource(first, dir, 'installed-plugin', 'installation', 'INST');
+  await writeResource(first, dir, 'session-service', 'session', 'SESS');
+  const stopReport = await first.restore(null, {scope: 'session'});
+  assert.equal(stopReport.restored.length, 1);
+  assert.equal(stopReport.remaining.length, 1);
+  assert.equal(fs.existsSync(path.join(dir, 'session-service')), false);
+  assert.equal(fs.readFileSync(path.join(dir, 'installed-plugin'), 'utf8'), 'INST');
+
+  const saved = first.receipts()[0];
+  assert.equal(saved.state, 'active');
+  assert.equal(saved.owner.released, true);
+  assert.equal(hasActiveSessionWork(saved), false);
+
+  // 同进程再次启动会话资源应重新声明归属，不会回退到释放前的旧状态
+  const restartedSame = await writeResource(first, dir, 'session-again', 'session', 'AGAIN');
+  assert.equal(restartedSame.ok, true);
+  assert.equal(first.current().owner.released, false);
+  assert.equal(first.current().resources.find((r) => r.resourceId === 'session-service').state, 'restored');
+  assert.equal(hasActiveSessionWork(first.current()), true);
+  await first.restore(null, {scope: 'session'});
+  assert.equal(first.current().owner.released, true);
+  assert.equal(fs.existsSync(path.join(dir, 'session-again')), false);
+
+  const second = createRecoveryEngine({
+    stateDir: root,
+    handlers: fileHandlers(dir),
+    pid: 51002,
+    isAlive: () => true,
+    mode: 'managed',
+  });
+  const recovered = await second.recoverOrphans();
+  assert.equal(recovered.ok, true);
+  assert.deepEqual(recovered.recovered, []);
+
+  const applied = await writeResource(second, dir, 'next-session', 'session', 'NEXT');
+  assert.equal(applied.ok, true);
+  assert.equal(fs.readFileSync(path.join(dir, 'next-session'), 'utf8'), 'NEXT');
+
+  const uninstalled = await second.uninstall();
+  assert.equal(uninstalled.ok, true);
+  assert.equal(fs.existsSync(path.join(dir, 'installed-plugin')), false);
+  assert.equal(fs.existsSync(path.join(dir, 'next-session')), false);
+});
+
+test('兼容旧版未释放归属的安装期回执，启动自愈且保留卸载能力', async (t) => {
+  const root = tempDir();
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  const dir = path.join(root, 'files');
+  const receiptDir = path.join(root, 'receipts');
+  fs.mkdirSync(dir, {recursive: true});
+  fs.mkdirSync(receiptDir, {recursive: true});
+  fs.writeFileSync(path.join(dir, 'legacy-ca'), 'CERT');
+
+  const legacyReceipt = {
+    schemaVersion: 1,
+    installationId: 'legacy-install-id',
+    sessionId: 'legacy-v123',
+    revision: 4,
+    state: 'active',
+    createdAt: '2026-12-26T10:00:00.000Z',
+    updatedAt: '2026-12-26T10:05:00.000Z',
+    owner: {pid: 52001, startedAt: '2026-12-26T10:00:00.000Z', bootId: '2026-12-26T10:00:00.000Z'},
+    mode: 'managed',
+    resources: [
+      {
+        operationId: 'op-install',
+        sequence: 1,
+        kind: 'plugin',
+        scope: 'installation',
+        ownership: 'created',
+        state: 'applied',
+        resourceId: 'legacy-ca',
+        before: {exists: false},
+        expected: {exists: true, body: 'CERT'},
+        backupPath: null,
+        errorCode: null,
+      },
+      {
+        operationId: 'op-session',
+        sequence: 2,
+        kind: 'service',
+        scope: 'session',
+        ownership: 'created',
+        state: 'restored',
+        resourceId: 'legacy-hosts',
+        before: {exists: false},
+        expected: {exists: true, body: 'HOSTS'},
+        backupPath: null,
+        errorCode: null,
+      },
+    ],
+  };
+  fs.writeFileSync(path.join(receiptDir, 'legacy-v123.json'), JSON.stringify(legacyReceipt));
+
+  const engine = createRecoveryEngine({
+    stateDir: root,
+    handlers: fileHandlers(dir),
+    pid: 52002,
+    isAlive: () => true,
+    mode: 'managed',
+  });
+  const recovered = await engine.recoverOrphans();
+  assert.equal(recovered.ok, true);
+  assert.deepEqual(recovered.recovered, []);
+  assert.equal(engine.receipts()[0].owner.released, true);
+
+  const uninstalled = await engine.uninstall();
+  assert.equal(uninstalled.ok, true);
+  assert.equal(fs.existsSync(path.join(dir, 'legacy-ca')), false);
+});
+
+test('进程身份核验放行重启前遗留、PID 复用与不可核验 EPERM，仅拦截真实存活实例', async (t) => {
+  const baseTime = Date.parse('2026-12-27T04:00:00.000Z');
+
+  async function seedOrphan(name, ownerOverrides = {}) {
+    const root = tempDir();
+    t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+    const dir = path.join(root, 'files');
+    const receiptDir = path.join(root, 'receipts');
+    fs.mkdirSync(dir, {recursive: true});
+    fs.mkdirSync(receiptDir, {recursive: true});
+    fs.writeFileSync(path.join(dir, name), 'LOCKED');
+    fs.writeFileSync(path.join(receiptDir, `${name}.json`), JSON.stringify({
+      schemaVersion: 1,
+      installationId: 'inst-1',
+      sessionId: name,
+      revision: 3,
+      state: 'active',
+      createdAt: new Date(baseTime).toISOString(),
+      updatedAt: new Date(baseTime).toISOString(),
+      owner: {
+        pid: 60001,
+        startedAt: new Date(baseTime).toISOString(),
+        processStartedAt: new Date(baseTime).toISOString(),
+        execName: 'node.exe',
+        scriptHint: 'cli.js',
+        bootId: new Date(baseTime).toISOString(),
+        released: false,
+        ...ownerOverrides,
+      },
+      mode: 'managed',
+      resources: [{
+        operationId: 'op-1',
+        sequence: 1,
+        kind: 'service',
+        scope: 'session',
+        ownership: 'created',
+        state: 'applied',
+        resourceId: name,
+        before: {exists: false},
+        expected: {exists: true, body: 'LOCKED'},
+        backupPath: null,
+        errorCode: null,
+      }],
+    }));
+    return {root, dir};
+  }
+
+  // 1. 重启前遗留回执且无法查询进程详情
+  {
+    const {root, dir} = await seedOrphan('pre-reboot');
+    const engine = createRecoveryEngine({
+      stateDir: root,
+      handlers: fileHandlers(dir),
+      pid: 60002,
+      killProbe: () => 'alive',
+      inspectProcess: () => null,
+      getBootTimeMs: () => baseTime + 600_000,
+      mode: 'managed',
+    });
+    const res = await engine.recoverOrphans();
+    assert.equal(res.ok, true);
+    assert.equal(res.recovered.length, 1);
+    assert.equal(fs.existsSync(path.join(dir, 'pre-reboot')), false);
+    assert.equal(engine.receipts()[0].owner.released, true);
+  }
+
+  // 2. PID 被系统进程复用（EPERM + svchost.exe）
+  {
+    const {root, dir} = await seedOrphan('reused-system');
+    const engine = createRecoveryEngine({
+      stateDir: root,
+      handlers: fileHandlers(dir),
+      pid: 60002,
+      killProbe: () => 'eperm',
+      inspectProcess: () => ({exists: true, name: 'svchost.exe', cmd: '', startedAtMs: baseTime}),
+      getBootTimeMs: () => baseTime - 600_000,
+      mode: 'managed',
+    });
+    const res = await engine.recoverOrphans();
+    assert.equal(res.ok, true);
+    assert.equal(fs.existsSync(path.join(dir, 'reused-system')), false);
+  }
+
+  // 3. PID 被其他 node 脚本复用
+  {
+    const {root, dir} = await seedOrphan('reused-other-node');
+    const engine = createRecoveryEngine({
+      stateDir: root,
+      handlers: fileHandlers(dir),
+      pid: 60002,
+      killProbe: () => 'alive',
+      inspectProcess: () => ({exists: true, name: 'node.exe', cmd: 'node.exe other-worker.js', startedAtMs: baseTime}),
+      getBootTimeMs: () => baseTime - 600_000,
+      mode: 'managed',
+    });
+    const res = await engine.recoverOrphans();
+    assert.equal(res.ok, true);
+    assert.equal(fs.existsSync(path.join(dir, 'reused-other-node')), false);
+  }
+
+  // 4. PID 被稍晚启动的同类进程复用（启动时间相差超过容差）
+  {
+    const {root, dir} = await seedOrphan('reused-later-node');
+    const engine = createRecoveryEngine({
+      stateDir: root,
+      handlers: fileHandlers(dir),
+      pid: 60002,
+      killProbe: () => 'alive',
+      inspectProcess: () => ({exists: true, name: 'node.exe', cmd: 'node.exe cli.js panel', startedAtMs: baseTime + 600_000}),
+      getBootTimeMs: () => baseTime - 600_000,
+      mode: 'managed',
+    });
+    const res = await engine.recoverOrphans();
+    assert.equal(res.ok, true);
+    assert.equal(fs.existsSync(path.join(dir, 'reused-later-node')), false);
+  }
+
+  // 5. EPERM 且系统未能返回进程身份时不误判存活
+  {
+    const {root, dir} = await seedOrphan('unverified-eperm');
+    const engine = createRecoveryEngine({
+      stateDir: root,
+      handlers: fileHandlers(dir),
+      pid: 60002,
+      killProbe: () => 'eperm',
+      inspectProcess: () => null,
+      getBootTimeMs: () => baseTime - 600_000,
+      mode: 'managed',
+    });
+    const res = await engine.recoverOrphans();
+    assert.equal(res.ok, true);
+    assert.equal(fs.existsSync(path.join(dir, 'unverified-eperm')), false);
+  }
+
+  // 6. 真实同身份活跃实例（含管理员提权隐藏命令行但进程名与启动时间匹配）仍返回 409 INSTANCE_ACTIVE
+  for (const scenario of [
+    {label: 'normal-live', probe: 'alive', info: {exists: true, name: 'node.exe', cmd: '"C:\\App\\node.exe" "C:\\App\\cli.js" panel', startedAtMs: baseTime + 2000}},
+    {label: 'elevated-live', probe: 'eperm', info: {exists: true, name: 'node.exe', cmd: '', startedAtMs: baseTime + 2000}},
+  ]) {
+    const {root, dir} = await seedOrphan(scenario.label);
+    const engine = createRecoveryEngine({
+      stateDir: root,
+      handlers: fileHandlers(dir),
+      pid: 60002,
+      killProbe: () => scenario.probe,
+      inspectProcess: () => scenario.info,
+      getBootTimeMs: () => baseTime - 600_000,
+      mode: 'managed',
+    });
+    const blocked = await engine.recoverOrphans();
+    assert.equal(blocked.status, 409);
+    assert.equal(blocked.code, 'INSTANCE_ACTIVE');
+    assert.equal(blocked.ownerPid, 60001);
+    assert.match(blocked.message, /60001/);
+    assert.equal(fs.readFileSync(path.join(dir, scenario.label), 'utf8'), 'LOCKED');
+  }
+});
+
+test('陈旧 recovery.lock 被无关进程复用 PID 时自动清理，不再误报 LOCK_HELD', async (t) => {
+  const root = tempDir();
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  fs.writeFileSync(path.join(root, 'recovery.lock'), '61001');
+
+  const engine = createRecoveryEngine({
+    stateDir: root,
+    handlers: fileHandlers(root),
+    pid: 61002,
+    killProbe: () => 'eperm',
+    inspectProcess: () => ({exists: true, name: 'svchost.exe', cmd: '', startedAtMs: Date.now()}),
+    mode: 'managed',
+  });
+  const res = await engine.recoverOrphans();
+  assert.equal(res.ok, true);
+  assert.equal(fs.existsSync(path.join(root, 'recovery.lock')), false);
+});
+
+test('解析器与当前宿主 inspectLiveProcess 能准确识别带空格路径及本机 node 进程', () => {
+  const psParsed = parsePsCommLine('Sun Dec 27 05:56:06 2026     /Applications/DJ Streaming Bridge.app/Contents/Runtime/node');
+  assert.equal(psParsed.name, 'node');
+  assert.equal(psParsed.startedAtMs, Date.parse('Sun Dec 27 05:56:06 2026 UTC'));
+
+  const csvHit = parseTasklistCsv('"node.exe","12345","Console","1","45,120 K"\r\n', 12345);
+  assert.deepEqual(csvHit, {exists: true, name: 'node.exe', cmd: '', startedAtMs: null});
+  assert.deepEqual(parseTasklistCsv('INFO: No tasks are running.\r\n', 12345), {exists: false});
+
+  const selfInfo = inspectLiveProcess(process.pid);
+  assert.equal(selfInfo?.exists, true);
+  const expectedExec = path.basename(process.execPath).toLowerCase().replace(/\.exe$/, '');
+  const actualExec = path.basename(selfInfo.name).toLowerCase().replace(/\.exe$/, '');
+  assert.equal(actualExec, expectedExec);
+  assert.equal(typeof selfInfo.startedAtMs === 'number' && Number.isFinite(selfInfo.startedAtMs), true);
+  const approxStart = Date.now() - Math.floor(process.uptime() * 1000);
+  assert.ok(Math.abs(selfInfo.startedAtMs - approxStart) < 120_000);
 });

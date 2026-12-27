@@ -2,7 +2,9 @@
 
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
+const os = require('node:os');
 const path = require('node:path');
+const {execFileSync} = require('node:child_process');
 const {randomUUID} = require('node:crypto');
 
 const KINDS = new Set(['hosts', 'ca', 'plugin', 'service', 'network', 'proxyBackup']);
@@ -10,7 +12,12 @@ const SCOPES = new Set(['session', 'installation']);
 const OWNERSHIP = new Set(['created', 'modified', 'preexisting']);
 const MODES = new Set(['native', 'managed', 'extension', 'unsupported']);
 const OPEN_STATES = new Set(['planned', 'applying', 'active', 'restoring', 'recovery_required']);
+const IN_FLIGHT_STATES = new Set(['planned', 'applying', 'restoring']);
+const TERMINAL_STATES = new Set(['restored', 'unchanged']);
 const SENSITIVE_KEY = /cookie|token|password|secret|authorization|credential|private.?key|set-cookie/i;
+const START_TIME_TOLERANCE_MS = 120_000;
+const BOOT_TIME_TOLERANCE_MS = 120_000;
+const LEGACY_CMD_HINTS = ['cli.js', 'dj-streaming-bridge', 'dj streaming bridge', 'dj music bridge', 'dj-stream-bridge'];
 
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 const canonical = (v) => (v === null || typeof v !== 'object' ? JSON.stringify(v)
@@ -33,9 +40,213 @@ function assertNoSecrets(value) {
   }
 }
 
-function pidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
+function normalizeExecName(name) {
+  return path.basename(String(name || '').trim().replace(/^["']|["']$/g, ''))
+    .toLowerCase()
+    .replace(/\.exe$/i, '');
+}
+
+function defaultKillProbe(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return 'dead';
+  try {
+    process.kill(pid, 0);
+    return 'alive';
+  } catch (e) {
+    return e && e.code === 'EPERM' ? 'eperm' : 'dead';
+  }
+}
+
+function defaultGetBootTimeMs() {
+  const up = os.uptime();
+  return Number.isFinite(up) ? Math.round(Date.now() - up * 1000) : null;
+}
+
+function parsePsCommLine(line) {
+  const text = String(line || '').trim();
+  if (!text) return null;
+  const match = text.match(/^([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+)$/);
+  if (!match) return null;
+  const parsedMs = Date.parse(match[1] + ' UTC');
+  const comm = match[2].trim();
+  return {
+    name: path.basename(comm.replace(/^["']|["']$/g, '')),
+    startedAtMs: Number.isFinite(parsedMs) ? parsedMs : null,
+  };
+}
+
+function parseTasklistCsv(output, pid) {
+  const lines = String(output || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  for (const line of lines) {
+    const match = line.match(/^"([^"]+)","(\d+)"/);
+    if (match && Number(match[2]) === pid) {
+      return {exists: true, name: match[1], cmd: '', startedAtMs: null};
+    }
+  }
+  return lines.length > 0 ? {exists: false} : null;
+}
+
+function inspectWindowsProcess(pid) {
+  const systemRoot = process.env.SystemRoot || 'C:\\Windows';
+  const psExe = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const psCommand = [
+    '[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false);',
+    `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction SilentlyContinue | Select-Object -First 1;`,
+    'if ($null -eq $p) { \'{"exists":false}\' } else {',
+    '  $ms = $null;',
+    '  if ($null -ne $p.CreationDate) { $ms = ([DateTimeOffset]$p.CreationDate).ToUnixTimeMilliseconds() }',
+    '  @{ exists = $true; name = [string]$p.Name; cmd = [string]$p.CommandLine; startedAtMs = $ms } | ConvertTo-Json -Compress',
+    '}',
+  ].join(' ');
+  try {
+    const stdout = execFileSync(
+      fs.existsSync(psExe) ? psExe : 'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', psCommand],
+      {encoding: 'utf8', timeout: 5000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']},
+    ).trim();
+    if (stdout) {
+      const parsed = JSON.parse(stdout);
+      if (parsed && typeof parsed.exists === 'boolean') {
+        if (!parsed.exists) return {exists: false};
+        return {
+          exists: true,
+          name: String(parsed.name || ''),
+          cmd: String(parsed.cmd || ''),
+          startedAtMs: typeof parsed.startedAtMs === 'number' && Number.isFinite(parsed.startedAtMs) ? parsed.startedAtMs : null,
+        };
+      }
+    }
+  } catch {}
+
+  const tasklistExe = path.join(systemRoot, 'System32', 'tasklist.exe');
+  try {
+    const stdout = execFileSync(
+      fs.existsSync(tasklistExe) ? tasklistExe : 'tasklist.exe',
+      ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'],
+      {encoding: 'utf8', timeout: 3000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']},
+    );
+    return parseTasklistCsv(stdout, pid);
+  } catch {
+    return null;
+  }
+}
+
+function inspectPosixProcess(pid) {
+  const env = {...process.env, LC_ALL: 'C', TZ: 'UTC'};
+  let commOut;
+  try {
+    commOut = execFileSync('ps', ['-ww', '-p', String(pid), '-o', 'lstart=,comm='], {
+      encoding: 'utf8', timeout: 2000, env, stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+  } catch (e) {
+    const stderr = String(e?.stderr || '').trim();
+    const stdout = String(e?.stdout || '').trim();
+    if (e?.status === 1 && !stdout && !stderr) return {exists: false};
+    return null;
+  }
+  if (!commOut) return {exists: false};
+  const parsed = parsePsCommLine(commOut.split(/\r?\n/)[0]);
+  if (!parsed) return null;
+  let cmd = '';
+  try {
+    cmd = execFileSync('ps', ['-ww', '-p', String(pid), '-o', 'args='], {
+      encoding: 'utf8', timeout: 2000, env, stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim().split(/\r?\n/)[0] || '';
+  } catch {}
+  return {exists: true, name: parsed.name, cmd, startedAtMs: parsed.startedAtMs};
+}
+
+function inspectLiveProcess(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return {exists: false};
+  return process.platform === 'win32' ? inspectWindowsProcess(pid) : inspectPosixProcess(pid);
+}
+
+function defaultIsOwnerAlive(owner, {
+  inspectProcess = inspectLiveProcess,
+  getBootTimeMs = defaultGetBootTimeMs,
+  killProbe = defaultKillProbe,
+} = {}) {
+  if (!owner || owner.released === true) return false;
+  const targetPid = Number(owner.pid);
+  if (!Number.isInteger(targetPid) || targetPid <= 0) return false;
+
+  const probe = killProbe(targetPid);
+  if (probe === 'dead') return false;
+
+  const ownerRefMs = Date.parse(owner.processStartedAt || owner.startedAt || '');
+  let info = null;
+  try {
+    info = inspectProcess(targetPid);
+  } catch {
+    info = null;
+  }
+
+  if (info && info.exists === false) return false;
+
+  if (info && info.exists === true) {
+    const expectedExec = normalizeExecName(owner.execName || 'node');
+    const actualExec = normalizeExecName(info.name);
+    if (expectedExec && (!actualExec || actualExec !== expectedExec)) return false;
+
+    const cmdLower = String(info.cmd || '').toLowerCase();
+    if (cmdLower) {
+      if (typeof owner.scriptHint === 'string') {
+        if (owner.scriptHint && !cmdLower.includes(owner.scriptHint.toLowerCase())) return false;
+      } else if (!LEGACY_CMD_HINTS.some((hint) => cmdLower.includes(hint))) {
+        return false;
+      }
+    }
+
+    if (typeof info.startedAtMs === 'number' && Number.isFinite(info.startedAtMs) && Number.isFinite(ownerRefMs)) {
+      return Math.abs(info.startedAtMs - ownerRefMs) <= START_TIME_TOLERANCE_MS;
+    }
+
+    const currentBootMs = getBootTimeMs();
+    if (Number.isFinite(ownerRefMs) && Number.isFinite(currentBootMs) && ownerRefMs < currentBootMs - BOOT_TIME_TOLERANCE_MS) {
+      return false;
+    }
+    return true;
+  }
+
+  const currentBootMs = getBootTimeMs();
+  if (Number.isFinite(ownerRefMs) && Number.isFinite(currentBootMs) && ownerRefMs < currentBootMs - BOOT_TIME_TOLERANCE_MS) {
+    return false;
+  }
+  if (probe === 'eperm') return false;
+  return true;
+}
+
+function hasActiveSessionWork(receipt) {
+  if (!receipt || receipt.corrupt || !OPEN_STATES.has(receipt.state)) return false;
+  const resources = Array.isArray(receipt.resources) ? receipt.resources : [];
+  if (!resources.length) return IN_FLIGHT_STATES.has(receipt.state);
+  return resources.some((res) => {
+    if (!res) return false;
+    if (IN_FLIGHT_STATES.has(res.state)) return true;
+    return res.scope === 'session' && !TERMINAL_STATES.has(res.state);
+  });
+}
+
+function shouldSkipResource(resource, options) {
+  const incomplete = IN_FLIGHT_STATES.has(resource.state);
+  return Boolean(
+    (options.scope && resource.scope !== options.scope)
+    || (options.kinds && !options.kinds.includes(resource.kind))
+    || (options.orphan && resource.scope !== 'session' && !incomplete),
+  );
+}
+
+function parseLockOwner(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return null;
+  if (text.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed === 'object') return parsed;
+    } catch {}
+    return null;
+  }
+  const pid = Number(text);
+  return Number.isInteger(pid) && pid > 0 ? {pid} : null;
 }
 
 function loadInstallationId(stateDir) {
@@ -53,14 +264,51 @@ function mergeReport(target, extra) {
   for (const key of Object.keys(target)) if (Array.isArray(extra[key])) target[key].push(...extra[key]);
 }
 
-function createRecoveryEngine({stateDir, handlers = {}, pid = process.pid, startedAt = new Date().toISOString(), isAlive = pidAlive, mode = 'native'} = {}) {
+function createRecoveryEngine({
+  stateDir,
+  handlers = {},
+  pid = process.pid,
+  startedAt,
+  processStartedAt,
+  isAlive,
+  inspectProcess = inspectLiveProcess,
+  getBootTimeMs = defaultGetBootTimeMs,
+  killProbe = defaultKillProbe,
+  mode = 'native',
+} = {}) {
   if (!stateDir) throw new Error('缺少 stateDir');
   if (!MODES.has(mode)) throw new Error('未知集成模式');
   fs.mkdirSync(stateDir, {recursive: true, mode: 0o700});
   const dir = path.join(stateDir, 'receipts');
   fs.mkdirSync(dir, {recursive: true, mode: 0o700});
   const installationId = loadInstallationId(stateDir);
+  const actualStartedAt = startedAt || new Date().toISOString();
+  const actualProcessStartedAt = processStartedAt || (startedAt
+    ? startedAt
+    : new Date(Date.now() - Math.floor(process.uptime() * 1000)).toISOString());
+  const hasCustomIsAlive = typeof isAlive === 'function';
   let chain = Promise.resolve(), sessionReceipt = null;
+
+  function makeOwner() {
+    return {
+      pid,
+      startedAt: actualStartedAt,
+      processStartedAt: actualProcessStartedAt,
+      bootTimeMs: getBootTimeMs(),
+      execName: path.basename(process.execPath || 'node'),
+      scriptHint: path.basename(process.argv[1] || ''),
+      bootId: actualStartedAt,
+      released: false,
+    };
+  }
+
+  function checkOwnerAlive(owner) {
+    if (!owner || owner.released === true) return false;
+    const targetPid = Number(owner.pid);
+    if (!Number.isInteger(targetPid) || targetPid <= 0) return false;
+    if (hasCustomIsAlive) return Boolean(isAlive(targetPid, owner));
+    return defaultIsOwnerAlive(owner, {inspectProcess, getBootTimeMs, killProbe});
+  }
 
   function register(kind, handler) {
     if (!KINDS.has(kind) || !handler) throw new Error('未知资源类型');
@@ -74,13 +322,24 @@ function createRecoveryEngine({stateDir, handlers = {}, pid = process.pid, start
       try { fd = fs.openSync(lockFile, 'wx', 0o600); }
       catch (e) {
         if (e.code !== 'EEXIST') throw e;
-        let owner = 0;
-        try { owner = Number(fs.readFileSync(lockFile, 'utf8')); } catch {}
-        if (!isAlive(owner)) fs.rmSync(lockFile, {force: true});
-        else await delay(25);
+        let raw = '';
+        let emptyAgeMs = 0;
+        try {
+          raw = fs.readFileSync(lockFile, 'utf8');
+          if (!raw.trim()) emptyAgeMs = Date.now() - fs.statSync(lockFile).mtimeMs;
+        } catch {}
+        const lockOwner = parseLockOwner(raw);
+        if (!lockOwner) {
+          if (raw.trim() || emptyAgeMs > 500 || i >= 10) fs.rmSync(lockFile, {force: true});
+          else await delay(25);
+        } else if (!checkOwnerAlive(lockOwner)) {
+          fs.rmSync(lockFile, {force: true});
+        } else {
+          await delay(25);
+        }
         continue;
       }
-      fs.writeFileSync(fd, String(pid));
+      fs.writeFileSync(fd, JSON.stringify(makeOwner()));
       fs.closeSync(fd);
       try { return await fn(); } finally { fs.rmSync(lockFile, {force: true}); }
     }
@@ -131,30 +390,49 @@ function createRecoveryEngine({stateDir, handlers = {}, pid = process.pid, start
     return states.some((s) => ['applied', 'applying', 'planned', 'restoring'].includes(s)) ? 'active' : 'recovery_required';
   }
 
+  function syncCurrentReceipt(receipt) {
+    if (sessionReceipt && receipt && receipt.sessionId === sessionReceipt.sessionId) {
+      sessionReceipt = receipt;
+    }
+  }
+
   async function restoreReceipt(receipt, options = {}) {
     const report = emptyReport();
     if (!receipt || receipt.corrupt || receipt.schemaVersion !== 1) {
       report.failed.push(receipt?.sessionId || 'corrupt');
-      if (receipt && !receipt.corrupt) { receipt.state = 'recovery_required'; await persist(receipt); }
+      if (receipt && !receipt.corrupt) { receipt.state = 'recovery_required'; await persist(receipt); syncCurrentReceipt(receipt); }
+      return report;
+    }
+    const ordered = [...receipt.resources].sort((a, b) => b.sequence - a.sequence);
+    const hasWork = ordered.some((resource) => !shouldSkipResource(resource, options) && !TERMINAL_STATES.has(resource.state));
+    if (!hasWork) {
+      for (const resource of ordered) {
+        if (shouldSkipResource(resource, options)) report.remaining.push(resource.operationId);
+        else report[resource.state].push(resource.operationId);
+      }
+      if ((options.orphan || !hasActiveSessionWork(receipt)) && receipt.owner && !receipt.owner.released) {
+        receipt.owner = {...receipt.owner, released: true, releasedAt: new Date().toISOString()};
+        await persist(receipt);
+        syncCurrentReceipt(receipt);
+      }
       return report;
     }
     receipt.state = 'restoring';
     await persist(receipt);
+    syncCurrentReceipt(receipt);
     const mark = async (res, state, bucket, errorCode) => {
       res.state = state;
       if (errorCode) res.errorCode = errorCode;
       report[bucket].push(res.operationId);
       await persist(receipt);
+      syncCurrentReceipt(receipt);
     };
-    for (const resource of [...receipt.resources].sort((a, b) => b.sequence - a.sequence)) {
-      const incomplete = ['planned', 'applying', 'restoring'].includes(resource.state);
-      if ((options.scope && resource.scope !== options.scope)
-          || (options.kinds && !options.kinds.includes(resource.kind))
-          || (options.orphan && resource.scope !== 'session' && !incomplete)) {
+    for (const resource of ordered) {
+      if (shouldSkipResource(resource, options)) {
         report.remaining.push(resource.operationId);
         continue;
       }
-      if (resource.state === 'restored' || resource.state === 'unchanged') {
+      if (TERMINAL_STATES.has(resource.state)) {
         report[resource.state].push(resource.operationId);
         continue;
       }
@@ -181,6 +459,7 @@ function createRecoveryEngine({stateDir, handlers = {}, pid = process.pid, start
       }
       resource.state = 'restoring';
       await persist(receipt);
+      syncCurrentReceipt(receipt);
       try {
         await handler.restore(resource);
         const after = await handler.read(resource);
@@ -189,14 +468,27 @@ function createRecoveryEngine({stateDir, handlers = {}, pid = process.pid, start
       } catch (e) { await mark(resource, 'failed', 'failed', e.code || 'RESTORE_FAILED'); }
     }
     receipt.state = rollup(receipt);
+    if ((options.orphan || !hasActiveSessionWork(receipt)) && receipt.owner && !receipt.owner.released) {
+      receipt.owner = {...receipt.owner, released: true, releasedAt: new Date().toISOString()};
+    }
     await persist(receipt);
+    syncCurrentReceipt(receipt);
     return report;
   }
 
   function foreignOwner() {
     for (const r of listReceipts()) {
       if (!r.owner || r.corrupt || !OPEN_STATES.has(r.state) || r.owner.pid === pid) continue;
-      if (isAlive(r.owner.pid)) return {ok: false, status: 409, code: 'INSTANCE_ACTIVE', message: '已有本机实例正在运行，未改动它的系统设置'};
+      if (!hasActiveSessionWork(r)) continue;
+      if (checkOwnerAlive(r.owner)) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'INSTANCE_ACTIVE',
+          ownerPid: r.owner.pid,
+          message: `已有本机实例正在运行（PID ${r.owner.pid}），未改动它的系统设置；请先退出托盘中的旧实例或结束该后台 node 进程后重试`,
+        };
+      }
     }
     return null;
   }
@@ -211,7 +503,9 @@ function createRecoveryEngine({stateDir, handlers = {}, pid = process.pid, start
     if (blocked) return blocked;
     if (!sessionReceipt) {
       const now = new Date().toISOString();
-      sessionReceipt = {schemaVersion: 1, installationId, sessionId: randomUUID(), revision: 0, state: 'planned', createdAt: now, updatedAt: now, owner: {pid, startedAt, bootId: startedAt}, mode, resources: []};
+      sessionReceipt = {schemaVersion: 1, installationId, sessionId: randomUUID(), revision: 0, state: 'planned', createdAt: now, updatedAt: now, owner: makeOwner(), mode, resources: []};
+    } else if (sessionReceipt.owner?.released) {
+      sessionReceipt.owner = makeOwner();
     }
     const resource = {
       operationId: spec.operationId || randomUUID(), sequence: sessionReceipt.resources.length + 1,
@@ -259,6 +553,13 @@ function createRecoveryEngine({stateDir, handlers = {}, pid = process.pid, start
       const recovered = [], report = emptyReport();
       for (const r of listReceipts()) {
         if (r.state === 'restored' || r.owner?.pid === pid) continue;
+        if (!r.corrupt && r.schemaVersion === 1 && !hasActiveSessionWork(r)) {
+          if (r.owner && !r.owner.released) {
+            r.owner = {...r.owner, released: true, releasedAt: new Date().toISOString()};
+            await persist(r);
+          }
+          continue;
+        }
         mergeReport(report, await restoreReceipt(r, {orphan: true}));
         recovered.push(r.sessionId || r.file);
       }
@@ -279,4 +580,11 @@ function createRecoveryEngine({stateDir, handlers = {}, pid = process.pid, start
   };
 }
 
-module.exports = {createRecoveryEngine};
+module.exports = {
+  createRecoveryEngine,
+  hasActiveSessionWork,
+  inspectLiveProcess,
+  parsePsCommLine,
+  parseTasklistCsv,
+  defaultIsOwnerAlive,
+};
