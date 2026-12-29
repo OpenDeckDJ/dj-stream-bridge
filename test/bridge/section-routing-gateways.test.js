@@ -759,3 +759,83 @@ test('Serato 与 rekordbox 7.3 的 TIDAL Tidal for DJs、Albums、My Mix、Recom
   const djayFeat = await reqJson(djayBase + '/v1/featured');
   assert.equal(djayFeat.body[0].hasPlaylists, true);
 });
+
+test('TIDAL 与 SoundCloud 次级板块遇到上游临时限流/502 时优雅降级为空页，登录失效仍严格返回 401', async (t) => {
+  const {dir, defer} = createTempScope(t);
+  let failCode = 'UPSTREAM_ERROR';
+  const providers = {
+    flaky: {
+      authKind: 'cookie',
+      defaultSections: {
+        one: {artists: 'artists', albums: 'albums', genres: 'genres', moods: 'moods', featured: 'featured', mymix: 'mymix'},
+        two: {following: 'artists'},
+      },
+      listFeeds: async () => [
+        {id: 'artists', title: '歌手', kind: 'collections', auth: 'required'},
+        {id: 'albums', title: '专辑', kind: 'collections', auth: 'required'},
+        {id: 'genres', title: '流派', kind: 'collections', auth: 'optional'},
+        {id: 'moods', title: '心情', kind: 'collections', auth: 'optional'},
+        {id: 'featured', title: '精选', kind: 'collections', auth: 'optional'},
+        {id: 'mymix', title: '推荐', kind: 'collections', auth: 'optional'},
+      ],
+      readFeed: async () => {
+        throw Object.assign(new Error('upstream ' + failCode), {code: failCode, status: failCode === 'LOGIN_REQUIRED' ? 401 : 502});
+      },
+      getUserPlaylists: async () => ({items: [{id: 'pl-1', title: '核心歌单', trackCount: 1}], total: 1}),
+      getPlaylistTracks: async () => ({items: [], total: 0}),
+      getLikedTracks: async () => ({items: [], total: 0}),
+      resolvePlayback: async () => ({url: 'http://127.0.0.1:1/x.mp3'}),
+    },
+  };
+
+  const services = createServices('generic', {stateDir: path.join(dir, 'state'), providers});
+  defer(() => services.close());
+  services.accounts.saveProvider('flaky', {uid: '77', cookie: 'uin=77'});
+
+  const gw = createTidalGateway({services, providerName: 'flaky', audioDir: path.join(dir, 'tidal-audio')});
+  const server = http.createServer((req, res) => { req._bridgeClient = 'rekordbox'; return gw(req, res); });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  defer(() => new Promise((r) => { server.close(r); server.closeAllConnections?.(); }));
+  const base = 'http://127.0.0.1:' + server.address().port;
+
+  // 上游 502 / 429 临时错误时，次级板块优雅降级 200 空页，不影响 rekordbox 正常加载歌单
+  for (const code of ['UPSTREAM_ERROR', 'UPSTREAM_RISK_CONTROL']) {
+    failCode = code;
+    const art = await reqJson(base + '/v1/users/1/favorites/artists');
+    assert.equal(art.status, 200);
+    assert.deepEqual(art.body.items, []);
+    const alb = await reqJson(base + '/v1/users/1/favorites/albums');
+    assert.equal(alb.status, 200);
+    assert.deepEqual(alb.body.items, []);
+    const gen = await reqJson(base + '/v1/genres');
+    assert.equal(gen.status, 200);
+    assert.deepEqual(gen.body, []);
+    const feat = await reqJson(base + '/v1/featured');
+    assert.equal(feat.status, 200);
+    assert.deepEqual(feat.body, []);
+    const mix = await reqJson(base + '/v1/mixes/daily/track');
+    assert.equal(mix.status, 200);
+    assert.deepEqual(mix.body, []);
+  }
+
+  // 登录失效仍严格返回 401
+  failCode = 'LOGIN_REQUIRED';
+  const unauth = await reqJson(base + '/v1/users/1/favorites/artists');
+  assert.equal(unauth.status, 401);
+
+  // SoundCloud /me/followings 同样在临时上游异常时优雅降级 200，登录失效返回 401
+  const scGw = createSoundCloudGateway({services, providerName: 'flaky', audioDir: path.join(dir, 'sc-audio')});
+  const scServer = http.createServer((req, res) => { req._bridgeClient = 'serato'; return scGw(req, res); });
+  await new Promise((r) => scServer.listen(0, '127.0.0.1', r));
+  defer(() => new Promise((r) => { scServer.close(r); scServer.closeAllConnections?.(); }));
+  const scBase = 'http://127.0.0.1:' + scServer.address().port;
+
+  failCode = 'UPSTREAM_RISK_CONTROL';
+  const scFollow = await reqJson(scBase + '/me/followings');
+  assert.equal(scFollow.status, 200);
+  assert.deepEqual(scFollow.body.collection, []);
+
+  failCode = 'LOGIN_REQUIRED';
+  const scUnauth = await reqJson(scBase + '/me/followings');
+  assert.equal(scUnauth.status, 401);
+});

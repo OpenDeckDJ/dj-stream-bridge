@@ -469,3 +469,59 @@ test('控制面板板块编排接口支持查询、保存、实时试读预览�
   assert.match(appJs, /function renderSections/);
   assert.match(appJs, /SECTION_MODE_LABELS/);
 });
+
+test('Feed 引擎支持并发去重、短时分页缓存、上游限流陈旧兜底，且严格透传登录失效', async () => {
+  let calls = 0;
+  let mode = 'ok';
+  const provider = {
+    listFeeds: async () => [{id: 'artists', title: '关注歌手', kind: 'collections', auth: 'required'}],
+    readFeed: async (_feedId, {limit, offset}) => {
+      calls += 1;
+      await new Promise((r) => setTimeout(r, 25));
+      if (mode === 'rate_limit') throw Object.assign(new Error('rate limited'), {code: 'UPSTREAM_RISK_CONTROL'});
+      if (mode === 'auth_fail') throw Object.assign(new Error('expired'), {code: 'LOGIN_REQUIRED', status: 401});
+      return {items: [{id: 'art-' + offset, title: 'Artist ' + offset, isArtist: true}], total: 100, limit, offset};
+    },
+  };
+  const services = {
+    providerNames: ['alpha'],
+    authKindOf: () => 'cookie',
+    accountFor: async () => ({authenticated: true, account: {uid: 'u1', cookie: 'k=1'}, accountRevision: 'rev1'}),
+    withAccount: (_acc, fn) => fn(),
+    servicesFor: () => ({provider}),
+  };
+
+  const engine = createFeedEngine({services, feedReadTtlMs: 80});
+
+  // 1. 并发重复请求同一页时只打一次上游
+  const [a, b] = await Promise.all([
+    engine.readSingleFeed('alpha', 'artists', {limit: 50, offset: 0}),
+    engine.readSingleFeed('alpha', 'artists', {limit: 50, offset: 0}),
+  ]);
+  assert.equal(calls, 1);
+  assert.equal(a.items[0].title, 'Artist 0');
+  assert.equal(b.items[0].title, 'Artist 0');
+
+  // 2. TTL 内再次读取命中缓存，零上游请求
+  const cached = await engine.readSingleFeed('alpha', 'artists', {limit: 50, offset: 0});
+  assert.equal(calls, 1);
+  assert.equal(cached.items[0].title, 'Artist 0');
+
+  // 3. TTL 过期后上游限流：自动回退到上次陈旧缓存，不抛 502/429
+  await new Promise((r) => setTimeout(r, 100));
+  mode = 'rate_limit';
+  const stale = await engine.readSingleFeed('alpha', 'artists', {limit: 50, offset: 0});
+  assert.equal(calls, 2);
+  assert.equal(stale.items[0].title, 'Artist 0');
+
+  // 4. 登录失效绝不被陈旧缓存吞掉，必须严格抛出
+  await new Promise((r) => setTimeout(r, 100));
+  mode = 'auth_fail';
+  await assert.rejects(() => engine.readSingleFeed('alpha', 'artists', {limit: 50, offset: 0}), {code: 'LOGIN_REQUIRED'});
+
+  // 5. clearCache 清空缓存后重新拉取新数据
+  engine.clearCache('alpha');
+  mode = 'ok';
+  const refreshed = await engine.readSingleFeed('alpha', 'artists', {limit: 50, offset: 0});
+  assert.equal(refreshed.items[0].title, 'Artist 0');
+});

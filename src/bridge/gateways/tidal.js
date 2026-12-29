@@ -297,6 +297,19 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
     } catch {}
   }
 
+  function isTransientSectionError(error) {
+    const code = String(error?.code || '').toUpperCase();
+    if (['LOGIN_REQUIRED', 'ACCESS_DENIED', 'UNAUTHORIZED', 'FORBIDDEN', 'ABORT_ERR'].includes(code)) return false;
+    if (error?.status === 401 || error?.status === 403) return false;
+    return true;
+  }
+
+  function sendSecondarySectionError(res, safePath, error, fallbackBody) {
+    if (!isTransientSectionError(error)) return sendStrict(res, error);
+    log('[tidal-degrade] ' + safePath + ' code=' + (error?.code || 'ERR') + ' -> fallback empty');
+    return json(res, 200, fallbackBody);
+  }
+
   function sendStrict(res, error) {
     const code = error?.code;
     if (code === 'ABORT_ERR' && (res.destroyed || res.writableEnded)) return;
@@ -1152,7 +1165,7 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
           return json(res, 200, page(items, sec.total, limit, offset));
         }
         return json(res, 200, emptyPage(limit, offset));
-      } catch (error) { return sendStrict(res, error); }
+      } catch (error) { return sendSecondarySectionError(res, safePath, error, emptyPage(limit, offset)); }
     }
 
     const featuredGroup = /^\/featured\/([^/]+)\/(tracks|playlists|albums|artists|videos)$/.exec(p);
@@ -1194,7 +1207,7 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
           return json(res, 200, page(pls, sec.total, limit, offset));
         }
         return json(res, 200, emptyPage(limit, offset));
-      } catch (error) { return sendStrict(res, error); }
+      } catch (error) { return sendSecondarySectionError(res, safePath, error, emptyPage(limit, offset)); }
     }
 
     if (p === '/featured') {
@@ -1231,7 +1244,7 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
           }]);
         }
         return json(res, 200, []);
-      } catch (error) { return sendStrict(res, error); }
+      } catch (error) { return sendSecondarySectionError(res, safePath, error, []); }
     }
 
     const catList = /^\/(genres|moods)$/.exec(p);
@@ -1246,7 +1259,7 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
           return json(res, 200, cats);
         }
         return json(res, 200, []);
-      } catch (error) { return sendStrict(res, error); }
+      } catch (error) { return sendSecondarySectionError(res, safePath, error, []); }
     }
     const catPlaylists = /^\/(genres|moods)\/([^/]+)\/playlists$/.exec(p);
     if (catPlaylists) {
@@ -1267,7 +1280,7 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
           return json(res, 200, page(pls, sec.total, limit, offset));
         }
         return json(res, 200, emptyPage(limit, offset));
-      } catch (error) { return sendStrict(res, error); }
+      } catch (error) { return sendSecondarySectionError(res, safePath, error, emptyPage(limit, offset)); }
     }
 
     if (['/notifications', '/questionnaires', '/pages', '/filters'].includes(p)
@@ -1292,7 +1305,7 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
           };
         });
         return json(res, 200, mixes);
-      } catch (error) { return sendStrict(res, error); }
+      } catch (error) { return sendSecondarySectionError(res, safePath, error, []); }
     }
     const mixRoute = /^\/mixes\/([^/]+)(?:\/(items|tracks))?$/.exec(p);
     if (mixRoute && mixRoute[1] !== 'daily') {
@@ -1524,7 +1537,7 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
             const items = sec.items.map((col) => ({created: '2024-01-01T00:00:00.000+0000', item: registerVirtualEntity(col, kind)}));
             return json(res, 200, page(items, sec.total, limit, offset));
           }
-        } catch (error) { return sendStrict(res, error); }
+        } catch (error) { return sendSecondarySectionError(res, safePath, error, emptyPage(limit, offset)); }
         return json(res, 200, emptyPage(limit, offset));
       }
       if (userFav[1] !== 'playlists') return json(res, 200, emptyPage(limit, offset));
@@ -1555,7 +1568,7 @@ function createTidalGateway({services, providerName, audioDir, ffmpeg, log: logP
             const items = sec.items.map((col) => ({created: '2024-01-01T00:00:00.000+0000', item: registerVirtualEntity(col, kind)}));
             return json(res, 200, page(items, sec.total, limit, offset));
           }
-        } catch (error) { return sendStrict(res, error); }
+        } catch (error) { return sendSecondarySectionError(res, safePath, error, emptyPage(limit, offset)); }
       }
       return json(res, 200, emptyPage(limit, offset));
     }

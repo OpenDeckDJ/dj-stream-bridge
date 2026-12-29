@@ -1357,7 +1357,14 @@ function createSoundCloudGateway({services, providerName, audioDir, log: logPath
           return json(res, 200, {collection: rows, next_href: nextHref(url, limit, offset, sec.total, rows.length)});
         }
         return json(res, 200, {collection: [], next_href: null});
-      } catch (error) { return sendFailure(res, error); }
+      } catch (error) {
+        const code = String(error?.code || '').toUpperCase();
+        if (['LOGIN_REQUIRED', 'ACCESS_DENIED', 'UNAUTHORIZED', 'FORBIDDEN', 'ABORT_ERR'].includes(code) || error?.status === 401 || error?.status === 403) {
+          return sendFailure(res, error);
+        }
+        log('[sc-degrade] ' + path + ' code=' + (error?.code || 'ERR') + ' -> fallback empty');
+        return json(res, 200, {collection: [], next_href: null});
+      }
     }
 
     if (path === '/me/recent/played/tracks') {

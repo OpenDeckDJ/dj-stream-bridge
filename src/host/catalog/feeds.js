@@ -5,9 +5,23 @@ const {normalizeTitle, extractArtists} = require('./unavailable-policy');
 
 const FEED_ID_RE = /^[a-z0-9][a-z0-9:_-]{0,63}$/i;
 const FEED_LIST_TTL_MS = 30_000;
+const FEED_READ_TTL_MS = 60_000;
+const FEED_STALE_TTL_MS = 15 * 60 * 1000;
+const MAX_FEED_READ_CACHE = 256;
 const SNAPSHOT_TTL_MS = 60_000;
 const MAX_SNAPSHOTS = 64;
 const MERGE_TIMEOUT_MS = 12_000;
+const STRICT_READ_ERRORS = new Set([
+  'LOGIN_REQUIRED', 'ACCESS_DENIED', 'UNAUTHORIZED', 'FORBIDDEN',
+  'ABORT_ERR', 'PLUGIN_MISSING', 'FEED_NOT_FOUND', 'INVALID_ARGUMENT',
+]);
+
+function isTransientReadError(error) {
+  const code = String(error?.code || '').toUpperCase();
+  if (STRICT_READ_ERRORS.has(code)) return false;
+  if (error?.status === 401 || error?.status === 403 || error?.status === 404) return false;
+  return true;
+}
 
 function encodeVirtualId(provider, feed, childId = '') {
   const payload = childId ? `${provider}\0${feed}\0${childId}` : `${provider}\0${feed}`;
@@ -159,9 +173,11 @@ function builtinFeedsFor(providerName, provider, {chartId = null, curatedIds = [
   return out.filter(Boolean);
 }
 
-function createFeedEngine({services, feedMatcher = null, sectionRoutes = null} = {}) {
+function createFeedEngine({services, feedMatcher = null, sectionRoutes = null, feedReadTtlMs = FEED_READ_TTL_MS} = {}) {
   const feedListCache = new Map();
   const snapshotCache = new Map();
+  const feedReadCache = new Map();
+  const feedReadInflight = new Map();
 
   function putSnapshot(key, value) {
     if (snapshotCache.size >= MAX_SNAPSHOTS) snapshotCache.delete(snapshotCache.keys().next().value);
@@ -175,13 +191,34 @@ function createFeedEngine({services, feedMatcher = null, sectionRoutes = null} =
     return hit.value;
   }
 
+  function putFeedRead(key, value) {
+    if (feedReadTtlMs <= 0) return value;
+    if (feedReadCache.size >= MAX_FEED_READ_CACHE) feedReadCache.delete(feedReadCache.keys().next().value);
+    const now = Date.now();
+    feedReadCache.set(key, {value, freshUntil: now + feedReadTtlMs, staleUntil: now + Math.max(feedReadTtlMs * 5, FEED_STALE_TTL_MS)});
+    return value;
+  }
+
+  function getFeedRead(key, {allowStale = false} = {}) {
+    const hit = feedReadCache.get(key);
+    if (!hit) return null;
+    const now = Date.now();
+    if (hit.freshUntil > now) return hit.value;
+    if (allowStale && hit.staleUntil > now) return hit.value;
+    if (hit.staleUntil <= now) feedReadCache.delete(key);
+    return null;
+  }
+
   function clearCache(providerName = null) {
     if (providerName) {
       feedListCache.delete(providerName);
       snapshotCache.clear();
+      const prefix = providerName + '\0';
+      for (const k of feedReadCache.keys()) if (k.startsWith(prefix)) feedReadCache.delete(k);
     } else {
       feedListCache.clear();
       snapshotCache.clear();
+      feedReadCache.clear();
     }
   }
 
@@ -289,95 +326,153 @@ function createFeedEngine({services, feedMatcher = null, sectionRoutes = null} =
       throw Object.assign(new Error('请先登录 ' + providerName), {status: 401, code: 'LOGIN_REQUIRED', platform: providerName});
     }
 
-    const run = (work) => runWithProviderAccount(providerName, acc, work);
-    const chartId = typeof services?.chartIdOf === 'function' ? services.chartIdOf(providerName) : (provider.chartPlaylistId || null);
-    const curatedIds = typeof services?.curatedIdsOf === 'function' ? services.curatedIdsOf(providerName) : (provider.curatedPlaylistIds || []);
+    const useReadCache = feedReadTtlMs > 0 && !forceRematch && !seedTrack;
+    const cacheKey = useReadCache
+      ? [providerName, feedId, acc.revision, targetItemId || '', limit, offset, cursor || '', matchProvider || '', labelPrefix || ''].join('\0')
+      : null;
 
-    let rawResult = null;
-    let outputKind = targetItemId ? 'tracks' : (meta?.kind || 'tracks');
+    if (cacheKey) {
+      const fresh = getFeedRead(cacheKey);
+      if (fresh) return fresh;
+    }
 
-    if (feedId === 'builtin:liked') {
-      if (!acc.authenticated) throw Object.assign(new Error('请先登录 ' + providerName), {status: 401, code: 'LOGIN_REQUIRED', platform: providerName});
-      rawResult = await run(() => provider.getLikedTracks(acc.uid, {limit, offset, signal}));
-      outputKind = 'tracks';
-    } else if (feedId === 'builtin:chart') {
-      if (!chartId) rawResult = {items: [], total: 0, limit, offset};
-      else rawResult = await run(() => provider.getPlaylistTracks(chartId, {limit, offset, signal}));
-      outputKind = 'tracks';
-    } else if (feedId === 'builtin:playlists') {
-      if (!acc.authenticated) throw Object.assign(new Error('请先登录 ' + providerName), {status: 401, code: 'LOGIN_REQUIRED', platform: providerName});
-      if (targetItemId) {
-        rawResult = await run(() => provider.getPlaylistTracks(targetItemId, {limit, offset, signal}));
+    const executeFetch = async (effectiveSignal) => {
+      const run = (work) => runWithProviderAccount(providerName, acc, work);
+      const chartId = typeof services?.chartIdOf === 'function' ? services.chartIdOf(providerName) : (provider.chartPlaylistId || null);
+      const curatedIds = typeof services?.curatedIdsOf === 'function' ? services.curatedIdsOf(providerName) : (provider.curatedPlaylistIds || []);
+
+      let rawResult = null;
+      let outputKind = targetItemId ? 'tracks' : (meta?.kind || 'tracks');
+
+      if (feedId === 'builtin:liked') {
+        if (!acc.authenticated) throw Object.assign(new Error('请先登录 ' + providerName), {status: 401, code: 'LOGIN_REQUIRED', platform: providerName});
+        rawResult = await run(() => provider.getLikedTracks(acc.uid, {limit, offset, signal: effectiveSignal}));
         outputKind = 'tracks';
-      } else {
-        rawResult = await run(() => provider.getUserPlaylists(acc.uid, {limit, offset, signal}));
-        outputKind = 'collections';
-      }
-    } else if (feedId === 'builtin:curated') {
-      if (targetItemId) {
-        rawResult = await run(() => provider.getPlaylistTracks(targetItemId, {limit, offset, signal}));
+      } else if (feedId === 'builtin:chart') {
+        if (!chartId) rawResult = {items: [], total: 0, limit, offset};
+        else rawResult = await run(() => provider.getPlaylistTracks(chartId, {limit, offset, signal: effectiveSignal}));
         outputKind = 'tracks';
-      } else {
-        const slice = curatedIds.slice(offset, offset + limit);
-        const rows = [];
-        for (const pid of slice) {
-          try {
-            const pl = await run(() => provider.getPlaylist(pid));
-            if (pl) rows.push(pl);
-          } catch {}
+      } else if (feedId === 'builtin:playlists') {
+        if (!acc.authenticated) throw Object.assign(new Error('请先登录 ' + providerName), {status: 401, code: 'LOGIN_REQUIRED', platform: providerName});
+        if (targetItemId) {
+          rawResult = await run(() => provider.getPlaylistTracks(targetItemId, {limit, offset, signal: effectiveSignal}));
+          outputKind = 'tracks';
+        } else {
+          rawResult = await run(() => provider.getUserPlaylists(acc.uid, {limit, offset, signal: effectiveSignal}));
+          outputKind = 'collections';
         }
-        rawResult = {items: rows, total: curatedIds.length, limit, offset};
-        outputKind = 'collections';
+      } else if (feedId === 'builtin:curated') {
+        if (targetItemId) {
+          rawResult = await run(() => provider.getPlaylistTracks(targetItemId, {limit, offset, signal: effectiveSignal}));
+          outputKind = 'tracks';
+        } else {
+          const slice = curatedIds.slice(offset, offset + limit);
+          const rows = [];
+          for (const pid of slice) {
+            try {
+              const pl = await run(() => provider.getPlaylist(pid));
+              if (pl) rows.push(pl);
+            } catch {}
+          }
+          rawResult = {items: rows, total: curatedIds.length, limit, offset};
+          outputKind = 'collections';
+        }
+      } else if (typeof provider.readFeed === 'function') {
+        rawResult = await run(() => provider.readFeed(feedId, {
+          uid: acc.uid || '',
+          limit,
+          offset,
+          cursor: cursor || null,
+          childId: targetItemId,
+          itemId: targetItemId,
+          seedTrack: seedTrack || null,
+          signal: effectiveSignal,
+        }));
+      } else {
+        throw Object.assign(new Error('插件不支持内容源：' + feedId), {status: 404, code: 'FEED_NOT_FOUND'});
       }
-    } else if (typeof provider.readFeed === 'function') {
-      rawResult = await run(() => provider.readFeed(feedId, {
-        uid: acc.uid || '',
-        limit,
-        offset,
-        cursor: cursor || null,
-        childId: targetItemId,
-        itemId: targetItemId,
-        seedTrack: seedTrack || null,
-        signal,
-      }));
-    } else {
-      throw Object.assign(new Error('插件不支持内容源：' + feedId), {status: 404, code: 'FEED_NOT_FOUND'});
-    }
 
-    const rawItems = Array.isArray(rawResult?.items) ? rawResult.items : [];
-    const total = Number.isSafeInteger(rawResult?.total) && rawResult.total >= 0
-      ? rawResult.total
-      : (Number.isSafeInteger(rawResult?.totalNumberOfItems) && rawResult.totalNumberOfItems >= 0
-        ? rawResult.totalNumberOfItems
-        : offset + rawItems.length);
+      const rawItems = Array.isArray(rawResult?.items) ? rawResult.items : [];
+      const total = Number.isSafeInteger(rawResult?.total) && rawResult.total >= 0
+        ? rawResult.total
+        : (Number.isSafeInteger(rawResult?.totalNumberOfItems) && rawResult.totalNumberOfItems >= 0
+          ? rawResult.totalNumberOfItems
+          : offset + rawItems.length);
 
-    if (outputKind === 'collections') {
-      const collections = rawItems
-        .map((row) => normalizeCollectionRow(row, providerName, feedId, {labelPrefix}))
+      if (outputKind === 'collections') {
+        const collections = rawItems
+          .map((row) => normalizeCollectionRow(row, providerName, feedId, {labelPrefix}))
+          .filter(Boolean);
+        return {kind: 'collections', items: collections, total, limit, offset, provider: providerName, feed: feedId, accountRevision: acc.revision};
+      }
+
+      const needsMatch = Boolean(meta?.metadataOnly || typeof provider.resolvePlayback !== 'function');
+      let tracks = rawItems
+        .map((row) => normalizeTrackRow(row, providerName, {metadataOnly: needsMatch, labelPrefix}))
         .filter(Boolean);
-      return {kind: 'collections', items: collections, total, limit, offset, provider: providerName, feed: feedId, accountRevision: acc.revision};
+
+      const effectiveMatchTarget = matchProvider && matchProvider !== providerName ? matchProvider : null;
+      if (effectiveMatchTarget && feedMatcher && tracks.some((t) => t.metadataOnly)) {
+        const targetProv = getProvider(effectiveMatchTarget);
+        if (targetProv && typeof targetProv.searchTracks === 'function') {
+          const targetAcc = await resolveProviderAccount(effectiveMatchTarget, {client, slot});
+          tracks = await feedMatcher.resolveTrackBatch(providerName, tracks, effectiveMatchTarget, {
+            provider: targetProv,
+            run: (fn) => runWithProviderAccount(effectiveMatchTarget, targetAcc, fn),
+            signal: effectiveSignal,
+            forceRematch,
+          });
+        }
+      }
+
+      return {kind: 'tracks', items: tracks, total, limit, offset, provider: providerName, feed: feedId, accountRevision: acc.revision};
+    };
+
+    if (!cacheKey) return executeFetch(signal);
+
+    let entry = feedReadInflight.get(cacheKey);
+    if (!entry) {
+      const ac = new AbortController();
+      entry = {waiters: 0, ac, promise: null};
+      entry.promise = (async () => {
+        try {
+          return putFeedRead(cacheKey, await executeFetch(ac.signal));
+        } catch (err) {
+          if (isTransientReadError(err)) {
+            const stale = getFeedRead(cacheKey, {allowStale: true});
+            if (stale) return stale;
+          }
+          throw err;
+        } finally {
+          feedReadInflight.delete(cacheKey);
+        }
+      })();
+      feedReadInflight.set(cacheKey, entry);
     }
 
-    const needsMatch = Boolean(meta?.metadataOnly || typeof provider.resolvePlayback !== 'function');
-    let tracks = rawItems
-      .map((row) => normalizeTrackRow(row, providerName, {metadataOnly: needsMatch, labelPrefix}))
-      .filter(Boolean);
-
-    const effectiveMatchTarget = matchProvider && matchProvider !== providerName ? matchProvider : null;
-    if (effectiveMatchTarget && feedMatcher && tracks.some((t) => t.metadataOnly)) {
-      const targetProv = getProvider(effectiveMatchTarget);
-      if (targetProv && typeof targetProv.searchTracks === 'function') {
-        const targetAcc = await resolveProviderAccount(effectiveMatchTarget, {client, slot});
-        tracks = await feedMatcher.resolveTrackBatch(providerName, tracks, effectiveMatchTarget, {
-          provider: targetProv,
-          run: (fn) => runWithProviderAccount(effectiveMatchTarget, targetAcc, fn),
-          signal,
-          forceRematch,
-        });
+    entry.waiters += 1;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      entry.waiters -= 1;
+      if (entry.waiters <= 0) entry.ac.abort();
+    };
+    if (signal?.aborted) {
+      release();
+      throw Object.assign(new Error('请求已取消'), {name: 'AbortError', code: 'ABORT_ERR'});
+    }
+    const onAbort = () => release();
+    signal?.addEventListener?.('abort', onAbort, {once: true});
+    try {
+      return await entry.promise;
+    } finally {
+      signal?.removeEventListener?.('abort', onAbort);
+      if (!released) {
+        released = true;
+        entry.waiters -= 1;
       }
     }
-
-    return {kind: 'tracks', items: tracks, total, limit, offset, provider: providerName, feed: feedId, accountRevision: acc.revision};
   }
 
   async function readVirtualCollectionTracks(virtualId, {
