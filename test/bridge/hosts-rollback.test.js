@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const {execFileSync} = require('node:child_process');
+const {execFileSync, spawn} = require('node:child_process');
 const {test} = require('node:test');
 const {rollback, rollbackContents} = require('../../src/bridge/system/rollback-hosts');
 
@@ -73,4 +73,67 @@ test('macOS 启停两次，保留启动前映射及运行期间增加的行',
     run('off');
     run('off');
     assert.equal(fs.readFileSync(hosts, 'utf8'), original + later);
+  });
+
+test('macOS 缺少 /usr/bin/lockf 时自动回退到 perl flock 与 mkdir 锁，并可串行互斥执行',
+  {skip: process.platform !== 'darwin'}, async t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dj-hosts-lock-fallback-'));
+    t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+    const hosts = path.join(dir, 'hosts');
+    const lockFile = path.join(dir, 'hosts.lock');
+    const script = path.join(dir, 'hosts.sh');
+    const source = fs.readFileSync(path.join(__dirname, '../../src/bridge/system/hosts.sh'), 'utf8');
+    fs.writeFileSync(script, source.replace('HOSTS=/etc/hosts', 'HOSTS="$PWD/hosts"')
+      .replaceAll('"/etc/hosts.bak-dj-music-bridge"', '"$PWD/hosts.bak"')
+      .replace(/^DOMAINS=.*$/m, 'DOMAINS=(catalog.example.test)'), {mode: 0o700});
+    fs.copyFileSync(path.join(__dirname, '../../src/bridge/system/rollback-hosts.js'), path.join(dir, 'rollback-hosts.js'));
+    // Stub sudo so non-root tests execute the real lock wrapper while skipping DNS cache flushes.
+    fs.writeFileSync(path.join(dir, 'sudo'), [
+      '#!/bin/sh',
+      'case "$1" in',
+      '  /usr/bin/dscacheutil|/usr/bin/killall|dscacheutil|killall) exit 0 ;;',
+      '  *) exec "$@" ;;',
+      'esac',
+    ].join('\n') + '\n', {mode: 0o700});
+
+    const baseEnv = {
+      ...process.env,
+      PATH: dir + ':' + path.dirname(process.execPath) + ':' + process.env.PATH,
+      BRIDGE_HOSTS_LOCK: lockFile,
+      BRIDGE_HOSTS_DOMAINS: 'catalog.example.test',
+    };
+    const original = '127.0.0.1 localhost\n';
+    fs.writeFileSync(hosts, original);
+
+    // 1. 模拟 macOS 12/13/14（无 /usr/bin/lockf），走 /usr/bin/perl flock 回退
+    const perlEnv = {...baseEnv, BRIDGE_HOSTS_LOCKF: path.join(dir, 'missing-lockf')};
+    const holder = spawn('/usr/bin/perl', [
+      '-MFcntl=:flock', '-e',
+      'open my $fh, "+>>", $ARGV[0] or die $!; flock($fh, LOCK_EX) or die $!; print "HELD\\n"; $|=1; select(undef,undef,undef,0.35);',
+      lockFile,
+    ], {stdio: ['ignore', 'pipe', 'pipe']});
+    await new Promise((resolve, reject) => {
+      holder.stdout.once('data', resolve);
+      holder.once('error', reject);
+      holder.once('exit', (code) => code && reject(new Error('holder failed ' + code)));
+    });
+    const t0 = Date.now();
+    execFileSync('/bin/bash', [script, 'on'], {cwd: dir, env: perlEnv});
+    const elapsed = Date.now() - t0;
+    await new Promise((resolve) => holder.once('close', resolve));
+    assert.ok(elapsed >= 200, `期望等待 flock 释放后再执行，实际耗时 ${elapsed}ms`);
+    assert.match(fs.readFileSync(hosts, 'utf8'), /catalog\.example\.test/);
+    execFileSync('/bin/bash', [script, 'off'], {cwd: dir, env: perlEnv});
+    assert.equal(fs.readFileSync(hosts, 'utf8'), original);
+
+    // 2. 模拟 lockf 与 perl 均缺失，走原子 mkdir 锁回退（含陈旧死 PID 锁目录自愈）
+    const staleDir = lockFile + '.d';
+    fs.mkdirSync(staleDir);
+    fs.writeFileSync(path.join(staleDir, 'pid'), '999999\n');
+    const mkdirEnv = {...perlEnv, BRIDGE_HOSTS_PERL: path.join(dir, 'missing-perl')};
+    execFileSync('/bin/bash', [script, 'on'], {cwd: dir, env: mkdirEnv});
+    assert.match(fs.readFileSync(hosts, 'utf8'), /catalog\.example\.test/);
+    assert.equal(fs.existsSync(staleDir), false);
+    execFileSync('/bin/bash', [script, 'off'], {cwd: dir, env: mkdirEnv});
+    assert.equal(fs.readFileSync(hosts, 'utf8'), original);
   });
