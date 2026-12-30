@@ -13,7 +13,7 @@
 仓库按「**可独立公开的通用插件宿主**」与「**完整版桥接扩展**」清晰分层，目录边界即发布边界：
 
 ```text
-dj-stream-bridge/
+dj-streaming-bridge/
 ├── cli.js                    # 唯一命令行入口（默认宿主 / panel / host / --restore / --uninstall / route）
 ├── src/
 │   ├── host/                 # 公开版通用插件宿主（scripts/export-public.sh 整目录导出）

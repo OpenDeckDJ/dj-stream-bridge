@@ -397,8 +397,8 @@ function writeGuide(dest) {
     '',
     '遇到问题时，可以点面板右上角的「导出日志到桌面」。',
     '如果串流桥异常退出或无法启动，请双击同一文件夹里的「紧急还原系统网络.' + (isMac ? 'command' : 'bat') + '」还原网络设置。',
-    '建议先关闭其他代理软件，以免影响曲库连接。如需同时使用，请参阅项目首页的代理设置说明。',
-    'https://github.com/OpenDeckDJ/dj-stream-bridge',
+    '建议先关闭其他代理软件，以免影响曲库连接；请务必先启动串流桥，再启动 DJ 软件。如需同时使用代理，请参阅项目首页的代理设置说明。',
+    'https://github.com/OpenDeckDJ/dj-streaming-bridge',
     '',
   );
   lines.push('本程序使用独立的 FFmpeg 和 ffprobe（LGPL 2.1+）及 LAME。许可全文见 licenses，版本与说明见 THIRD-PARTY-NOTICES.txt。', '对应源码和构建脚本见同版 ' + sourceName);

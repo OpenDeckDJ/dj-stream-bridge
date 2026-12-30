@@ -941,6 +941,7 @@ details[open] > summary::after { transform: rotate(225deg); margin-top: 4px; }
 .welcome-sub { margin-top: 6px; font-size: 13px; color: var(--muted); }
 #proxy-message { margin: 18px 0 26px; line-height: 1.8; }
 #proxy-message span { display: inline-block; }
+#proxy-message .proxy-order-tip { display: block; margin-top: 8px; color: var(--amber); font-weight: 600; }
 .welcome-actions { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 16px; }
 #welcome-accept { min-width: 148px; padding: 12px 18px; font-variant-numeric: tabular-nums; }
 #welcome-accept:disabled { opacity: .7; }

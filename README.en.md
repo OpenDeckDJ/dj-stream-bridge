@@ -48,7 +48,7 @@
 
 ### Using a proxy at the same time
 
-We recommend turning your proxy off. If you need both, follow these steps or give an AI assistant your **OS, proxy app name and these instructions** and ask for the exact settings. Keep subscription links, keys and account details private.
+We recommend turning your proxy off, and **always launch the bridge before launching your DJ app**. If you need both, follow these steps or give an AI assistant your **OS, proxy app name and these instructions** and ask for the exact settings. Keep subscription links, keys and account details private.
 
 1. Add `localhost`, `127.0.0.1`, `::1` and the domains for your active slots below to the proxy bypass list. The native VirtualDJ plugin only needs the first three entries.
 2. In TUN mode, exclude your DJ app and DJ Streaming Bridge from the tunnel if supported. If the proxy handles DNS, enable system `hosts` lookup and exclude the listed domains from Fake IP and remote resolution. A `DIRECT` rule can still return a virtual address.

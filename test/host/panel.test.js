@@ -1028,6 +1028,8 @@ test('代理提示默认开启，确认后保存在本机，重新打开面板�
   });
   let session = await sessionFor(panel);
   const page = await request(panel.port);
+  assert.match(page.text, /建议先关闭其他代理软件/);
+  assert.match(page.text, /请务必先启动串流桥，再启动 DJ 软件。/);
   assert.match(page.text, /<button[^>]*id="welcome-accept"[^>]*disabled[^>]*>确定（3 秒）<\/button>/);
   assert.match(page.text, /id="welcome-choice" hidden>.*下次不再提示/);
   const showNotice = async () => (await request(panel.port, {

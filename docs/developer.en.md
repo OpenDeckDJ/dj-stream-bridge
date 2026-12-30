@@ -13,7 +13,7 @@
 The repository separates the **open-core neutral plugin host** from the **full streaming bridge extension**, so directory boundaries directly match distribution boundaries:
 
 ```text
-dj-stream-bridge/
+dj-streaming-bridge/
 ├── cli.js                    # Single CLI entrypoint (default host / panel / host / --restore / --uninstall / route)
 ├── src/
 │   ├── host/                 # Standalone open-core plugin host (exported by directory via scripts/export-public.sh)
