@@ -262,33 +262,81 @@ test('createMacNetExtClient & panel /panel/v1/netext endpoints manage approval, 
 
   await postJson('/panel/v1/discovery/scan');
 
-  // 1. First enable returns pending_approval when user hasn't flipped System Settings switch yet.
+  // 1. First enable returns pending_approval when user hasn't flipped System Settings switch yet, without prematurely flipping preferred.
   const firstEnable = await postJson('/panel/v1/netext/enable');
   assert.equal(firstEnable.ok, true);
   assert.equal(firstEnable.data.needsApproval, true);
   assert.equal(firstEnable.data.migrated, false);
+  assert.equal(firstEnable.data.netext.preferred, false);
+  assert.deepEqual(firstEnable.data.netext.steps, {
+    appReady: true,
+    extensionApproved: false,
+    proxyConfigured: false,
+    tunnelRunning: false,
+  });
 
   await postJson('/panel/v1/netext/open-settings');
   assert.equal(hostState.openedSettings, 1);
 
   // 2. Simulate user approving the System Extension in macOS System Settings -> second enable migrates cleanly to netextMode!
   hostState.needsApproval = false;
+  hostState.extensionApproved = true;
   const secondEnable = await postJson('/panel/v1/netext/enable');
   assert.equal(secondEnable.ok, true);
   assert.equal(secondEnable.data.needsApproval, false);
   assert.equal(secondEnable.data.migrated, true);
+  assert.equal(secondEnable.data.netext.preferred, true);
   assert.equal(secondEnable.data.gateway.netextMode, true);
   assert.equal(secondEnable.data.gateway.hostsManaged, false);
   assert.equal(hostState.running, true);
+
+  const liveNetext = (await reqPanel('GET', '/panel/v1/netext', {cookie})).json.data;
+  assert.deepEqual(liveNetext.steps, {
+    appReady: true,
+    extensionApproved: true,
+    proxyConfigured: true,
+    tunnelRunning: true,
+  });
+  const bootAfter = (await reqPanel('GET', '/panel/v1/bootstrap', {cookie})).json.data;
+  assert.equal(bootAfter.netextPreferred, true);
 
   // 3. Health check passes entry without port 443 listening while Clash 7890 is listening.
   const health = await postJson('/panel/v1/health/run');
   assert.equal(health.ok, true);
   assert.equal(health.data.checks.find((c) => c.id === 'entry').status, 'pass');
 
-  // 4. Disable turns off tunnel and clears preferred flag.
+  // 4. Mode switcher disable with {reconnect: true} seamlessly hot-swaps back to standard 443 mode.
+  const switchedToStd = await postJson('/panel/v1/netext/disable', {reconnect: true});
+  assert.equal(switchedToStd.ok, true);
+  assert.equal(switchedToStd.data.netext.preferred, false);
+  assert.equal(switchedToStd.data.migrated, true);
+  assert.equal(switchedToStd.data.gateway.running, true);
+  assert.equal(switchedToStd.data.gateway.netextMode, false);
+  assert.equal(switchedToStd.data.gateway.hostsManaged, true);
+  assert.equal(hostState.running, false);
+
+  // 5. Switch back to netextMode in one click, then plain disable {} stops tunnel cleanly.
+  const reEnabled = await postJson('/panel/v1/netext/enable');
+  assert.equal(reEnabled.ok, true);
+  assert.equal(reEnabled.data.gateway.netextMode, true);
   const disabled = await postJson('/panel/v1/netext/disable');
   assert.equal(disabled.ok, true);
   assert.equal(disabled.data.netext.preferred, false);
   assert.equal(hostState.running, false);
+});
+
+test('panel frontend ships interactive NetExt onboarding wizard modal and segmented mode switcher', () => {
+  const pubDir = path.join(__dirname, '..', '..', 'src', 'host', 'panel', 'public');
+  const html = fs.readFileSync(path.join(pubDir, 'index.html'), 'utf8');
+  const css = fs.readFileSync(path.join(pubDir, 'style.css'), 'utf8');
+  const appJs = fs.readFileSync(path.join(pubDir, 'app.js'), 'utf8');
+
+  assert.match(html, /id="netext-guide-modal"/);
+  assert.match(html, /id="netext-guide-steps"/);
+  assert.match(css, /\.mode-switch\b/);
+  assert.match(css, /\.netext-step\b/);
+  assert.match(appJs, /function openNetExtGuideModal\(/);
+  assert.match(appJs, /async function switchTrafficMode\(/);
+  assert.match(appJs, /function renderTrafficModeBar\(/);
+  assert.match(appJs, /function renderTrafficModeCards\(/);
 });

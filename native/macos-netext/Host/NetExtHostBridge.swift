@@ -15,7 +15,7 @@ public final class BridgeNetExtController: NSObject, OSSystemExtensionRequestDel
 
     private var listenFd: Int32 = -1
     private var socketPath: String = ""
-    private var systemExtensionState: String = "unknown" // unknown | activating | needs_approval | activated | failed | deactivated
+    private var systemExtensionState: String = "unknown" // unknown | not_installed | activating | needs_approval | activated | disabled | failed | deactivated
     private var lastError: String?
     private var activationWaiters: [(Result<String, Error>) -> Void] = []
 
@@ -265,75 +265,152 @@ public final class BridgeNetExtController: NSObject, OSSystemExtensionRequestDel
         return (bundlePath, inApps, hasExt)
     }
 
-    private func collectStatus(includeLivePing: Bool, completion: @escaping ([String: Any]) -> Void) {
-        let env = bundleEnvironment()
-        NETransparentProxyManager.loadAllFromPreferences { [weak self] managers, _ in
-            guard let self else { return }
-            let manager = self.matchingManager(from: managers)
-            let connStatus = manager?.connection.status ?? .invalid
-            let statusStr = Self.vpnStatusString(connStatus)
-            let isConnected = (connStatus == .connected)
+    private final class ExtensionPropertiesProbe: NSObject, OSSystemExtensionRequestDelegate {
+        private let lock = NSLock()
+        private var finished = false
+        private let onComplete: (String?) -> Void
 
-            self.stateLock.lock()
-            if manager != nil && (self.systemExtensionState == "unknown" || self.systemExtensionState == "activating") {
-                self.systemExtensionState = "activated"
-            }
-            let extState = self.systemExtensionState
-            let errText = self.lastError
-            self.stateLock.unlock()
+        init(onComplete: @escaping (String?) -> Void) {
+            self.onComplete = onComplete
+            super.init()
+        }
 
-            var base: [String: Any] = [
-                "ok": true,
-                "supported": true,
-                "available": env.hasEmbeddedExt,
-                "inApplications": env.inApplications,
-                "bundlePath": env.bundlePath,
-                "extensionBundleId": self.extensionIdentifier,
-                "systemExtensionState": extState,
-                "needsApproval": extState == "needs_approval",
-                "configured": manager != nil,
-                "enabled": manager?.isEnabled ?? false,
-                "tunnelStatus": statusStr,
-                "running": isConnected,
-                "ready": env.hasEmbeddedExt && env.inApplications && (manager != nil || extState == "activated")
-            ]
-            if let errText { base["lastError"] = errText }
-
-            guard includeLivePing, isConnected, let session = manager?.connection as? NETunnelProviderSession else {
-                completion(base)
+        func finish(_ value: String?) {
+            lock.lock()
+            if finished {
+                lock.unlock()
                 return
             }
+            finished = true
+            lock.unlock()
+            onComplete(value)
+        }
 
-            let pingData = (try? JSONSerialization.data(withJSONObject: ["action": "ping"])) ?? Data()
-            var responded = false
-            let replyLock = NSLock()
-            let finish: ([String: Any]?) -> Void = { live in
-                replyLock.lock()
-                if responded {
-                    replyLock.unlock()
+        func request(
+            _ request: OSSystemExtensionRequest,
+            actionForReplacingExtension existing: OSSystemExtensionProperties,
+            withExtension ext: OSSystemExtensionProperties
+        ) -> OSSystemExtensionRequest.ReplacementAction {
+            return .replace
+        }
+
+        func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) {}
+
+        func request(_ request: OSSystemExtensionRequest, didFinishWithResult result: OSSystemExtensionRequest.Result) {}
+
+        func request(_ request: OSSystemExtensionRequest, didFailWithError error: Error) {
+            finish(nil)
+        }
+
+        func request(_ request: OSSystemExtensionRequest, foundProperties properties: [OSSystemExtensionProperties]) {
+            let active = properties.filter { !$0.isUninstalling }
+            if active.contains(where: { $0.isEnabled }) {
+                finish("activated")
+            } else if active.contains(where: { $0.isAwaitingUserApproval }) {
+                finish("needs_approval")
+            } else if active.isEmpty {
+                finish("not_installed")
+            } else {
+                finish("disabled")
+            }
+        }
+    }
+
+    private func querySystemExtensionState(completion: @escaping (String?) -> Void) {
+        let probe = ExtensionPropertiesProbe(onComplete: completion)
+        DispatchQueue.global().asyncAfter(deadline: .now() + 1.0) {
+            probe.finish(nil)
+        }
+        DispatchQueue.main.async {
+            let req = OSSystemExtensionRequest.propertiesRequest(
+                forExtensionWithIdentifier: self.extensionIdentifier,
+                queue: .main
+            )
+            req.delegate = probe
+            OSSystemExtensionManager.shared.submitRequest(req)
+        }
+    }
+
+    private func collectStatus(includeLivePing: Bool, completion: @escaping ([String: Any]) -> Void) {
+        let env = bundleEnvironment()
+        querySystemExtensionState { [weak self] probedState in
+            guard let self else { return }
+            NETransparentProxyManager.loadAllFromPreferences { [weak self] managers, _ in
+                guard let self else { return }
+                let manager = self.matchingManager(from: managers)
+                let connStatus = manager?.connection.status ?? .invalid
+                let statusStr = Self.vpnStatusString(connStatus)
+                let isConnected = (connStatus == .connected)
+
+                self.stateLock.lock()
+                if let probedState {
+                    if !(self.systemExtensionState == "activating" && probedState == "not_installed") {
+                        self.systemExtensionState = probedState
+                    }
+                } else if manager != nil && (self.systemExtensionState == "unknown" || self.systemExtensionState == "activating") {
+                    self.systemExtensionState = "activated"
+                }
+                let extState = self.systemExtensionState
+                let errText = self.lastError
+                self.stateLock.unlock()
+
+                let extApproved = (extState == "activated")
+                let awaitingApproval = (extState == "needs_approval" || extState == "disabled")
+
+                var base: [String: Any] = [
+                    "ok": true,
+                    "supported": true,
+                    "available": env.hasEmbeddedExt,
+                    "inApplications": env.inApplications,
+                    "bundlePath": env.bundlePath,
+                    "extensionBundleId": self.extensionIdentifier,
+                    "systemExtensionState": extState,
+                    "extensionApproved": extApproved,
+                    "needsApproval": awaitingApproval,
+                    "configured": manager != nil,
+                    "enabled": manager?.isEnabled ?? false,
+                    "tunnelStatus": statusStr,
+                    "running": isConnected,
+                    "ready": env.hasEmbeddedExt && env.inApplications && (extApproved || (manager != nil && !awaitingApproval))
+                ]
+                if let errText { base["lastError"] = errText }
+
+                guard includeLivePing, isConnected, let session = manager?.connection as? NETunnelProviderSession else {
+                    completion(base)
                     return
                 }
-                responded = true
-                replyLock.unlock()
-                if let live { base["live"] = live }
-                completion(base)
-            }
 
-            DispatchQueue.global().asyncAfter(deadline: .now() + 1.2) {
-                finish(nil)
-            }
-
-            do {
-                try session.sendProviderMessage(pingData) { reply in
-                    if let reply,
-                       let obj = (try? JSONSerialization.jsonObject(with: reply)) as? [String: Any] {
-                        finish(obj)
-                    } else {
-                        finish(nil)
+                let pingData = (try? JSONSerialization.data(withJSONObject: ["action": "ping"])) ?? Data()
+                var responded = false
+                let replyLock = NSLock()
+                let finish: ([String: Any]?) -> Void = { live in
+                    replyLock.lock()
+                    if responded {
+                        replyLock.unlock()
+                        return
                     }
+                    responded = true
+                    replyLock.unlock()
+                    if let live { base["live"] = live }
+                    completion(base)
                 }
-            } catch {
-                finish(nil)
+
+                DispatchQueue.global().asyncAfter(deadline: .now() + 1.2) {
+                    finish(nil)
+                }
+
+                do {
+                    try session.sendProviderMessage(pingData) { reply in
+                        if let reply,
+                           let obj = (try? JSONSerialization.jsonObject(with: reply)) as? [String: Any] {
+                            finish(obj)
+                        } else {
+                            finish(nil)
+                        }
+                    }
+                } catch {
+                    finish(nil)
+                }
             }
         }
     }

@@ -227,7 +227,15 @@ function createMacNetExtClient({
 
   async function status() {
     if (platform !== 'darwin') {
-      return {supported: false, available: false, preferred: false, running: false, ready: false};
+      return {
+        supported: false,
+        available: false,
+        preferred: false,
+        running: false,
+        ready: false,
+        extensionApproved: false,
+        steps: {appReady: false, extensionApproved: false, proxyConfigured: false, tunnelRunning: false},
+      };
     }
     const preferred = readPref().preferred;
     const sock = resolveSocket();
@@ -237,31 +245,49 @@ function createMacNetExtClient({
         available: false,
         preferred,
         inApplications: false,
+        extensionApproved: false,
         configured: false,
         enabled: false,
         running: false,
         ready: false,
         needsApproval: false,
         tunnelStatus: 'unavailable',
+        steps: {appReady: false, extensionApproved: false, proxyConfigured: false, tunnelRunning: false},
         reason: '当前未通过已签名的 DJ Streaming Bridge.app 启动，已自动使用标准 443 网关模式。',
       };
     }
     try {
       const res = await sendRequest(sock, {action: 'status'}, 5000);
+      const available = Boolean(res.available);
+      const inApplications = Boolean(res.inApplications);
+      const needsApproval = Boolean(res.needsApproval);
+      const configured = Boolean(res.configured);
+      const running = Boolean(res.running);
+      const extState = res.systemExtensionState || 'unknown';
+      const extensionApproved = typeof res.extensionApproved === 'boolean'
+        ? res.extensionApproved
+        : Boolean(extState === 'activated' || (configured && !needsApproval));
       return {
         supported: true,
-        available: Boolean(res.available),
+        available,
         preferred,
-        inApplications: Boolean(res.inApplications),
+        inApplications,
         bundlePath: res.bundlePath || null,
         extensionBundleId: res.extensionBundleId || 'com.opendeck.djmusicbridge.netext',
-        systemExtensionState: res.systemExtensionState || 'unknown',
-        needsApproval: Boolean(res.needsApproval),
-        configured: Boolean(res.configured),
+        systemExtensionState: extState,
+        extensionApproved,
+        needsApproval,
+        configured,
         enabled: Boolean(res.enabled),
         tunnelStatus: res.tunnelStatus || 'disconnected',
-        running: Boolean(res.running),
-        ready: Boolean(res.available && res.inApplications && !res.needsApproval),
+        running,
+        ready: Boolean(available && inApplications && !needsApproval),
+        steps: {
+          appReady: Boolean(available && inApplications),
+          extensionApproved,
+          proxyConfigured: configured,
+          tunnelRunning: running,
+        },
         live: res.live || null,
         lastError: res.lastError || null,
       };
@@ -271,12 +297,14 @@ function createMacNetExtClient({
         available: false,
         preferred,
         inApplications: false,
+        extensionApproved: false,
         configured: false,
         enabled: false,
         running: false,
         ready: false,
         needsApproval: false,
         tunnelStatus: 'error',
+        steps: {appReady: false, extensionApproved: false, proxyConfigured: false, tunnelRunning: false},
         lastError: err.message,
       };
     }
@@ -299,13 +327,23 @@ function createMacNetExtClient({
       });
     }
     const res = await sendRequest(sock, {action: 'activate'}, 30000);
-    writePref({preferred: true});
-    const next = await status();
-    if (res.needsApproval || next.needsApproval) {
+    if (res.needsApproval) {
+      const next = await status();
       return {
         status: 'pending_approval',
         needsApproval: true,
         netext: next,
+        message: res.message || '请在「系统设置 → 通用 → 登录项与扩展 → 网络扩展」中开启 DJ Streaming Bridge，然后点击「我已允许，继续启用」。',
+      };
+    }
+    writePref({preferred: true});
+    const next = await status();
+    if (next.needsApproval) {
+      writePref({preferred: false});
+      return {
+        status: 'pending_approval',
+        needsApproval: true,
+        netext: {...next, preferred: false},
         message: res.message || '请在「系统设置 → 通用 → 登录项与扩展 → 网络扩展」中开启 DJ Streaming Bridge，然后点击「我已允许，继续启用」。',
       };
     }

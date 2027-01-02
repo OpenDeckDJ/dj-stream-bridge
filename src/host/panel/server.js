@@ -613,7 +613,8 @@ function createPanelServer(options = {}) {
 
     if (m === 'GET' && r === '/panel/v1/bootstrap') {
       await refreshDeployment();
-      return ok(res, {csrfToken: auth.session.csrf, showProxyNotice: preferences.hideProxyNotice !== true, wizard: plan(), upgradeNotice: upgradeNotice(), environment: {platform: process.platform, panelPort: boundPort, version: APP_VERSION}});
+      const netextPreferred = Boolean(options.macNetExt && typeof options.macNetExt.isPreferred === 'function' && options.macNetExt.isPreferred());
+      return ok(res, {csrfToken: auth.session.csrf, showProxyNotice: preferences.hideProxyNotice !== true, netextPreferred, wizard: plan(), upgradeNotice: upgradeNotice(), environment: {platform: process.platform, panelPort: boundPort, version: APP_VERSION}});
     }
     if (m === 'POST' && r === '/panel/v1/proxy-notice/dismiss') {
       savePreferences({hideProxyNotice: true});
@@ -870,11 +871,22 @@ function createPanelServer(options = {}) {
       if (!options.macNetExt || typeof options.macNetExt.disable !== 'function') {
         return fail(res, 501, 'NETEXT_UNSUPPORTED', '当前系统不支持 macOS 进程透明接管扩展。');
       }
+      const body = await jsonBody(req).catch(() => ({}));
       const gwBefore = await Promise.resolve().then(() => gateway.status()).catch(() => null);
       if (gwBefore?.netextMode) await stopBridge().catch(() => {});
       const disabled = await options.macNetExt.disable();
-      note(res, {kind: 'netext', action: 'disable'}, {status: 'pass'});
-      return ok(res, {...disabled, gateway: await gateway.status().catch(() => null)});
+      let migrated = false;
+      let startFailure = null;
+      if (body?.reconnect && (gwBefore?.running || configuredSlot()) && networkPlan().needsHosts) {
+        stopped = false;
+        const restart = await startBridge({automatic: false}).catch((err) => {
+          startFailure = err.message;
+          return null;
+        });
+        migrated = Boolean(restart?.gateway?.running && !restart?.gateway?.netextMode);
+      }
+      note(res, {kind: 'netext', action: 'disable', migrated}, {status: 'pass'});
+      return ok(res, {...disabled, migrated, startError: startFailure, gateway: await gateway.status().catch(() => null)});
     }
     if (m === 'POST' && r === '/panel/v1/netext/open-settings') {
       res.panelAction = 'netext_open_settings';

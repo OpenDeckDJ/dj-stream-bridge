@@ -87,11 +87,20 @@ function openWelcomeSplash(subText = '正在连接本机曲库与 DJ 软件…')
   }
 }
 
-async function waitProxyNotice() {
+async function waitProxyNotice(boot = null) {
   const dialog = document.querySelector('#welcome');
   const sub = dialog?.querySelector('.welcome-sub');
   const noticeBox = document.querySelector('#proxy-notice');
   if (!dialog || !noticeBox) return;
+  if (boot?.netextPreferred) {
+    const msgEl = document.querySelector('#proxy-message');
+    if (msgEl) {
+      msgEl.replaceChildren(
+        '已启用 macOS 进程透明接管模式，可与各类代理及 VPN 软件同时运行。',
+        el('strong', {class: 'proxy-order-tip'}, ['请务必先启动串流桥，再启动 DJ 软件。']),
+      );
+    }
+  }
   if (sub) sub.hidden = true;
   noticeBox.hidden = false;
   const button = document.querySelector('#welcome-accept');
@@ -241,6 +250,7 @@ function showExited(heading = 'DJ 串流桥已关闭', detail = '后台服务已
   stopQr();
   const helperModal = document.querySelector('#helper-update-modal');
   if (helperModal?.open) helperModal.close();
+  closeNetExtGuideModal();
   try { state.eventSource?.close(); } catch {}
   state.eventSource = null;
   feedback.hidden = true;
@@ -1138,12 +1148,13 @@ function renderHome() {
       button('刷新状态', scanAgain, 'btn-tool', 'rescan')) : null,
   ]);
   const banner = upgradeBanner();
+  const modeBar = renderTrafficModeBar();
   if (!client) {
     if (standalone.length) {
-      view.replaceChildren(...[banner, header, renderStandaloneCard(standalone)].filter(Boolean));
+      view.replaceChildren(...[banner, header, modeBar, renderStandaloneCard(standalone)].filter(Boolean));
       return;
     }
-    view.replaceChildren(...[banner, header, el('section', {class: 'card'}, [missingApps()])].filter(Boolean));
+    view.replaceChildren(...[banner, header, modeBar, el('section', {class: 'card'}, [missingApps()])].filter(Boolean));
     return;
   }
   const choices = el('div', {class: 'clients', role: 'group', 'aria-label': '选择要查看的 DJ 软件'}, state.clients.map((item) => {
@@ -1206,7 +1217,7 @@ function renderHome() {
     ]),
     linked && !editingHere && footButtons.length ? el('div', {class: 'card-foot'}, footButtons) : null,
   ]);
-  view.replaceChildren(...[banner, header, el('div', {class: 'dashboard'}, [choices, detail]),
+  view.replaceChildren(...[banner, header, modeBar, el('div', {class: 'dashboard'}, [choices, detail]),
     standalone.length ? renderStandaloneCard(standalone) : null].filter(Boolean));
 }
 
@@ -1686,22 +1697,286 @@ async function startManually() {
   paint(true);
 }
 
-async function enableMacNetExt() {
-  const resuming = Boolean(state.netext?.needsApproval || state.netext?.preferred);
-  if (!resuming) {
-    const ok = window.confirm(
-      '启用 macOS 进程透明接管（Network Extension）吗？\n\n'
-      + '• 仅精准接管已绑定 DJ 软件访问目标曲库域名的流量；\n'
-      + '• 完全不修改 /etc/hosts、不占用 443 端口，与 Clash / Mihomo / Sing-box / Xray / Surge / Stash / VPN / TUN 零冲突共存；\n'
-      + '• 首次启用需在 macOS「系统设置 → 通用 → 登录项与扩展 → 网络扩展」点允许，并确认添加代理配置（之后全程免密码自动生效）。'
-    );
-    if (!ok) return;
+let netextGuidePollTimer = null;
+let netextGuideBusy = false;
+let netextGuideMsg = null;
+
+function stopNetExtGuidePoll() {
+  if (netextGuidePollTimer) {
+    clearInterval(netextGuidePollTimer);
+    netextGuidePollTimer = null;
+  }
+}
+
+function closeNetExtGuideModal() {
+  stopNetExtGuidePoll();
+  netextGuideBusy = false;
+  const dialog = document.querySelector('#netext-guide-modal');
+  if (dialog?.open) dialog.close();
+}
+
+function setNetExtGuideFeedback(tone, text) {
+  netextGuideMsg = text ? {tone, text} : null;
+  const statusEl = document.querySelector('#netext-guide-status');
+  if (!statusEl) return;
+  if (!netextGuideMsg) {
+    statusEl.hidden = true;
+    statusEl.textContent = '';
+    statusEl.className = 'netext-guide-status';
+    return;
+  }
+  statusEl.hidden = false;
+  statusEl.textContent = netextGuideMsg.text;
+  statusEl.className = 'netext-guide-status is-' + netextGuideMsg.tone;
+}
+
+function renderNetExtGuideContent() {
+  const dialog = document.querySelector('#netext-guide-modal');
+  const stepsEl = document.querySelector('#netext-guide-steps');
+  const actionsEl = document.querySelector('#netext-guide-actions');
+  if (!dialog || !stepsEl || !actionsEl) return;
+
+  const ne = state.netext || {};
+  const gw = state.gateway || {};
+  const step1Done = Boolean(ne.available && ne.inApplications);
+  const step2Done = Boolean(step1Done && (ne.extensionApproved || ne.steps?.extensionApproved));
+  const step3Done = Boolean(step2Done && ne.preferred && (ne.configured || ne.running) && !ne.needsApproval);
+
+  const activeIdx = !step1Done ? 1 : !step2Done ? 2 : !step3Done ? 3 : 4;
+
+  const stepNode = (idx, heading, statusPill, bodyNodes) => {
+    const isDone = idx < activeIdx;
+    const isActive = idx === activeIdx;
+    return el('li', {class: 'netext-step' + (isDone ? ' is-done' : isActive ? ' is-active' : '')}, [
+      el('span', {class: 'netext-step-num', 'aria-hidden': 'true'}, [isDone ? icon('check') : String(idx)]),
+      el('div', {class: 'netext-step-body'}, [
+        el('div', {class: 'netext-step-head'}, [
+          el('strong', {}, [heading]),
+          statusPill,
+        ]),
+        ...bodyNodes.filter(Boolean),
+      ]),
+    ]);
+  };
+
+  const crumbs = ['系统设置', '通用', '登录项与扩展', '网络扩展', '开启 DJ Streaming Bridge'];
+  const crumbTrail = el('div', {class: 'netext-crumbs'}, crumbs.flatMap((label, idx) =>
+    idx === 0 ? [el('span', {class: 'netext-crumb'}, [label])]
+      : [el('span', {class: 'muted'}, ['→']), el('span', {class: 'netext-crumb'}, [label])]));
+
+  const step1 = stepNode(
+    1,
+    '确认应用安装于「应用程序」目录',
+    step1Done ? pill('pass', '已就绪') : pill('warn', !ne.available ? '未内嵌签名扩展' : '需移入 /Applications'),
+    [
+      step1Done
+        ? muted('已从 ' + (ne.bundlePath || '/Applications/DJ Streaming Bridge.app') + ' 启动，内嵌签名网络扩展组件就绪。')
+        : !ne.available
+          ? muted('当前运行包未内嵌 Apple 开发者签名的系统网络扩展，已自动使用标准 443 网关模式；如需体验透明接管，请运行已签名的 DJ Streaming Bridge.app。')
+          : muted('macOS 仅允许激活位于「应用程序」(/Applications) 文件夹内的系统网络扩展，请先将应用拖入 /Applications 后重新打开。'),
+    ],
+  );
+
+  const openSettingsInline = (step1Done && !step2Done) ? button('打开系统设置', async () => {
+    try {
+      await post('netext/open-settings');
+      setNetExtGuideFeedback('warn', '已打开系统设置，请在「通用 → 登录项与扩展 → 网络扩展」中打开 DJ Streaming Bridge 开关，此窗口会自动检测。');
+    } catch (err) {
+      setNetExtGuideFeedback('bad', err.message || '无法自动打开系统设置，请手动前往系统设置开启。');
+    }
+  }, 'btn-tool', 'settings') : null;
+
+  const step2 = stepNode(
+    2,
+    '在 macOS 系统设置中允许网络扩展',
+    step2Done ? pill('pass', '已放行') : activeIdx === 2 ? pill('warn', ne.needsApproval ? '等待开启开关' : '待提交申请') : pill('', '待上一步'),
+    [
+      step2Done
+        ? muted('系统网络扩展已在 macOS 中激活放行，后续升级或重启无需重复操作。')
+        : activeIdx === 2
+          ? el('div', {style: 'display:grid;gap:8px;'}, [
+            muted(ne.needsApproval
+              ? '请按以下路径打开 DJ Streaming Bridge 的网络扩展开关（开启后本窗口会自动感知并进入第 3 步）：'
+              : '点击下方「开始启用引导」向系统提交激活请求，随后按以下路径打开开关即可：'),
+            crumbTrail,
+            openSettingsInline ? actions(openSettingsInline) : null,
+          ])
+          : muted('应用移入 /Applications 后即可激活系统网络扩展。'),
+    ],
+  );
+
+  const step3 = stepNode(
+    3,
+    '允许添加代理配置并无缝切换流量',
+    step3Done
+      ? pill('pass', gw.netextMode && gw.running ? '透明接管运行中' : '已启用')
+      : activeIdx === 3 ? pill('warn', '待确认代理配置') : pill('', '待放行扩展'),
+    [
+      step3Done
+        ? muted(gw.netextMode && gw.running
+          ? '已通过本机高端口（' + (gw.port || '-') + '）按进程精准接管曲库连接，/etc/hosts 已保持纯净，可与各类代理及 TUN 同时运行。'
+          : '进程透明接管已启用；绑定 DJ 软件曲库后将自动通过透明扩展连接，不再改动 /etc/hosts。')
+        : muted('当 macOS 弹出「"DJ Streaming Bridge" 想要添加代理配置」时点击「允许」，串流桥会自动清理旧 hosts 并热切换到透明接管模式。'),
+    ],
+  );
+
+  stepsEl.replaceChildren(step1, step2, step3);
+  setNetExtGuideFeedback(netextGuideMsg?.tone || null, netextGuideMsg?.text || '');
+
+  const closeBtn = button(step3Done ? '关闭' : '暂不切换', () => closeNetExtGuideModal(), 'quiet');
+  closeBtn.disabled = netextGuideBusy;
+
+  const rightBtns = [];
+  const runModalEnable = async (busyText) => {
+    if (netextGuideBusy) return;
+    netextGuideBusy = true;
+    setNetExtGuideFeedback('warn', busyText);
+    renderNetExtGuideContent();
+    try {
+      const result = await post('netext/enable');
+      await sync({scan: true});
+      paint();
+      netextGuideBusy = false;
+      if (result.needsApproval) {
+        setNetExtGuideFeedback('warn', result.message || '请在「系统设置 → 通用 → 登录项与扩展 → 网络扩展」中打开 DJ Streaming Bridge 开关，开启后本窗口会自动检测。');
+        ensureNetExtGuidePolling();
+        renderNetExtGuideContent();
+        return;
+      }
+      if (result.startError) {
+        setNetExtGuideFeedback('warn', '透明接管已开启，但网关重连提示：' + result.startError);
+        renderNetExtGuideContent();
+        return;
+      }
+      setNetExtGuideFeedback('good', result.migrated
+        ? '已无缝切换至 macOS 进程透明接管模式，系统 /etc/hosts 已恢复纯净！'
+        : (result.message || '已成功启用 macOS 进程透明接管模式！'));
+      renderNetExtGuideContent();
+      notice('good', result.migrated
+        ? '已切换至 macOS 进程透明接管模式，可与代理及 VPN 软件同时运行。'
+        : '已启用 macOS 进程透明接管模式。');
+    } catch (err) {
+      netextGuideBusy = false;
+      await sync().catch(() => {});
+      paint();
+      setNetExtGuideFeedback('bad', err.message || '启用未完成，请确认在系统弹窗中点击了「允许」后重试。');
+      renderNetExtGuideContent();
+    }
+  };
+
+  if (!step1Done) {
+    const recheck = button('重新检测状态', async () => {
+      if (netextGuideBusy) return;
+      netextGuideBusy = true;
+      renderNetExtGuideContent();
+      await sync({scan: true}).catch(() => {});
+      netextGuideBusy = false;
+      paint();
+      renderNetExtGuideContent();
+    }, 'primary', 'rescan');
+    recheck.disabled = netextGuideBusy;
+    rightBtns.push(recheck);
+  } else if (!step2Done) {
+    if (ne.needsApproval) {
+      const openBtn = button('打开系统设置', async () => {
+        await post('netext/open-settings').catch(() => {});
+      }, '', 'settings');
+      const contBtn = button(netextGuideBusy ? '正在校验授权…' : '我已开启，继续启用',
+        () => runModalEnable('正在确认扩展状态并配置透明代理，请留意系统「允许添加代理配置」弹窗…'), 'primary', 'check');
+      openBtn.disabled = netextGuideBusy;
+      contBtn.disabled = netextGuideBusy;
+      rightBtns.push(openBtn, contBtn);
+    } else {
+      const startBtn = button(netextGuideBusy ? '正在请求系统扩展…' : '开始启用引导',
+        () => runModalEnable('正在向 macOS 请求激活系统网络扩展，请留意系统提示…'), 'primary', 'shield');
+      startBtn.disabled = netextGuideBusy;
+      rightBtns.push(startBtn);
+    }
+  } else if (!step3Done) {
+    const finishBtn = button(netextGuideBusy ? '正在启用并切换…' : '完成启用并热切换',
+      () => runModalEnable('请在弹出的系统提示中点击「允许」添加代理配置，正在切换流量模式…'), 'primary', 'check');
+    finishBtn.disabled = netextGuideBusy;
+    rightBtns.push(finishBtn);
+  } else {
+    const backStd = button('切回标准 443 模式', async () => {
+      closeNetExtGuideModal();
+      await switchTrafficMode('standard');
+    }, 'quiet');
+    const doneBtn = button('完成', () => closeNetExtGuideModal(), 'primary', 'check');
+    rightBtns.push(backStd, doneBtn);
+  }
+
+  actionsEl.replaceChildren(closeBtn, el('div', {class: 'netext-guide-actions-right'}, rightBtns));
+}
+
+function ensureNetExtGuidePolling() {
+  stopNetExtGuidePoll();
+  const dialog = document.querySelector('#netext-guide-modal');
+  if (!dialog?.open) return;
+  netextGuidePollTimer = setInterval(async () => {
+    if (!dialog.open || state.exited) {
+      stopNetExtGuidePoll();
+      return;
+    }
+    if (netextGuideBusy) return;
+    const prevApproved = Boolean(state.netext?.extensionApproved);
+    const prevInApps = Boolean(state.netext?.inApplications);
+    const prevNeeds = Boolean(state.netext?.needsApproval);
+    try {
+      const fresh = await api('/panel/v1/netext');
+      state.netext = fresh || state.netext;
+      const nowApproved = Boolean(state.netext?.extensionApproved);
+      const nowInApps = Boolean(state.netext?.inApplications);
+      const nowNeeds = Boolean(state.netext?.needsApproval);
+      if (nowApproved !== prevApproved || nowInApps !== prevInApps || nowNeeds !== prevNeeds) {
+        if (nowApproved && !prevApproved) {
+          setNetExtGuideFeedback('good', '已检测到系统设置放行成功！请点击右下角「完成启用并热切换」完成最后一步代理配置确认。');
+        }
+        paint();
+        renderNetExtGuideContent();
+      }
+      if (nowApproved && state.netext?.preferred && state.netext?.configured) {
+        stopNetExtGuidePoll();
+      }
+    } catch {}
+  }, 1600);
+}
+
+function openNetExtGuideModal() {
+  const dialog = document.querySelector('#netext-guide-modal');
+  if (!dialog || typeof dialog.showModal !== 'function') {
+    return run('正在启用 macOS 进程透明接管…', () => enableMacNetExt({direct: false}));
+  }
+  if (!dialog._bound) {
+    dialog._bound = true;
+    dialog.addEventListener('close', () => {
+      stopNetExtGuidePoll();
+      netextGuideBusy = false;
+    });
+  }
+  netextGuideMsg = null;
+  if (state.netext?.lastError) {
+    netextGuideMsg = {tone: 'warn', text: state.netext.lastError};
+  } else if (state.netext?.needsApproval) {
+    netextGuideMsg = {tone: 'warn', text: '请在「系统设置 → 通用 → 登录项与扩展 → 网络扩展」中开启 DJ Streaming Bridge，本窗口会自动感知放行状态。'};
+  }
+  renderNetExtGuideContent();
+  if (!dialog.open) dialog.showModal();
+  ensureNetExtGuidePolling();
+}
+
+async function enableMacNetExt({direct = false} = {}) {
+  const ne = state.netext || {};
+  const readyForDirect = Boolean(direct && ne.available && ne.inApplications && ne.extensionApproved && ne.configured && !ne.needsApproval);
+  if (!readyForDirect && (!ne.available || !ne.inApplications || ne.needsApproval || !ne.extensionApproved || !ne.configured)) {
+    openNetExtGuideModal();
+    return;
   }
   const result = await post('netext/enable');
   await sync({scan: true});
   paint(true);
   if (result.needsApproval) {
-    notice('warn', result.message || '请在 macOS「系统设置 → 通用 → 登录项与扩展 → 网络扩展」中允许 DJ Streaming Bridge，然后点击「我已允许，继续启用」。');
+    openNetExtGuideModal();
     return;
   }
   if (result.startError) {
@@ -1713,17 +1988,182 @@ async function enableMacNetExt() {
     : (result.message || '已启用 macOS 进程透明接管模式。'));
 }
 
-async function disableMacNetExt() {
-  if (!window.confirm('停用 macOS 进程透明接管并切回传统 443 / hosts 网关模式吗？')) return;
-  const result = await post('netext/disable');
+async function disableMacNetExt({reconnect = true, skipConfirm = false} = {}) {
+  if (!skipConfirm && !window.confirm('切换回标准 443 / hosts 网关模式吗？\n\n切回后将停用系统透明扩展隧道，并改为通过 443 端口与临时 hosts 托管连接曲库。')) return;
+  const shouldReconnect = Boolean(reconnect && (state.gateway?.running || hasAnyConfigured()));
+  const result = await post('netext/disable', {reconnect: shouldReconnect});
   await sync({scan: true});
   paint(true);
-  notice('good', result.message || '已停用进程透明接管，切回传统 443 网关模式。');
+  if (result.startError) {
+    notice('warn', '已切回标准 443 网关模式，但重连 443 网关时遇到提示：' + result.startError);
+    return;
+  }
+  notice('good', result.migrated
+    ? '已切换回标准 443 网关模式并自动恢复连接。'
+    : (result.message || '已停用进程透明接管，切回标准 443 网关模式。'));
+}
+
+async function switchTrafficMode(targetMode) {
+  const ne = state.netext || {};
+  const isNetExtSelected = Boolean(ne.preferred && !ne.needsApproval);
+  if (targetMode === 'netext') {
+    if (isNetExtSelected && (state.gateway?.netextMode || !state.gateway?.needsGateway)) {
+      openNetExtGuideModal();
+      return;
+    }
+    if (ne.available && ne.inApplications && ne.extensionApproved && ne.configured && !ne.needsApproval) {
+      await run('正在切换至进程透明接管模式…', () => enableMacNetExt({direct: true}));
+      return;
+    }
+    openNetExtGuideModal();
+    return;
+  }
+  if (targetMode === 'standard') {
+    if (!ne.preferred && !state.gateway?.netextMode) return;
+    await run('正在切换回标准 443 网关模式…', () => disableMacNetExt({reconnect: true}));
+  }
 }
 
 async function openMacNetExtSettings() {
   await post('netext/open-settings');
-  notice('good', '已打开系统设置。请在「登录项与扩展 → 网络扩展」中开启 DJ Streaming Bridge，随后点「我已允许，继续启用」。');
+  notice('good', '已打开系统设置。请在「登录项与扩展 → 网络扩展」中开启 DJ Streaming Bridge，随后点「继续完成引导」。');
+}
+
+function renderTrafficModeBar({compact = false} = {}) {
+  if (state.platform !== 'darwin' || !state.netext?.supported) return null;
+  const ne = state.netext || {};
+  const gw = state.gateway || {};
+  const hasGatewayClient = Boolean(gw.needsGateway || state.clients?.some((c) => !isNative(c)) || standaloneVHostBindings().length);
+  if (!hasGatewayClient && !ne.available && !ne.preferred) return null;
+  if (!ne.available && !ne.preferred && !ne.configured) return null;
+
+  const isNetExtSelected = Boolean(ne.preferred && !ne.needsApproval);
+  const isNetExtLive = Boolean(isNetExtSelected && (gw.netextMode || !gw.needsGateway));
+  const extProxy = state.scan?.externalProxy;
+  const proxyDetected = Boolean(extProxy?.listening && !isNetExtSelected);
+
+  let barCls = 'mode-bar';
+  let titleText = '流量接管模式：标准 443 网关';
+  let statusPill = pill(gatewayOn() ? 'pass' : '', gatewayOn() ? (state.helper?.ready ? '免密助手托管' : 'hosts 托管中') : '默认模式');
+  let subText = '可一键切换为「进程透明接管」，无需改 /etc/hosts，与 Clash、Sing-box、Surge、VPN、TUN 零冲突共存。';
+
+  if (ne.needsApproval) {
+    barCls += ' mode-bar-recommend';
+    titleText = '进程透明接管等待完成系统放行';
+    statusPill = pill('warn', '待完成引导');
+    subText = '还差一步系统设置授权即可开启代理与 VPN 零冲突透明接管模式。';
+  } else if (isNetExtLive) {
+    barCls += ' mode-bar-active';
+    titleText = '流量接管模式：进程透明接管';
+    statusPill = pill('pass', gw.netextMode && gw.running ? '代理与 VPN 零冲突运行中' : '已启用（免改 hosts）');
+    subText = '按进程精准分流已绑定 DJ 软件的曲库连接，不改 /etc/hosts、不占 443 端口。';
+  } else if (proxyDetected) {
+    barCls += ' mode-bar-recommend';
+    titleText = '检测到本机代理软件正在运行' + (extProxy.port ? '（端口 ' + extProxy.port + '）' : '');
+    statusPill = pill('warn', '推荐切换透明接管');
+    subText = '开启「进程透明接管」后无需关闭 Clash、Sing-box 或 VPN 即可零冲突直连曲库。';
+  }
+
+  const stdBtn = el('button', {
+    type: 'button',
+    role: 'radio',
+    class: 'mode-switch-btn',
+    'aria-checked': String(!isNetExtSelected),
+    onclick: () => switchTrafficMode('standard'),
+  }, ['标准 443 网关']);
+
+  const neBtn = el('button', {
+    type: 'button',
+    role: 'radio',
+    class: 'mode-switch-btn mode-netext',
+    'aria-checked': String(isNetExtSelected),
+    onclick: () => switchTrafficMode('netext'),
+  }, ['进程透明接管', el('span', {class: 'mode-badge'}, ['代理共存'])]);
+
+  const switcher = el('div', {class: 'mode-switch', role: 'radiogroup', 'aria-label': '流量接管模式切换'}, [stdBtn, neBtn]);
+  const guideBtn = ne.needsApproval
+    ? button('继续完成引导', () => openNetExtGuideModal(), 'btn-tool', 'shield')
+    : (!compact ? button('引导说明', () => openNetExtGuideModal(), 'quiet', 'info') : null);
+
+  return el('section', {class: barCls, 'aria-label': '流量接管模式'}, [
+    el('div', {class: 'mode-bar-info'}, [
+      el('div', {class: 'mode-bar-title'}, [
+        icon('shield'),
+        el('strong', {}, [titleText]),
+        statusPill,
+      ]),
+      el('p', {class: 'mode-bar-sub'}, [subText]),
+    ]),
+    el('div', {class: 'mode-bar-controls'}, [switcher, guideBtn].filter(Boolean)),
+  ]);
+}
+
+function renderTrafficModeCards() {
+  if (state.platform !== 'darwin' || !state.netext?.supported) return null;
+  const ne = state.netext || {};
+  const gw = state.gateway || {};
+  const isNetExtSelected = Boolean(ne.preferred && !ne.needsApproval);
+
+  const stdCard = el('div', {class: 'mode-card' + (!isNetExtSelected ? ' is-selected' : '')}, [
+    el('div', {}, [
+      el('div', {class: 'split'}, [
+        el('strong', {}, ['标准 443 网关模式']),
+        pill(!isNetExtSelected ? 'pass' : '', !isNetExtSelected ? '当前模式' : '通用兼容'),
+      ]),
+      el('ul', {class: 'mode-card-list'}, [
+        el('li', {}, ['临时托管目标曲库域名的 /etc/hosts 并监听 443 端口']),
+        el('li', {}, ['可配合 macOS 免密助手免除日常开机密码输入']),
+        el('li', {}, ['开启全局代理、Fake-IP 或 TUN 模式时需先关闭代理']),
+      ]),
+    ]),
+    actions(!isNetExtSelected
+      ? button('正在使用此模式', () => {}, 'btn-tool')
+      : button('切换为标准 443 模式', () => switchTrafficMode('standard'), 'btn-tool')),
+  ]);
+  if (!isNetExtSelected) stdCard.querySelector('button').disabled = true;
+
+  const neStatusPill = !ne.available
+    ? pill('warn', '需开发者签名包')
+    : ne.needsApproval
+      ? pill('warn', '待系统设置放行')
+      : isNetExtSelected
+        ? pill('pass', gw.netextMode && gw.running ? '当前运行中' : '当前模式')
+        : pill('warn', '推荐开启');
+
+  const neCtaLabel = !ne.available || !ne.inApplications
+    ? '查看启用条件与引导'
+    : ne.needsApproval
+      ? '继续完成授权引导'
+      : isNetExtSelected
+        ? '查看授权状态与说明'
+        : (ne.extensionApproved && ne.configured ? '一键切换至进程透明接管' : '开启引导并切换（推荐）');
+
+  const neCard = el('div', {class: 'mode-card' + (isNetExtSelected ? ' is-selected is-netext-live' : '')}, [
+    el('div', {}, [
+      el('div', {class: 'split'}, [
+        el('strong', {}, ['进程透明接管模式（Network Extension）']),
+        neStatusPill,
+      ]),
+      el('ul', {class: 'mode-card-list'}, [
+        el('li', {}, ['内核级按进程精准识别已绑定 DJ 软件，完全不改 /etc/hosts']),
+        el('li', {}, ['走本机随机高端口，本机 443 被其他服务占用也零冲突']),
+        el('li', {}, ['与 Clash、Mihomo、Sing-box、Xray、Surge、VPN、TUN 零冲突共存']),
+      ]),
+    ]),
+    actions(
+      button(neCtaLabel, () => (isNetExtSelected ? openNetExtGuideModal() : switchTrafficMode('netext')),
+        isNetExtSelected ? 'btn-tool' : 'primary', 'shield'),
+    ),
+  ]);
+
+  return el('div', {class: 'service-item'}, [
+    el('div', {class: 'split'}, [
+      el('strong', {}, ['流量接管模式切换']),
+      renderTrafficModeBar({compact: true}) ? pill(isNetExtSelected ? 'pass' : '', isNetExtSelected ? '进程透明接管' : '标准 443 网关') : null,
+    ]),
+    muted('可在两种模式间随时热切换；开启代理或 VPN 软件打碟时，推荐使用「进程透明接管模式」。'),
+    el('div', {class: 'mode-cards'}, [stdCard, neCard]),
+  ]);
 }
 
 async function installMacHelper() {
@@ -1802,6 +2242,10 @@ function connect(client, task) {
     next = button(task.cta, () => go('settings'), 'primary', 'settings');
   } else {
     return [...content, actions(button(task.cta, () => go('wizard', 1), 'primary', 'edit'))];
+  }
+  if (!isNative(client)) {
+    const wizModeBar = renderTrafficModeBar({compact: true});
+    if (wizModeBar) content.push(wizModeBar);
   }
   return [...content, footer(back, next)];
 }
@@ -2970,42 +3414,7 @@ function gatewayOptions() {
   const gwStatusText = gatewayOn() ? (state.refreshNeeded || gw.needsRefresh ? '需刷新连接' : (gw.netextMode ? '透明接管运行中' : '运行中'))
     : gw.external ? '端口被占用' : gw.needsGateway ? '未启动' : '未使用';
   const gwStatusTone = gatewayOn() && !state.refreshNeeded && !gw.needsRefresh ? 'pass' : gw.external ? 'bad' : gw.needsGateway ? 'warn' : '';
-  const ne = state.netext;
-  const netextCard = ne?.supported && (ne.available || ne.preferred || ne.configured) ? (() => {
-    const active = Boolean(ne.preferred && ne.ready);
-    const tone = ne.needsApproval || (!ne.inApplications && ne.available) ? 'warn' : (active ? 'pass' : '');
-    const statusText = !ne.available
-      ? '当前运行环境未加载签名扩展'
-      : !ne.inApplications
-        ? '需移入「应用程序」目录'
-        : ne.needsApproval
-          ? '等待系统设置批准'
-          : active
-            ? (gw.netextMode && gw.running ? '已启用并接管流量（免改 hosts）' : '已启用（免改 hosts / 兼容代理）')
-            : '可启用（推荐）';
-    const neBtns = [];
-    if (ne.available && ne.inApplications) {
-      if (ne.needsApproval) {
-        neBtns.push(action('打开系统设置批准扩展', openMacNetExtSettings, 'primary', 'settings', '正在打开系统设置…'));
-        neBtns.push(action('我已允许，继续启用', enableMacNetExt, '', 'check', '正在完成透明接管激活…'));
-      } else if (!ne.preferred || !ne.configured) {
-        neBtns.push(action('启用进程透明接管（推荐）', enableMacNetExt, 'primary', 'settings', '正在启用 macOS 进程透明接管，请留意系统提示…'));
-      }
-    }
-    if (ne.preferred || ne.running) {
-      neBtns.push(action('停用并切回 443 模式', disableMacNetExt, 'quiet', '', '正在停用进程透明接管…'));
-    }
-    return el('div', {class: 'service-item'}, [
-      el('div', {class: 'split'}, [
-        el('strong', {}, ['macOS 进程透明接管（Network Extension）']),
-        pill(tone, statusText),
-      ]),
-      muted('按进程精准分流已绑定 DJ 软件的曲库连接，完全不修改 /etc/hosts、不占用 443 端口，与 Clash / Sing-box / Xray / Surge / Stash / VPN / TUN 无冲突同时使用。'),
-      !ne.inApplications && ne.available ? el('p', {class: 'warn'}, ['请先将 DJ Streaming Bridge.app 拖入「应用程序」(/Applications) 目录后打开，macOS 才允许激活系统扩展。']) : null,
-      ne.lastError ? el('p', {class: 'warn'}, [ne.lastError]) : null,
-      neBtns.length ? actions(...neBtns) : null,
-    ]);
-  })() : null;
+  const netextCard = renderTrafficModeCards();
   const helper = state.helper;
   const helperCard = helper?.supported ? (() => {
     const tone = helper.ready ? (helper.needsUpdate ? 'warn' : 'pass') : helper.installed ? 'warn' : '';
@@ -3207,14 +3616,30 @@ function renderSettings() {
       vhosts.length ? el('div', {class: 'vhost-domains'}, ['虚拟主机：' + vhosts.join('、')]) : null,
     ]);
   });
+  const modeSummary = state.platform === 'darwin' && state.netext?.supported && (state.netext?.available || state.netext?.preferred)
+    ? (state.netext.preferred && !state.netext.needsApproval
+      ? '当前：进程透明接管模式（免改 hosts，代理共存），管理网关与证书'
+      : '当前：标准 443 网关模式（可切换为进程透明接管），管理网关与证书')
+    : '查看连接状态，管理网关和证书';
   const groups = [
+    ...(state.platform === 'darwin' && state.netext?.supported && (state.netext?.available || state.netext?.preferred || state.netext?.configured)
+      ? [el('details', {class: 'setting', open: Boolean(state.netext?.needsApproval || !state.netext?.preferred)}, [
+        el('summary', {}, [icon('shield'), el('span', {}, [
+          el('strong', {}, ['流量接管模式（macOS 代理共存）']),
+          el('small', {}, [state.netext?.preferred && !state.netext?.needsApproval
+            ? '当前使用进程透明接管模式，不改 hosts，与 Clash、Sing-box、VPN、TUN 零冲突'
+            : '切换「标准 443 网关」与「进程透明接管模式」，查看三步授权引导']),
+        ])]),
+        el('div', {class: 'setting-content'}, [renderTrafficModeCards()]),
+      ])]
+      : []),
     settingsGroup('播放音质', '所有 DJ 软件共用，下一首歌开始生效', 'music', audioOptions()),
     settingsGroup('无版权曲目处理', '设置无版权歌曲的灰显、标注、隐藏与同曲替代', 'music', unavailableOptions()),
     settingsGroup('曲库插件', '添加或更新插件，查看插件目录', 'upload', [
       ...plugins, state.data.pluginsDir ? muted(state.data.pluginsDir) : null, pluginManager(),
     ]),
     settingsGroup('DJ 软件安装路径', '自动扫描未找到时，手动指定软件主程序或安装目录', 'search', [manualClientPathBox({compact: true})]),
-    settingsGroup('本机连接', '查看连接状态，管理网关和证书', 'settings', gatewayOptions()),
+    settingsGroup('本机连接', modeSummary, 'settings', gatewayOptions()),
     settingsGroup('自检与日志', '排查连接问题，下载诊断包', 'search', healthOptions()),
     cacheOptions(),
     settingsGroup('异常重置与卸载', '仅在遇到异常需要重新部署或卸载时使用（日常关闭请从托盘/菜单栏退出）', 'back', maintenanceOptions()),
@@ -3238,7 +3663,7 @@ async function main() {
       if (verEl) { verEl.textContent = 'v' + boot.environment.version; verEl.hidden = false; }
     }
     state.upgradeNotice = boot.upgradeNotice || null;
-    if (boot.showProxyNotice) await waitProxyNotice();
+    if (boot.showProxyNotice) await waitProxyNotice(boot);
     else {
       const sub = document.querySelector('#welcome .welcome-sub');
       if (sub) sub.textContent = '正在扫描 DJ 软件并连接本机曲库…';
