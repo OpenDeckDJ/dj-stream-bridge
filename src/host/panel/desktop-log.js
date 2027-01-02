@@ -148,6 +148,7 @@ function formatLog(at, {audio, unavailable, clients, selected, health, certifica
       activeDomains: Array.isArray(gateway.activeDomains) ? gateway.activeDomains.length : 0,
       plannedDomains: Array.isArray(gateway.domains) ? gateway.domains.length : 0,
       ...(typeof gateway.helperMode === 'boolean' ? {helperMode: gateway.helperMode} : {}),
+      ...(typeof gateway.netextMode === 'boolean' ? {netextMode: gateway.netextMode} : {}),
       ...(Number.isInteger(gateway.port) ? {port: gateway.port} : {}),
     };
     lines.push('', '【当前网关状态】', fields(gwFields));

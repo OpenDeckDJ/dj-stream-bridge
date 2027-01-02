@@ -5,6 +5,14 @@
 #include <sys/file.h>
 #include <unistd.h>
 
+#if BRIDGE_ENABLE_NETEXT
+@interface BridgeNetExtController : NSObject
++ (instancetype)shared;
+- (NSString *)startServerWithStateDir:(NSString *)stateDir;
+- (void)stopTunnelOnQuit;
+@end
+#endif
+
 static NSString *gAppBundleDir(void) {
   return [[NSBundle mainBundle] bundlePath];
 }
@@ -65,6 +73,7 @@ static void gEnsureDir(NSString *dir) {
 @property (nonatomic, strong) NSMutableString *recentErrors;
 @property (nonatomic, copy) NSString *stateDir;
 @property (nonatomic, copy) NSString *pluginsDir;
+@property (nonatomic, copy) NSString *netextSocketPath;
 @property (nonatomic, assign) int lockFd;
 @property (nonatomic, assign) BOOL shuttingDown;
 @property (nonatomic, assign) BOOL panelReady;
@@ -168,7 +177,13 @@ static void gEnsureDir(NSString *dir) {
   if (!nextState.length || self.shuttingDown) return;
   self.gatewayState = nextState;
   NSStatusBarButton *btn = self.statusItem.button;
-  if ([nextState isEqualToString:@"running"]) {
+  if ([nextState isEqualToString:@"running-netext"]) {
+    [self setStatusBarTitle:@"" alpha:1.0];
+    btn.toolTip = @"DJ 串流桥（DJ Streaming Bridge）运行中 - 进程透明接管已连接（免改 hosts / 兼容代理）";
+    self.gatewayStatusItem.title = @"● 曲库网关：运行中（进程透明接管）";
+    self.gatewayToggleItem.title = @"停止透明接管网关";
+    self.gatewayToggleItem.enabled = YES;
+  } else if ([nextState isEqualToString:@"running"]) {
     [self setStatusBarTitle:@"" alpha:1.0];
     btn.toolTip = @"DJ 串流桥（DJ Streaming Bridge）运行中 · 443 曲库网关已连接";
     self.gatewayStatusItem.title = @"● 曲库网关：运行中（443）";
@@ -297,6 +312,9 @@ static void gEnsureDir(NSString *dir) {
   NSMutableDictionary *env = [NSMutableDictionary dictionaryWithDictionary:[[NSProcessInfo processInfo] environment]];
   env[@"BRIDGE_STATE_DIR"] = self.stateDir;
   env[@"BRIDGE_APP_MODE"] = @"1";
+  if (self.netextSocketPath.length > 0) {
+    env[@"BRIDGE_NETEXT_SOCK"] = self.netextSocketPath;
+  }
   NSString *nodeDir = [nodePath stringByDeletingLastPathComponent];
   NSString *curPath = env[@"PATH"] ?: @"/usr/bin:/bin:/usr/sbin:/sbin";
   env[@"PATH"] = [NSString stringWithFormat:@"%@:/opt/homebrew/bin:/usr/local/bin:%@", nodeDir, curPath];
@@ -395,6 +413,10 @@ static void gEnsureDir(NSString *dir) {
     return;
   }
 
+#if BRIDGE_ENABLE_NETEXT
+  self.netextSocketPath = [[BridgeNetExtController shared] startServerWithStateDir:self.stateDir];
+#endif
+
   signal(SIGUSR1, SIG_IGN);
   self.sigUsr1Source = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGUSR1, 0, dispatch_get_main_queue());
   __weak typeof(self) weakSelf = self;
@@ -427,7 +449,7 @@ static void gEnsureDir(NSString *dir) {
 }
 
 - (IBAction)toggleGateway:(id)sender {
-  if ([self.gatewayState isEqualToString:@"running"]) {
+  if ([self.gatewayState isEqualToString:@"running"] || [self.gatewayState isEqualToString:@"running-netext"]) {
     [self applyGatewayState:@"stopping"];
     [self sendCommand:@"restore"];
   } else if ([self.gatewayState isEqualToString:@"stopped"]) {
@@ -475,6 +497,9 @@ static void gEnsureDir(NSString *dir) {
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
+#if BRIDGE_ENABLE_NETEXT
+  [[BridgeNetExtController shared] stopTunnelOnQuit];
+#endif
   if (self.lockFd >= 0) {
     flock(self.lockFd, LOCK_UN);
     close(self.lockFd);

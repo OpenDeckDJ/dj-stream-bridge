@@ -20,6 +20,7 @@ const {createRecoveryEngine} = require('../system/recovery');
 const {createPlatformIntegration, winSystemPath} = require('../system/integration');
 const {createClientPathsStore} = require('../system/client-paths');
 const {createMacHelperClient} = require('../system/macos-helper');
+const {createMacNetExtClient} = require('../system/macos-netext');
 const {createPanelServer} = require('./server');
 const {recordDiagnostic} = require('../diagnostics');
 const {bundledMediaTool} = require('../catalog/media-tools');
@@ -491,6 +492,9 @@ async function runMaintenance(argv) {
   const macHelper = process.platform === 'darwin'
     ? createMacHelperClient({stateDir, version: pkgVersion})
     : null;
+  const macNetExt = process.platform === 'darwin'
+    ? createMacNetExtClient({stateDir, rootDir: root})
+    : null;
   const integration = createPlatformIntegration({
     stateDir, rootDir: root, sharedDir, installDir: REPO_ROOT, recovery, networkPlan, certDomains: allowedDomains, hostsDomains: allowedDomains, macHelper,
   });
@@ -506,6 +510,9 @@ async function runMaintenance(argv) {
     if (macHelper) {
       const st = await macHelper.status().catch(() => null);
       if (st?.installed) await macHelper.uninstall().catch(() => {});
+    }
+    if (macNetExt) {
+      await macNetExt.deactivate().catch(() => {});
     }
     console.log(JSON.stringify({ok: r.ok === true}));
     if (!r.ok) process.exitCode = 1;
@@ -545,7 +552,7 @@ async function runMaintenance(argv) {
   const gateway = gwCtrlMod?.createGatewayController
     ? gwCtrlMod.createGatewayController({
       root, stateDir, sharedDir, cliPath: path.join(REPO_ROOT, 'cli.js'),
-      host, services, integration, networkPlan, macHelper,
+      host, services, integration, networkPlan, registry, macHelper, macNetExt,
     })
     : {
       status: async () => ({supported: false, running: false, managedByPanel: false, domains: [], needsGateway: false, reason: '当前运行模式不含第三方流媒体入口模块'}),
@@ -761,10 +768,11 @@ async function runMaintenance(argv) {
   }
 
   let closing;
+  const gatewayStateLabel = (st) => (st?.running ? (st?.netextMode ? 'running-netext' : 'running') : 'stopped');
   const panel = await createPanelServer({
     startupVerification,
     port: options.port, stateDir, rootDir: root, sharedDir, collectClientLogs,
-    recovery, integration, registry, networkPlan, extraDomains, gateway, macHelper, slotAccounts, playlistOrder, sectionRoutes, feedEngine, feedMatcher, standalonePlugins, clientPaths,
+    recovery, integration, registry, networkPlan, extraDomains, gateway, macHelper, macNetExt, slotAccounts, playlistOrder, sectionRoutes, feedEngine, feedMatcher, standalonePlugins, clientPaths,
     bindings: bindingApi(host?.bindings, root), accounts: accountsManager, audioSettings, unavailablePolicy, cacheRoot: path.join(root, '.state', 'cache'),
     pluginsDir, onOpenPluginsDir: () => openFolder(pluginsDir),
     onPickClientPath: (clientId) => integration.pickClientExecutable(clientId),
@@ -777,7 +785,7 @@ async function runMaintenance(argv) {
     onGatewayState: reportGatewayState,
     onShutdown: async (reason) => stop(reason),
   });
-  gateway.status().then((st) => reportGatewayState(st?.running ? 'running' : 'stopped')).catch(() => reportGatewayState('stopped'));
+  gateway.status().then((st) => reportGatewayState(gatewayStateLabel(st))).catch(() => reportGatewayState('stopped'));
 
   // The launcher sends shutdown and closes stdin. Both must await the same cleanup.
   function shutdown(reason = 'shutdown') {
@@ -833,11 +841,11 @@ async function runMaintenance(argv) {
           reportGatewayState('stopping');
           panel.stopBridge().catch((error) => console.error('停止网关失败：' + error.message))
             .finally(() => recovery.restore(null, {scope: 'session'}).catch((error) => console.error('还原失败：' + error.message)))
-            .finally(() => gateway.status().then((st) => reportGatewayState(st?.running ? 'running' : 'stopped')).catch(() => reportGatewayState('stopped')));
+            .finally(() => gateway.status().then((st) => reportGatewayState(gatewayStateLabel(st))).catch(() => reportGatewayState('stopped')));
         } else if (cmd === 'start-gateway') {
           reportGatewayState('starting');
           panel.startBridge({automatic: false})
-            .then((res) => reportGatewayState(res?.gateway?.running ? 'running' : 'stopped'))
+            .then((res) => reportGatewayState(gatewayStateLabel(res?.gateway)))
             .catch((error) => {
               console.error('启动网关失败：' + error.message);
               reportGatewayState('stopped');

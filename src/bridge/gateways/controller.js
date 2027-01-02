@@ -1,22 +1,30 @@
 'use strict';
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const {execFile} = require('node:child_process');
 const {promisify} = require('node:util');
 const {createEntryServer, clientFromExecPath} = require('./server');
+const {createNetExtTlsMux} = require('./netext-mux');
 const {attachIpv6, createPeerClientResolver} = require('../index');
+const {discoverEntryModules} = require('../../host/entries');
+const {buildNetExtPolicy} = require('../../host/system/macos-netext');
+const {installedClients} = require('../../host/system/installed-clients');
 
 const execFileAsync = promisify(execFile);
 const shellQuote = (value) => "'" + String(value).replace(/'/g, "'\\''") + "'";
 
-function createGatewayController({root, stateDir, sharedDir, cliPath, host, services, integration, networkPlan, macHelper = null, entryPort = Number(process.env.ENTRY_PORT ?? 443)}) {
+function createGatewayController({root, stateDir, sharedDir, cliPath, host, services, integration, networkPlan, registry = null, macHelper = null, macNetExt = null, discoverClients = null, entryPort = Number(process.env.ENTRY_PORT ?? 443)}) {
   const pidFile = path.join(stateDir, 'entry-gateway.pid');
   const logFile = path.join(stateDir, 'entry-gateway.log');
   const outFile = path.join(stateDir, 'entry-gateway.out.log');
+  const entryRegistry = registry || discoverEntryModules();
   let inProcess = null;
   let helperTunnel = null;
+  let netextTunnel = null;
+  let netextPolicyRevision = 0;
 
   const isPidAlive = (pid) => {
     if (!Number.isInteger(pid) || pid <= 1) return false;
@@ -56,11 +64,85 @@ function createGatewayController({root, stateDir, sharedDir, cliPath, host, serv
     }
   }
 
+  function buildLiveNetExtPolicy({muxPort, handshakeToken, revision}) {
+    let entries = [];
+    try {
+      entries = typeof discoverClients === 'function'
+        ? discoverClients()
+        : installedClients(undefined, {sharedDir});
+    } catch {}
+    const liveBindings = host?.bindings?.current?.() || null;
+    const clientExtraDomains = (client, boundList) => {
+      if (typeof services?.virtualHostDomains !== 'function') return [];
+      const names = new Set((boundList || []).map((b) => b?.provider).filter(Boolean));
+      return names.size ? (services.virtualHostDomains(names) || []) : [];
+    };
+    const standaloneIds = services?.standalonePlugins?.list?.() || [];
+    const standaloneDomains = standaloneIds.length && typeof services?.virtualHostDomains === 'function'
+      ? (services.virtualHostDomains(new Set(standaloneIds)) || [])
+      : [];
+    const built = buildNetExtPolicy({
+      bindings: liveBindings,
+      registry: entryRegistry,
+      discoveredEntries: entries,
+      clientExtraDomains,
+      standaloneDomains,
+      entryPort: muxPort,
+      handshakeToken,
+      revision,
+      enabled: true,
+      oauthAssistUntilMs: Date.now() + 10 * 60 * 1000,
+    });
+    const policyKey = JSON.stringify({
+      clients: built.policy.clients,
+      oauth: built.policy.oauthBrowserDomains,
+      standalone: built.policy.standaloneDomains,
+    });
+    return {...built, policyKey};
+  }
+
   async function status() {
     const network = networkPlan();
     const domains = network?.interceptDomains || [];
     const hosts = await integration.readHosts();
     const record = readPidRecord();
+    if (netextTunnel) {
+      const listening = netextTunnel.localPort > 0 ? await integration.isPortListening(netextTunnel.localPort) : true;
+      const extSt = macNetExt ? await macNetExt.status().catch(() => null) : null;
+      const running = Boolean(listening && extSt?.running !== false);
+      const activeDomains = [...netextTunnel.domains].sort();
+      const nextBuilt = buildLiveNetExtPolicy({
+        muxPort: netextTunnel.localPort,
+        handshakeToken: netextTunnel.handshakeToken,
+        revision: netextTunnel.revision,
+      });
+      const needsRefresh = Boolean(
+        running && (
+          hosts.managed === true
+          || activeDomains.join(',') !== domains.join(',')
+          || nextBuilt.policyKey !== netextTunnel.policyKey
+        ),
+      );
+      return {
+        supported: true,
+        running,
+        managedByPanel: true,
+        external: false,
+        elevated: false,
+        mode: 'netext',
+        netextMode: true,
+        helperMode: false,
+        pid: process.pid,
+        port: netextTunnel.localPort,
+        hostsManaged: hosts.managed === true,
+        domains,
+        activeDomains,
+        needsRefresh,
+        needsGateway: domains.length > 0,
+        reason: !domains.length ? '请先在首页选择 DJ 软件并连接曲库，或启用自定义虚拟主机插件。' : null,
+      };
+    }
+    const preferNetExt = Boolean(macNetExt && await macNetExt.shouldUse().catch(() => false));
     const activePort = inProcess ? inProcess.port : (helperTunnel ? helperTunnel.port : (record?.port || entryPort));
     const listening = activePort > 0 ? await integration.isPortListening(activePort) : Boolean(inProcess || helperTunnel);
     const managedByPanel = Boolean(inProcess || helperTunnel || record);
@@ -76,8 +158,10 @@ function createGatewayController({root, stateDir, sharedDir, cliPath, host, serv
       supported: true,
       running,
       managedByPanel,
-      external: Boolean(!managedByPanel && listening),
+      external: Boolean(!managedByPanel && !preferNetExt && listening),
       elevated: Boolean(!inProcess && (helperTunnel || record)),
+      mode: helperTunnel ? 'helper' : 'hosts',
+      netextMode: false,
       helperMode: Boolean(helperTunnel),
       pid: inProcess || helperTunnel ? process.pid : (record?.pid || null),
       port: activePort,
@@ -130,7 +214,48 @@ function createGatewayController({root, stateDir, sharedDir, cliPath, host, serv
     }
   }
 
+  async function closeNetExtEntry(current, {force = false} = {}) {
+    if (!current) return;
+    await current.mux?.close?.({force}).catch(() => {});
+    await new Promise((r) => {
+      current.entry.close(() => r());
+      if (force) current.entry.closeAllConnections?.();
+      else current.entry.closeIdleConnections?.();
+    });
+  }
+
+  async function startLocalEntryForNetExt() {
+    const handshakeToken = crypto.randomBytes(24).toString('base64url');
+    let mux = null;
+    const entry = createEntryServer({
+      services, bindingStore: host.bindings,
+      cert: integration.paths.serverCert, key: integration.paths.serverKey,
+      log: logFile,
+      resolveClient: (req) => mux?.resolveClient(req) || null,
+    });
+    mux = createNetExtTlsMux({httpsServer: entry, handshakeToken});
+    try {
+      const localPort = await mux.listen('127.0.0.1', 0);
+      return {entry, mux, localPort, handshakeToken};
+    } catch (error) {
+      await mux.close({force: true}).catch(() => {});
+      try { entry.close(); } catch {}
+      throw error;
+    }
+  }
+
   async function stop({onlyIfManaged = false} = {}) {
+    if (netextTunnel) {
+      const current = netextTunnel;
+      netextTunnel = null;
+      if (macNetExt) {
+        await macNetExt.stop().catch(() => {});
+      }
+      await closeNetExtEntry(current, {force: true});
+      const hosts = await integration.readHosts();
+      if (hosts.managed) await integration.stopManagedHosts().catch(() => {});
+      return {status: 'pass', stopped: true, gateway: await status()};
+    }
     if (inProcess) {
       const current = inProcess;
       inProcess = null;
@@ -211,12 +336,47 @@ function createGatewayController({root, stateDir, sharedDir, cliPath, host, serv
     if (!cert.systemTrusted) throw Object.assign(new Error('本地根证书尚未通过系统信任，请先完成证书安装'), {status: 422, code: 'CERT_NOT_TRUSTED'});
 
     const current = await status();
+    const useNetExt = Boolean(macNetExt && host?.bindings && services && await macNetExt.shouldUse().catch(() => false));
     let skipHelper = false;
     if (current.running && current.managedByPanel) {
-      const sameDomains = current.hostsManaged && !current.needsRefresh && !materials?.certUpdated;
+      const modeMatches = useNetExt ? Boolean(current.netextMode) : !current.netextMode;
+      const trafficActive = current.netextMode ? !current.hostsManaged : current.hostsManaged;
+      const sameDomains = modeMatches && trafficActive && !current.needsRefresh && !materials?.certUpdated;
       if (sameDomains) return {status: 'pass', already: true, gateway: current};
+      if (netextTunnel && useNetExt) {
+        let replacement = null;
+        let targetMuxPort = netextTunnel.localPort;
+        let targetToken = netextTunnel.handshakeToken;
+        if (materials?.certUpdated) {
+          replacement = await startLocalEntryForNetExt();
+          targetMuxPort = replacement.localPort;
+          targetToken = replacement.handshakeToken;
+        }
+        const revision = ++netextPolicyRevision;
+        const built = buildLiveNetExtPolicy({muxPort: targetMuxPort, handshakeToken: targetToken, revision});
+        try {
+          if ((await integration.readHosts()).managed) {
+            if (macHelper && await macHelper.isReady().catch(() => false)) await macHelper.stop().catch(() => {});
+            if ((await integration.readHosts()).managed) await integration.stopManagedHosts().catch(() => {});
+          }
+          await macNetExt.start({policy: built.policy});
+          if (replacement) {
+            const old = netextTunnel;
+            netextTunnel = {...replacement, port: replacement.localPort, domains: [...domains].sort(), policyKey: built.policyKey, revision};
+            await closeNetExtEntry(old);
+          } else {
+            netextTunnel.domains = [...domains].sort();
+            netextTunnel.policyKey = built.policyKey;
+            netextTunnel.revision = revision;
+          }
+          return {status: 'pass', started: true, gateway: await status()};
+        } catch (err) {
+          if (replacement) await closeNetExtEntry(replacement, {force: true});
+          throw err;
+        }
+      }
       // Live zero-downtime update when already managed by the macOS helper.
-      if (helperTunnel && macHelper && await macHelper.isReady().catch(() => false)) {
+      if (!useNetExt && helperTunnel && macHelper && await macHelper.isReady().catch(() => false)) {
         let localPort = helperTunnel.localPort;
         let replacement = null;
         if (materials?.certUpdated) {
@@ -252,6 +412,35 @@ function createGatewayController({root, stateDir, sharedDir, cliPath, host, serv
         await macHelper.stop().catch(() => {});
       } else {
         throw Object.assign(new Error('端口 ' + entryPort + ' 已被其他程序占用，请先关闭占用程序'), {status: 409, code: 'PORT_IN_USE'});
+      }
+    }
+
+    if (useNetExt) {
+      const hostsBefore = await integration.readHosts();
+      if (hostsBefore.managed) {
+        if (macHelper && await macHelper.isReady().catch(() => false)) await macHelper.stop().catch(() => {});
+        if ((await integration.readHosts()).managed) await integration.stopManagedHosts().catch(() => {});
+      }
+      const local = await startLocalEntryForNetExt();
+      const revision = ++netextPolicyRevision;
+      const built = buildLiveNetExtPolicy({
+        muxPort: local.localPort,
+        handshakeToken: local.handshakeToken,
+        revision,
+      });
+      try {
+        await macNetExt.start({policy: built.policy});
+        netextTunnel = {
+          ...local,
+          port: local.localPort,
+          domains: [...domains].sort(),
+          policyKey: built.policyKey,
+          revision,
+        };
+        return {status: 'pass', started: true, gateway: await status()};
+      } catch (err) {
+        await closeNetExtEntry(local, {force: true});
+        throw err;
       }
     }
 
@@ -336,6 +525,31 @@ function createGatewayController({root, stateDir, sharedDir, cliPath, host, serv
   }
 
   async function reloadInProcess() {
+    if (netextTunnel && macNetExt && await macNetExt.shouldUse().catch(() => false)) {
+      const old = netextTunnel;
+      const replacement = await startLocalEntryForNetExt();
+      const revision = ++netextPolicyRevision;
+      const built = buildLiveNetExtPolicy({
+        muxPort: replacement.localPort,
+        handshakeToken: replacement.handshakeToken,
+        revision,
+      });
+      try {
+        await macNetExt.start({policy: built.policy});
+        netextTunnel = {
+          ...replacement,
+          port: replacement.localPort,
+          domains: [...built.domains].sort(),
+          policyKey: built.policyKey,
+          revision,
+        };
+        await closeNetExtEntry(old);
+        return true;
+      } catch (error) {
+        await closeNetExtEntry(replacement, {force: true});
+        throw error;
+      }
+    }
     if (helperTunnel && macHelper && await macHelper.isReady().catch(() => false)) {
       const old = helperTunnel;
       const replacement = await startLocalEntryForHelper();

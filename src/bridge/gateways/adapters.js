@@ -66,10 +66,11 @@ module.exports = [
       return list;
     },
     domains({clients}) {
-      if (!tidalManaged(clients)) return {intercept: [], passthrough: []};
+      if (!tidalManaged(clients)) return {intercept: [], passthrough: [], oauthBrowser: []};
       return {
         intercept: clients.includes('rekordbox') ? [...first, 'cloud.kuvo.com'] : first,
         passthrough: ['serato.com', 'sera.to'],
+        oauthBrowser: ['login.tidal.com'],
       };
     },
     allowedHosts({clients}) {
@@ -136,7 +137,8 @@ module.exports = [
       ];
     },
     domains({clients}) {
-      return {intercept: managed(clients) ? second : [], passthrough: []};
+      const on = managed(clients);
+      return {intercept: on ? second : [], passthrough: [], oauthBrowser: on ? ['secure.soundcloud.com'] : []};
     },
     allowedHosts({clients}) {
       return managed(clients) ? [/(^|\.)soundcloud\.com$/i] : [];

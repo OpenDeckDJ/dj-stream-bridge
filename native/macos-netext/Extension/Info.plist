@@ -2,22 +2,35 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>zh_CN</string>
   <key>CFBundleDisplayName</key>
-  <string>DJ Music Bridge Proxy</string>
+  <string>DJ Streaming Bridge Transparent Proxy</string>
+  <key>CFBundleExecutable</key>
+  <string>$(EXECUTABLE_NAME)</string>
   <key>CFBundleIdentifier</key>
   <string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>$(PRODUCT_NAME)</string>
   <key>CFBundlePackageType</key>
-  <string>XPC!</string>
+  <string>SYSX</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.0</string>
+  <string>$(MARKETING_VERSION)</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
-  <key>NSExtension</key>
+  <string>$(CURRENT_PROJECT_VERSION)</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>12.0</string>
+  <key>NSSystemExtensionUsageDescription</key>
+  <string>按进程透明接管已绑定 DJ 软件的在线曲库流量，不修改 hosts，不与系统代理或 TUN 软件冲突。</string>
+  <key>NetworkExtension</key>
   <dict>
-    <key>NSExtensionPointIdentifier</key>
-    <string>com.apple.networkextension.app-proxy</string>
-    <key>NSExtensionPrincipalClass</key>
-    <string>$(PRODUCT_MODULE_NAME).TransparentProxyProvider</string>
+    <key>NEProviderClasses</key>
+    <dict>
+      <key>com.apple.networkextension.app-proxy</key>
+      <string>$(PRODUCT_MODULE_NAME).TransparentProxyProvider</string>
+    </dict>
   </dict>
 </dict>
 </plist>

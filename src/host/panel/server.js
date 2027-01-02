@@ -14,7 +14,7 @@ const {createSectionRoutesStore, normalizeRoute} = require('../section-routes');
 const {createClientPathsStore} = require('../system/client-paths');
 const {recordDiagnostic, readDiagnostics} = require('../diagnostics');
 const {writeDesktopLog} = require('./desktop-log');
-const {version: APP_VERSION = '1.2.6'} = require('../../../package.json');
+const {version: APP_VERSION = '1.3.0'} = require('../../../package.json');
 
 const BODY_LIMIT = 64 * 1024;
 const PLUGIN_UPLOAD_LIMIT = 2 * 1024 * 1024;
@@ -304,7 +304,8 @@ function createPanelServer(options = {}) {
   }
 
   async function checkHealth() {
-    const result = await integration.health({selectedClients: selected, networkPlan: networkPlan()});
+    const gwState = await Promise.resolve().then(() => gateway.status()).catch(() => null);
+    const result = await integration.health({selectedClients: selected, networkPlan: networkPlan(), gateway: gwState});
     lastHealth = {...result, checkedAt: new Date().toISOString()};
     const check = lastHealth.checks.find((item) => item.id === 'certificate');
     if (check && check.status !== 'skipped') {
@@ -349,7 +350,7 @@ function createPanelServer(options = {}) {
     const activeDomains = Array.isArray(current.activeDomains) ? current.activeDomains : null;
     const needsRefresh = current.needsRefresh === true
       || (activeDomains !== null && activeDomains.join(',') !== domains.join(','));
-    if (current.running && current.managedByPanel && current.hostsManaged && !needsRefresh) {
+    if (current.running && current.managedByPanel && (current.hostsManaged || current.netextMode) && !needsRefresh) {
       return {status: 'pass', already: true, gateway: current};
     }
     const health = await checkHealth();
@@ -374,6 +375,8 @@ function createPanelServer(options = {}) {
     try { options.onGatewayState?.(next); } catch {}
   };
 
+  const stateNameOf = (gw) => (gw?.running ? (gw?.netextMode ? 'running-netext' : 'running') : 'stopped');
+
   async function startBridge(body) {
     if (startJob) return startJob;
     if (!body.automatic) stopped = false;
@@ -383,17 +386,17 @@ function createPanelServer(options = {}) {
       const started = body.automatic ? await startWhenReady(body) : await gateway.start();
       if (started.status === 'skipped') {
         const cur = started.gateway || await Promise.resolve().then(() => gateway.status()).catch(() => null);
-        emitGatewayState(cur?.running ? 'running' : 'stopped');
+        emitGatewayState(stateNameOf(cur));
         return started;
       }
       const state = started.gateway || await gateway.status();
-      if (!state.running || !state.managedByPanel || !state.hostsManaged) {
+      if (!state.running || !state.managedByPanel || (!state.hostsManaged && !state.netextMode)) {
         emitGatewayState('stopped');
         throw Object.assign(new Error('曲库网关启动失败，请到「设置与帮助 → 自检与日志」里点「开始自检」。'), {status: 503, code: 'GATEWAY_START_FAILED'});
       }
       syncEntryHealth(state);
-      emitGatewayState('running');
-      broadcast({kind: 'gateway', action: 'start', running: true, port: state.port});
+      emitGatewayState(stateNameOf(state));
+      broadcast({kind: 'gateway', action: 'start', running: true, port: state.port, netextMode: Boolean(state.netextMode)});
       return {...started, gateway: state};
     })();
     try { return await startJob; }
@@ -412,7 +415,7 @@ function createPanelServer(options = {}) {
     const result = await gateway.stop();
     const running = Boolean(result?.gateway?.running);
     syncEntryHealth(result?.gateway || {running: false});
-    emitGatewayState(running ? 'running' : 'stopped');
+    emitGatewayState(stateNameOf(result?.gateway));
     broadcast({kind: 'gateway', action: 'stop', running});
     return result;
   }
@@ -827,6 +830,59 @@ function createPanelServer(options = {}) {
       note(res, {kind: 'unavailable', mode: saved.mode, autoMatch: saved.autoMatch},
         {unavailableMode: saved.mode, autoMatchUnavailable: saved.autoMatch});
       return ok(res, saved);
+    }
+    if (m === 'GET' && r === '/panel/v1/netext') {
+      const netextStatus = options.macNetExt && typeof options.macNetExt.status === 'function'
+        ? await options.macNetExt.status()
+        : {supported: false, available: false, preferred: false, running: false, ready: false};
+      return ok(res, netextStatus);
+    }
+    if (m === 'POST' && r === '/panel/v1/netext/enable') {
+      res.panelAction = 'netext_enable';
+      if (!options.macNetExt || typeof options.macNetExt.enable !== 'function') {
+        return fail(res, 501, 'NETEXT_UNSUPPORTED', '当前系统不支持 macOS 进程透明接管扩展。');
+      }
+      const gwBefore = await Promise.resolve().then(() => gateway.status()).catch(() => null);
+      const enabled = await options.macNetExt.enable();
+      let migrated = false;
+      let startFailure = null;
+      if (!enabled.needsApproval && enabled.netext?.ready) {
+        if (gwBefore?.running && !gwBefore.netextMode) {
+          await gateway.stop({onlyIfManaged: true}).catch(() => {});
+        }
+        if ((gwBefore?.running || configuredSlot()) && networkPlan().needsHosts) {
+          stopped = false;
+          const restart = await startBridge({automatic: false}).catch((err) => {
+            startFailure = err.message;
+            return null;
+          });
+          migrated = Boolean(restart?.gateway?.netextMode && restart?.gateway?.running);
+        }
+      }
+      const gwAfter = await Promise.resolve().then(() => gateway.status()).catch(() => null);
+      note(res, {kind: 'netext', action: 'enable', ready: enabled.netext?.ready === true, migrated}, {
+        status: enabled.needsApproval ? 'partial' : 'pass',
+      });
+      return ok(res, {...enabled, migrated, startError: startFailure, gateway: gwAfter});
+    }
+    if (m === 'POST' && r === '/panel/v1/netext/disable') {
+      res.panelAction = 'netext_disable';
+      if (!options.macNetExt || typeof options.macNetExt.disable !== 'function') {
+        return fail(res, 501, 'NETEXT_UNSUPPORTED', '当前系统不支持 macOS 进程透明接管扩展。');
+      }
+      const gwBefore = await Promise.resolve().then(() => gateway.status()).catch(() => null);
+      if (gwBefore?.netextMode) await stopBridge().catch(() => {});
+      const disabled = await options.macNetExt.disable();
+      note(res, {kind: 'netext', action: 'disable'}, {status: 'pass'});
+      return ok(res, {...disabled, gateway: await gateway.status().catch(() => null)});
+    }
+    if (m === 'POST' && r === '/panel/v1/netext/open-settings') {
+      res.panelAction = 'netext_open_settings';
+      if (!options.macNetExt || typeof options.macNetExt.openSettings !== 'function') {
+        return fail(res, 501, 'NETEXT_UNSUPPORTED', '当前环境无法打开系统设置。');
+      }
+      const opened = await options.macNetExt.openSettings();
+      return ok(res, opened);
     }
     if (m === 'GET' && r === '/panel/v1/helper') {
       const extra = typeof options.extraDomains === 'function' ? options.extraDomains() : [];
@@ -1296,6 +1352,9 @@ function createPanelServer(options = {}) {
         if (helperState?.installed) {
           await options.macHelper.uninstall().catch(() => {});
         }
+      }
+      if (!isRestore && options.macNetExt && typeof options.macNetExt.deactivate === 'function') {
+        await options.macNetExt.deactivate().catch(() => {});
       }
       const failed = result.ok === false || result.report?.failed?.length || result.report?.conflicts?.length;
       note(res, {kind: res.panelAction, ...(isRestore ? {} : {ok: result.ok})}, {status: failed ? 'fail' : 'pass'});

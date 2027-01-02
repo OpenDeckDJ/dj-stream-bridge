@@ -68,6 +68,7 @@ function createEntryModuleRegistry(modules = []) {
   function networkPlan(bindings, options) {
     const intercept = new Set();
     const passthrough = new Set();
+    const oauthBrowser = new Set();
     const activeModules = [];
     for (const [mod, context] of boundModules(bindings ?? [], options)) {
       const domains = mod.domains(context);
@@ -75,6 +76,7 @@ function createEntryModuleRegistry(modules = []) {
       activeModules.push(mod.id);
       for (const name of domains.intercept) intercept.add(name.toLowerCase());
       for (const name of domains.passthrough) passthrough.add(name.toLowerCase());
+      for (const name of domains.oauthBrowser || []) oauthBrowser.add(name.toLowerCase());
     }
     for (const raw of options?.extraDomains || []) {
       const name = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
@@ -83,6 +85,7 @@ function createEntryModuleRegistry(modules = []) {
     return {
       interceptDomains: [...intercept].sort(),
       passthroughDomains: [...passthrough].sort(),
+      ...(options?.includeOauthBrowser ? {oauthBrowserDomains: [...oauthBrowser].sort()} : {}),
       needsCert: intercept.size > 0,
       needsHosts: intercept.size > 0,
       activeModules,

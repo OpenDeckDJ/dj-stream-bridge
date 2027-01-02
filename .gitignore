@@ -10,6 +10,8 @@ dist/
 .state/
 native/routepeer/bin/
 native/helper/macos/bin/
+native/macos-netext/build/
+native/macos-netext/dist/
 native/virtualdj/build/
 native/launcher/windows/payload.zip
 native/launcher/windows/payload.sha256

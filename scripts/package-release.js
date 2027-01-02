@@ -447,20 +447,59 @@ function buildMacBundle() {
   const menuBarAsset = path.join(root, 'native', 'launcher', 'assets', 'icon-128.png');
   if (fs.existsSync(menuBarAsset)) copyFile(menuBarAsset, path.join(resourcesDir, 'MenuBarIcon.png'));
 
-  // 2. Compile native Cocoa menu bar + Dock launcher binary
-  run('clang', [
-    '-fobjc-arc', '-mmacosx-version-min=12.0', '-O2', '-Wall', '-Wextra', '-Wno-unused-parameter',
-    '-framework', 'Cocoa',
-    path.join(root, 'native', 'launcher', 'macos', 'main.m'),
-    '-o', path.join(macOSDir, 'DJ Streaming Bridge'),
-  ]);
+  // 2. Compile native Cocoa menu bar + Dock launcher binary (or overlay Apple-Developer-signed Host + SystemExtension when Developer ID is present or BRIDGE_SIGN_NETEXT=1 / --sign-netext is requested)
+  let signedNetExt = null;
+  const allowDevProfile = process.env.BRIDGE_SIGN_NETEXT === '1' || args.includes('--sign-netext');
+  if (process.env.BRIDGE_SKIP_NETEXT !== '1') {
+    try {
+      const netExtBuild = require(path.join(root, 'native', 'macos-netext', 'build.js'));
+      const detected = netExtBuild.detectSigningIdentityAndTeam();
+      if (detected && (detected.isDevId || allowDevProfile)) {
+        const built = netExtBuild.buildSignedNetExt({teamId: detected.teamId});
+        if (built?.built) signedNetExt = {...built, signBundle: netExtBuild.signAssembledMacAppBundle};
+      }
+    } catch (err) {
+      console.warn('警告：未能签名构建 macOS Network Extension，将回退为标准打包：' + (err?.message || err));
+    }
+  }
+
+  if (signedNetExt) {
+    const signedApp = path.join(signedNetExt.distRoot, 'DJ Streaming Bridge.app');
+    copyFile(
+      path.join(signedApp, 'Contents', 'MacOS', 'DJ Streaming Bridge'),
+      path.join(macOSDir, 'DJ Streaming Bridge'),
+    );
+    copyFile(
+      path.join(signedApp, 'Contents', 'embedded.provisionprofile'),
+      path.join(contents, 'embedded.provisionprofile'),
+    );
+    copyTree(
+      path.join(signedApp, 'Contents', 'Library', 'SystemExtensions'),
+      path.join(contents, 'Library', 'SystemExtensions'),
+    );
+  } else {
+    run('clang', [
+      '-fobjc-arc', '-mmacosx-version-min=12.0', '-O2', '-Wall', '-Wextra', '-Wno-unused-parameter',
+      '-framework', 'Cocoa',
+      path.join(root, 'native', 'launcher', 'macos', 'main.m'),
+      '-o', path.join(macOSDir, 'DJ Streaming Bridge'),
+    ]);
+  }
 
   // 3. Embed standalone official Node 22 binary & app runtime
   stageRuntimeTools(runtimeDir, resourcesDir, standaloneNode);
   stageAppRuntime(appDir);
 
-  // 4. Ad-hoc sign bundle so Apple Silicon runs cleanly without SIGKILL
-  run('codesign', ['--force', '--deep', '--sign', '-', appBundle]);
+  // 4. Sign bundle (inside-out Developer signing with SystemExtension when available, else ad-hoc for Apple Silicon)
+  if (signedNetExt) {
+    signedNetExt.signBundle(
+      appBundle,
+      signedNetExt.signing,
+      path.join(signedNetExt.distRoot, 'HostSigning.entitlements'),
+    );
+  } else {
+    run('codesign', ['--force', '--deep', '--sign', '-', appBundle]);
+  }
 
   // 5. Standalone emergency restore script & quick guide beside .app
   writeMacEmergencyRestore(path.join(stageDir, '紧急还原系统网络.command'));
