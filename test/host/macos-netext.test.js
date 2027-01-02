@@ -85,7 +85,19 @@ test('buildNetExtPolicy isolates domains per bound DJ client and skips native-on
   assert.deepEqual(clientsById.get('crossdj').interceptDomains, ['api.slot-two.example', 'auth.slot-two.example']);
 });
 
-test('createMacNetExtClient & panel /panel/v1/netext endpoints manage approval, seamless migration, and health', async (t) => {
+test('non-darwin platform reports macOS netext unsupported cleanly', async () => {
+  const client = createMacNetExtClient({platform: 'win32'});
+  const st = await client.status();
+  assert.equal(st.supported, false);
+  assert.equal(st.available, false);
+  assert.equal(st.running, false);
+  assert.equal(await client.shouldUse(), false);
+  await assert.rejects(() => client.enable(), (err) => err.code === 'NETEXT_UNSUPPORTED');
+});
+
+test('createMacNetExtClient & panel /panel/v1/netext endpoints manage approval, seamless migration, and health', {
+  skip: process.platform === 'win32',
+}, async (t) => {
   const stateDir = makeTempDir();
   const sockPath = path.join(stateDir, 'netext-test.sock');
   let hostState = {

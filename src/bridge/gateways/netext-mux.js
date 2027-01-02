@@ -18,7 +18,7 @@ function safeTokenMatch(expected, actual) {
 
 function createPrefacedStream(socket, als, meta) {
   const stream = new Duplex({
-    allowHalfOpen: false,
+    allowHalfOpen: true,
     read() {
       socket.resume();
     },
@@ -100,7 +100,7 @@ function createNetExtTlsMux({httpsServer, handshakeToken, log = null} = {}) {
   };
   httpsServer.on('secureConnection', onSecureConnection);
 
-  const server = net.createServer((socket) => {
+  const server = net.createServer({allowHalfOpen: true}, (socket) => {
     sockets.add(socket);
     socket.once('close', () => sockets.delete(socket));
 
